@@ -53,10 +53,13 @@ private:
     void addTray();
     void trayMenu();
     void select(Mode mode);
+    void redrawDiagnostics();
+    void openDiagnostics();
 
     HINSTANCE instance_;
     HWND window_ = nullptr, keyboard_ = nullptr, both_ = nullptr, title_ = nullptr, hint_ = nullptr,
          status_ = nullptr, time_ = nullptr, progress_ = nullptr, action_ = nullptr;
+    HWND logButton_ = nullptr, diagnosticStatus_ = nullptr;
     HFONT font_ = nullptr, heading_ = nullptr;
     UINT taskbarCreated_ = 0;
     int dpi_ = 96;
@@ -64,7 +67,8 @@ private:
     Phase phase_ = Phase::ready;
     Issue issue_ = Issue::none;
     int seconds_ = 0, hold_ = 0;
-    InputWorker worker_;
+    Diagnostics diagnostics_;
+    InputWorker worker_{diagnostics_};
 };
 
 int App::run() {
@@ -80,7 +84,7 @@ int App::run() {
     type.lpszClassName = windowClass;
     if (!RegisterClassExW(&type)) return 1;
     constexpr DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    RECT rect{0, 0, MulDiv(448, dpi_, 96), MulDiv(298, dpi_, 96)};
+    RECT rect{0, 0, MulDiv(448, dpi_, 96), MulDiv(360, dpi_, 96)};
     AdjustWindowRectEx(&rect, style, FALSE, 0);
     if (!CreateWindowExW(0, windowClass, appName, style, CW_USEDEFAULT, CW_USEDEFAULT,
                         rect.right - rect.left, rect.bottom - rect.top, nullptr, nullptr, instance_, this))
@@ -134,6 +138,9 @@ void App::createControls() {
     time_ = control(L"STATIC", L"", 0, timeText, 24, 63, 400, 32);
     progress_ = control(PROGRESS_CLASSW, L"", 0, 0, 24, 166, 400, 10);
     action_ = control(L"BUTTON", L"Start Cleaning", BS_DEFPUSHBUTTON | WS_TABSTOP, startButton, 24, 244, 400, 34);
+    diagnosticStatus_ = control(L"STATIC", L"", 0, 0, 24, 288, 400, 22);
+    logButton_ = control(L"BUTTON", L"View Last Cleaning Log", BS_PUSHBUTTON | WS_TABSTOP, openLog,
+                         24, 316, 400, 30);
     redraw();
 }
 
@@ -163,19 +170,40 @@ void App::redraw() {
     }
     SetWindowTextW(status_, locked ? L"Hold Ctrl+Alt+Shift+K for 2 seconds to unlock."
         : !ready ? L"Release Ctrl+Alt+Shift+K and any mouse buttons."
-        : issue_ != Issue::none ? issueText(issue_) : L"Press Ctrl+Alt+Shift+K to start the selected mode.");
+        : issue_ != Issue::none ? issueText(issue_) : L"Press Ctrl+Alt+Shift+K, then release all four keys to start.");
     SetWindowTextW(action_, ready ? L"Start Cleaning" : locked ? L"Unlock Keyboard" : L"Cancel");
     ShowWindow(action_, locked && pointer ? SW_HIDE : SW_SHOW);
     EnableWindow(action_, phase_ != Phase::draining);
+    redrawDiagnostics();
+}
+
+void App::redrawDiagnostics() {
+    SetWindowTextW(diagnosticStatus_, diagnostics_.incomplete() ? L"Diagnostics incomplete." : L"");
+    EnableWindow(logButton_, phase_ == Phase::ready && !diagnostics_.latestLog().empty());
+}
+
+void App::openDiagnostics() {
+    if (phase_ != Phase::ready) return;
+    const auto path = diagnostics_.latestLog();
+    if (path.empty()) return;
+    const auto arguments = L"\"" + path + L"\"";
+    wchar_t system[MAX_PATH]{};
+    if (const auto size = GetSystemDirectoryW(system, static_cast<UINT>(std::size(system))); size && size < std::size(system)) {
+        const auto editor = std::wstring(system) + L"\\notepad.exe";
+        if (reinterpret_cast<INT_PTR>(ShellExecuteW(window_, L"open", editor.c_str(), arguments.c_str(),
+                                                     nullptr, SW_SHOWNORMAL)) > 32) return;
+    }
+    MessageBoxW(window_, path.c_str(), L"Cleaning log location", MB_OK);
 }
 
 void App::show(bool activate) {
     if (activate) {
         ShowWindow(window_, SW_RESTORE);
         SetForegroundWindow(window_);
-    } else if (!IsWindowVisible(window_) || IsIconic(window_)) {
+    } else {
         if (IsIconic(window_)) ShowWindow(window_, SW_SHOWNOACTIVATE);
-        SetWindowPos(window_, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        SetWindowPos(window_, HWND_TOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
     }
 }
 
@@ -214,6 +242,8 @@ void App::trayMenu() {
         AppendMenuW(menu, flags, mode == Mode::both ? keyboardAndPointer : keyboardOnly, menuLabel(mode));
     }
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING | (phase_ == Phase::ready && !diagnostics_.latestLog().empty() ? 0 : MF_GRAYED),
+                openLog, L"View Last Cleaning Log");
     AppendMenuW(menu, MF_STRING, trayExit, L"Exit");
     POINT pos{};
     GetCursorPos(&pos);
@@ -232,6 +262,7 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
         taskbarCreated_ = RegisterWindowMessageW(L"TaskbarCreated");
         addTray();
         WTSRegisterSessionNotification(window_, NOTIFY_FOR_THIS_SESSION);
+        diagnostics_.launch(window_);
         if (!worker_.launch(window_)) return -1;
         worker_.select(mode_);
         return 0;
@@ -245,9 +276,19 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
         seconds_ = LOWORD(l);
         hold_ = HIWORD(l);
         redraw();
-        if (last != phase_ && (phase_ == Phase::locked || phase_ == Phase::preparing)) show(false);
+        if (last != phase_) {
+            if (phase_ == Phase::locked || phase_ == Phase::preparing) {
+                show(false);
+            } else if (last == Phase::locked || last == Phase::preparing) {
+                SetWindowPos(window_, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+        }
         return 0;
     }
+    case diagnosticsChangedMessage: redrawDiagnostics(); return 0;
+    case WM_INPUT:
+        diagnostics_.rawInput(reinterpret_cast<HRAWINPUT>(l));
+        break;
     case WM_COMMAND:
         switch (LOWORD(w)) {
         case keyboardOnly: select(Mode::keyboard); return 0;
@@ -258,6 +299,7 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
             return 0;
         case trayOpen: show(true); return 0;
         case trayExit: DestroyWindow(window_); return 0;
+        case openLog: openDiagnostics(); return 0;
         }
         break;
     case trayMessage:
@@ -286,6 +328,7 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
         return 0;
     case WM_DESTROY: {
         worker_.shutdown();
+        diagnostics_.shutdown();
         WTSUnRegisterSessionNotification(window_);
         NOTIFYICONDATAW icon{sizeof(icon)};
         icon.hWnd = window_;

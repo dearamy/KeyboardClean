@@ -73,6 +73,10 @@ void InputWorker::run(HANDLE ready) {
         }
         if (!done) tick();
     }
+    if (phase_ != Phase::ready) {
+        issue_ = Issue::applicationExit;
+        end();
+    }
     unregisterStart();
     releaseAll();
     current_ = nullptr;
@@ -125,6 +129,7 @@ void InputWorker::tick() {
         SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
         break;
     case Phase::locked:
+        if (GetTickCount64() - countStart_ >= 1000) flushInputCounts();
         if (auto reason = timeline_->ended(now)) {
             issue_ = *reason == End::timeout ? Issue::timedOut : Issue::shortcutUnlock;
             end(true);
@@ -139,6 +144,7 @@ void InputWorker::tick() {
 
 void InputWorker::end(bool drain) {
     if (phase_ == Phase::ready) return;
+    if (phase_ == Phase::locked) flushInputCounts();
     SetThreadExecutionState(ES_CONTINUOUS);
     if (drain && timeline_ && timeline_->pressed().any()) {
         tail_ = timeline_->pressed();
@@ -174,10 +180,22 @@ void InputWorker::publish() {
         | (static_cast<WPARAM>(issue) << 16);
     const auto now = Clock::now();
     const LPARAM time = timeline_ ? MAKELPARAM(timeline_->seconds(now), timeline_->progress(now)) : 0;
+    if (lastLoggedPhase_ != phase_) {
+        lastLoggedPhase_ = phase_;
+        diagnostics_.transition(phase_, mode_, issue_);
+        if (phase_ == Phase::locked) countStart_ = GetTickCount64();
+    }
     if (lastStatus_ == status && lastTime_ == time) return;
     lastStatus_ = status;
     lastTime_ = time;
     PostMessageW(window_, inputStateMessage, status, time);
+}
+
+void InputWorker::flushInputCounts() {
+    const auto now = GetTickCount64();
+    diagnostics_.counted(countStart_, now, inputCounts_);
+    countStart_ = now;
+    inputCounts_ = {};
 }
 
 bool InputWorker::installKeyboard() {
@@ -198,6 +216,9 @@ void InputWorker::releaseAll() {
 
 bool InputWorker::key(unsigned vk, bool down) {
     if (phase_ == Phase::locked) {
+        if (vk == VK_SLEEP) ++inputCounts_.system;
+        else if (vk >= VK_BROWSER_BACK && vk <= VK_LAUNCH_APP2) ++inputCounts_.media;
+        else ++inputCounts_.keyboard;
         timeline_->key(vk, down, Clock::now());
         return true;
     }

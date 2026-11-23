@@ -11,7 +11,7 @@ using namespace std::chrono_literals;
 enum class Mode { keyboard, both };
 enum class Phase { ready, preparing, locked, draining };
 enum class End { timeout, shortcut };
-enum class Issue { none, releaseInput, shortcutUnavailable, desktopUnavailable, keyboardHook, mouseHook, cursor, sessionChanged, powerChanged, displayChanged, timedOut, shortcutUnlock, cancelled };
+enum class Issue { none, releaseInput, shortcutUnavailable, desktopUnavailable, keyboardHook, mouseHook, cursor, sessionChanged, powerChanged, displayChanged, timedOut, shortcutUnlock, cancelled, applicationExit };
 
 inline constexpr unsigned shortcutKey = 0x4b; // K
 inline constexpr unsigned leftShift = 0xa0, rightShift = 0xa1;

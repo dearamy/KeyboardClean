@@ -1,5 +1,6 @@
 #pragma once
 #include "cursor_lock.hpp"
+#include "diagnostics.hpp"
 #include "session.hpp"
 #include <thread>
 
@@ -8,6 +9,7 @@ inline constexpr UINT inputStateMessage = WM_APP + 1;
 
 class InputWorker {
 public:
+    explicit InputWorker(Diagnostics& diagnostics) : diagnostics_(diagnostics) {}
     ~InputWorker() { shutdown(); }
     bool launch(HWND window);
     void shutdown();
@@ -27,6 +29,7 @@ private:
     void end(bool drain = false);
     void tick();
     void publish();
+    void flushInputCounts();
     void rearm();
     void unregisterStart();
     static LRESULT CALLBACK keyboardProc(int code, WPARAM message, LPARAM data);
@@ -34,6 +37,7 @@ private:
     bool key(unsigned vk, bool down);
 
     static thread_local InputWorker* current_;
+    Diagnostics& diagnostics_;
     HWND window_ = nullptr;
     std::thread thread_;
     DWORD threadId_ = 0;
@@ -43,6 +47,9 @@ private:
     std::bitset<256> tail_;
     Clock::time_point limit_{}, nextRegistration_{};
     Phase phase_ = Phase::ready;
+    Phase lastLoggedPhase_ = Phase::ready;
+    ULONGLONG countStart_ = 0;
+    InputCounts inputCounts_;
     Mode mode_ = Mode::both;
     Issue issue_ = Issue::none;
     bool registered_ = false, registrationFailed_ = false;

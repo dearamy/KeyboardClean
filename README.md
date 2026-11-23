@@ -14,7 +14,11 @@ Open `dist\KeyboardClean.exe` from the desktop you want to clean. Choose **Keybo
 
 Windows system shortcuts such as **Ctrl+Alt+Delete** and secure screens remain available. Input methods that read hardware state and system touchpad gestures can behave differently from ordinary application input.
 
+Use **View Last Cleaning Log** in the main window or tray menu after a session. Each session writes a local JSONL file under `%LOCALAPPDATA%\KeyboardClean\Logs` with lock state changes, visible top-level windows, foreground app changes, and counts of intercepted input by category. The log also counts raw HID media and system-control reports delivered during the lock. These observations can be compared by time with window events. Logs omit window titles and individual key values. Retention is seven days and 10 MB total.
+
 The build runs the session tests through CTest. For desktop integration checks, close KeyboardClean and run `.build\windows\Release\KeyboardCleanDesktopTest.exe dist\KeyboardClean.exe` in the logged-in Windows desktop. The test uses a disposable window and takes roughly 70 seconds, including one full cleaning timer.
+
+The experimental KMDF standard-keyboard filter has a separate build script at `windows\driver\build.ps1`. Pass the matching extracted 26100 Windows Driver Kit root with `-WdkRoot` and select `-Architecture x64` or `-Architecture arm64`. The script produces an unsigned build artifact for driver development. The application currently uses Win32 hooks. The driver release requires HID media filtering, an authenticated desktop-service connection, signing and installation packaging, and physical keyboard validation.
 
 ## Build and open on macOS
 
