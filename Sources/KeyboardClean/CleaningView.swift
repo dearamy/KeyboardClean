@@ -1,7 +1,7 @@
 import SwiftUI
 
 struct CleaningView: View {
-    static let size = CGSize(width: 410, height: 340)
+    static let size = CGSize(width: 420, height: 370)
     @ObservedObject var controller: SessionController
 
     var body: some View {
@@ -31,8 +31,7 @@ struct CleaningView: View {
         switch controller.display {
         case .ready: (title, icon) = ("KeyboardClean", "keyboard")
         case .preparing: (title, icon) = ("Starting Cleaning Mode", "keyboard")
-        case .locked(let mode, _, _):
-            (title, icon) = (mode.includesPointer ? "Keyboard & Trackpad Locked" : "Keyboard Locked", "lock.fill")
+        case .locked: (title, icon) = ("Cleaning in Progress", "lock.fill")
         }
 
         return HStack(spacing: 12) {
@@ -54,19 +53,6 @@ struct CleaningView: View {
             Text(notice.message)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-        } else {
-            VStack(alignment: .leading, spacing: 6) {
-                Toggle("Lock Trackpad and Mouse", isOn: Binding(
-                    get: { controller.mode.includesPointer },
-                    set: controller.setPointerLock
-                ))
-                Text(controller.mode.includesPointer
-                     ? "Auto-unlocks in 60 seconds. Use the shortcut to end sooner."
-                     : "Mouse and trackpad stay active. Auto-unlocks in 10 minutes.")
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            touchIDNote
         }
 
         if let check = controller.permissionCheck {
@@ -79,7 +65,11 @@ struct CleaningView: View {
         }
 
         if controller.notice?.showsPermissionControls != true {
+            modePicker
             shortcutStatus
+            if controller.notice == nil && controller.permissionCheck == nil {
+                touchIDNote
+            }
         }
 
         Spacer(minLength: 0)
@@ -92,8 +82,24 @@ struct CleaningView: View {
             primaryButton("Open Input Monitoring", action: InputAccess.openInputMonitoringSettings)
             permissionActions
         default:
-            primaryButton(controller.mode.includesPointer ? "Lock Keyboard & Trackpad" : "Lock Keyboard",
-                          action: controller.startCleaning)
+            primaryButton("Start Cleaning", action: controller.startCleaning)
+        }
+    }
+
+    private var modePicker: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Text("Cleaning Mode").font(.headline)
+            Picker("Cleaning Mode", selection: Binding(get: { controller.mode }, set: controller.selectMode)) {
+                ForEach(CleaningMode.allCases, id: \.self) { mode in
+                    Text(mode.title).tag(mode)
+                }
+            }
+            .pickerStyle(.radioGroup)
+            .labelsHidden()
+            Text(controller.mode.help)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -101,7 +107,7 @@ struct CleaningView: View {
     private var shortcutStatus: some View {
         if controller.shortcutAvailable {
             HStack {
-                Text("Start from any app")
+                Text("Start selected mode")
                     .foregroundStyle(.secondary)
                 Spacer()
                 shortcut
@@ -125,6 +131,9 @@ struct CleaningView: View {
 
     private func lockedContent(mode: CleaningMode, seconds: Int, holdProgress: Double) -> some View {
         Group {
+            Text("Locked: \(mode.title)")
+                .font(.headline)
+
             HStack(alignment: .firstTextBaseline) {
                 Text("Auto-unlock in")
                     .foregroundStyle(.secondary)
@@ -146,10 +155,6 @@ struct CleaningView: View {
                     .accessibilityLabel("Shortcut hold progress")
             }
 
-            if mode.includesPointer {
-                Text("The mouse is paused too.")
-                    .foregroundStyle(.secondary)
-            }
             touchIDNote
             Spacer(minLength: 0)
             if !mode.includesPointer {

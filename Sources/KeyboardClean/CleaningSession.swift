@@ -27,9 +27,23 @@ enum KeyboardInput {
     case media
 }
 
-enum CleaningMode {
+enum CleaningMode: CaseIterable, Hashable {
     case keyboardOnly
     case keyboardAndPointer
+
+    var title: String {
+        switch self {
+        case .keyboardOnly: return "Keyboard Only"
+        case .keyboardAndPointer: return "Keyboard, Trackpad & Mouse"
+        }
+    }
+
+    var help: String {
+        switch self {
+        case .keyboardOnly: return "The trackpad and mouse stay active. Auto-unlocks in 10 minutes."
+        case .keyboardAndPointer: return "Also locks any connected mouse. Auto-unlocks in 60 seconds."
+        }
+    }
 
     var duration: TimeInterval {
         self == .keyboardAndPointer ? 60 : 10 * 60

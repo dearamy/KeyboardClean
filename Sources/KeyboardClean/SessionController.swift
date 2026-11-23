@@ -111,11 +111,11 @@ final class SessionController: ObservableObject {
         }
     }
 
-    func setPointerLock(_ includesPointer: Bool) {
-        guard canStart else { return }
-        mode = includesPointer ? .keyboardAndPointer : .keyboardOnly
+    func selectMode(_ mode: CleaningMode) {
+        guard canStart, self.mode != mode else { return }
+        self.mode = mode
         permissionCheck = nil
-        UserDefaults.standard.set(includesPointer, forKey: Self.pointerPreference)
+        UserDefaults.standard.set(mode.includesPointer, forKey: Self.pointerPreference)
     }
 
     func startCleaning() {

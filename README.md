@@ -16,10 +16,8 @@ Keep the app at a consistent location after granting permissions. To preserve ac
 ## Clean your keyboard
 
 1. Open KeyboardClean and approve the macOS input control request. If no system prompt appears, click **Open Privacy & Security**. The setting name depends on your macOS version, such as **Accessibility** or **Device Control and Data Access**. Click **Check Again** to verify access. If macOS rejects an enabled entry from an older build, remove that entry and add the app shown by **Show App in Finder**. If the app still can’t start the lock, check **Input Monitoring** and reopen KeyboardClean.
-2. Press and release **Control–Option–Command–K** or click **Lock Keyboard & Trackpad**. Wait for **Keyboard & Trackpad Locked** before cleaning. This mode holds the cursor in place and pauses connected mice as well as the trackpad. KeyboardClean comes to the front to freeze the cursor and restores input if it loses focus.
-3. Hold **Control–Option–Command–K** for two seconds, or wait for the 60-second timer. Both the keyboard and pointer are restored together.
-
-Turn off **Lock Trackpad and Mouse** in the window or menu to clean the keyboard alone. In that mode, click **Unlock Keyboard**, close the panel, or wait for the ten-minute timer. The hold shortcut works in both modes.
+2. Choose **Keyboard Only** or **Keyboard, Trackpad & Mouse** in the window or under **Default Cleaning Mode** in the menu bar. Press and release **Control–Option–Command–K** or click **Start Cleaning**. Wait for **Cleaning in Progress** before wiping the keys.
+3. Hold **Control–Option–Command–K** for two seconds or let the timer end the session. **Keyboard Only** leaves the pointer active and unlocks after ten minutes. You can also click **Unlock Keyboard**. **Keyboard, Trackpad & Mouse** pauses the built-in trackpad and connected mice and unlocks after 60 seconds. KeyboardClean comes to the front to freeze the cursor and restores input if it loses focus.
 
 Use **Launch at Login** in the menu to keep the shortcut available after signing in. Use **Quit KeyboardClean** to stop it. During a cleaning session, sleep, screen lock, and user switching end the lock.
 
