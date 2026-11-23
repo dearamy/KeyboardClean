@@ -1,8 +1,22 @@
 # KeyboardClean
 
-KeyboardClean is a macOS menu bar utility that pauses input so you can wipe your keyboard and trackpad.
+KeyboardClean pauses input while you wipe your keyboard, trackpad, and mouse. It runs from the Windows system tray or the macOS menu bar.
 
-## Build and open
+## Windows
+
+Build on Windows 11 x64 with CMake 3.24 or newer and Visual Studio C++ desktop tools. From the repository root, run:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\windows\build.ps1
+```
+
+Open `dist\KeyboardClean.exe` from the desktop you want to clean. Choose **Keyboard Only** (10 minutes) or **Keyboard, Trackpad & Mouse** (60 seconds). Click **Start Cleaning** or press and release **Ctrl+Alt+Shift+K**. Hold the same chord for two seconds to unlock early. The **Unlock Keyboard** button also works in keyboard-only mode. Use the tray icon to reopen or exit KeyboardClean.
+
+Windows system shortcuts such as **Ctrl+Alt+Delete** and secure screens remain available. Input methods that read hardware state and system touchpad gestures can behave differently from ordinary application input.
+
+The build runs the session tests through CTest. For desktop integration checks, close KeyboardClean and run `.build\windows\Release\KeyboardCleanDesktopTest.exe dist\KeyboardClean.exe` in the logged-in Windows desktop. The test uses a disposable window and takes roughly 70 seconds, including one full cleaning timer.
+
+## Build and open on macOS
 
 Use macOS 13 or later and Xcode or Command Line Tools with Swift 6.
 
