@@ -1,7 +1,7 @@
 import SwiftUI
 
 struct CleaningView: View {
-    static let size = CGSize(width: 390, height: 300)
+    static let size = CGSize(width: 410, height: 340)
     @ObservedObject var controller: SessionController
 
     var body: some View {
@@ -11,12 +11,12 @@ struct CleaningView: View {
             case .ready:
                 readyContent
             case .preparing:
-                Text("Release the shortcut to start cleaning.")
+                Text("Release the shortcut and pointer buttons to start cleaning.")
                     .foregroundStyle(.secondary)
                 Spacer(minLength: 0)
                 primaryButton("Cancel", action: controller.endFromWindow)
-            case let .locked(seconds, holdProgress):
-                lockedContent(seconds: seconds, holdProgress: holdProgress)
+            case let .locked(mode, seconds, holdProgress):
+                lockedContent(mode: mode, seconds: seconds, holdProgress: holdProgress)
             }
         }
         .padding(.horizontal, 24)
@@ -31,7 +31,8 @@ struct CleaningView: View {
         switch controller.display {
         case .ready: (title, icon) = ("KeyboardClean", "keyboard")
         case .preparing: (title, icon) = ("Starting Cleaning Mode", "keyboard")
-        case .locked: (title, icon) = ("Keyboard Locked", "lock.fill")
+        case .locked(let mode, _, _):
+            (title, icon) = (mode.includesPointer ? "Keyboard & Trackpad Locked" : "Keyboard Locked", "lock.fill")
         }
 
         return HStack(spacing: 12) {
@@ -54,11 +55,50 @@ struct CleaningView: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         } else {
-            Text("Pause keyboard input while you wipe the keys. Your mouse and trackpad stay active.")
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            VStack(alignment: .leading, spacing: 6) {
+                Toggle("Lock Trackpad and Mouse", isOn: Binding(
+                    get: { controller.mode.includesPointer },
+                    set: controller.setPointerLock
+                ))
+                Text(controller.mode.includesPointer
+                     ? "Auto-unlocks in 60 seconds. Use the shortcut to end sooner."
+                     : "Mouse and trackpad stay active. Auto-unlocks in 10 minutes.")
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            touchIDNote
         }
 
+        if let check = controller.permissionCheck {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(check.summary).fontWeight(.medium)
+                Text("Checked at \(check.checkedAt.formatted(.dateTime.hour().minute().second()))")
+                    .foregroundStyle(.secondary)
+            }
+            .font(.callout)
+        }
+
+        if controller.notice?.showsPermissionControls != true {
+            shortcutStatus
+        }
+
+        Spacer(minLength: 0)
+
+        switch controller.notice {
+        case .accessRequired:
+            primaryButton("Open Privacy & Security", action: InputAccess.openAccessibilitySettings)
+            permissionActions
+        case .tapUnavailable:
+            primaryButton("Open Input Monitoring", action: InputAccess.openInputMonitoringSettings)
+            permissionActions
+        default:
+            primaryButton(controller.mode.includesPointer ? "Lock Keyboard & Trackpad" : "Lock Keyboard",
+                          action: controller.startCleaning)
+        }
+    }
+
+    @ViewBuilder
+    private var shortcutStatus: some View {
         if controller.shortcutAvailable {
             HStack {
                 Text("Start from any app")
@@ -73,23 +113,17 @@ struct CleaningView: View {
                 .foregroundStyle(.secondary)
         }
 
-        Spacer(minLength: 0)
+    }
 
-        switch controller.notice {
-        case .accessRequired:
-            primaryButton("Open Accessibility Settings", action: InputAccess.openAccessibilitySettings)
+    private var permissionActions: some View {
+        HStack {
+            Button("Show App in Finder", action: InputAccess.revealApp)
+            Spacer()
             Button("Check Again", action: controller.checkPermissionAgain)
-                .frame(maxWidth: .infinity)
-        case .tapUnavailable:
-            primaryButton("Open Input Monitoring", action: InputAccess.openInputMonitoringSettings)
-            Button("Check Again", action: controller.checkPermissionAgain)
-                .frame(maxWidth: .infinity)
-        default:
-            primaryButton("Lock Keyboard", action: controller.startCleaning)
         }
     }
 
-    private func lockedContent(seconds: Int, holdProgress: Double) -> some View {
+    private func lockedContent(mode: CleaningMode, seconds: Int, holdProgress: Double) -> some View {
         Group {
             HStack(alignment: .firstTextBaseline) {
                 Text("Auto-unlock in")
@@ -112,9 +146,22 @@ struct CleaningView: View {
                     .accessibilityLabel("Shortcut hold progress")
             }
 
+            if mode.includesPointer {
+                Text("The mouse is paused too.")
+                    .foregroundStyle(.secondary)
+            }
+            touchIDNote
             Spacer(minLength: 0)
-            primaryButton("Unlock Keyboard", action: controller.endFromWindow)
+            if !mode.includesPointer {
+                primaryButton("Unlock Keyboard", action: controller.endFromWindow)
+            }
         }
+    }
+
+    private var touchIDNote: some View {
+        Label("Pressing Touch ID can still lock your Mac.", systemImage: "touchid")
+            .font(.callout)
+            .foregroundStyle(.secondary)
     }
 
     private var shortcut: some View {

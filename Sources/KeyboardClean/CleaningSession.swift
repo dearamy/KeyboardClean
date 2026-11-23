@@ -27,23 +27,35 @@ enum KeyboardInput {
     case media
 }
 
+enum CleaningMode {
+    case keyboardOnly
+    case keyboardAndPointer
+
+    var duration: TimeInterval {
+        self == .keyboardAndPointer ? 60 : 10 * 60
+    }
+
+    var includesPointer: Bool { self == .keyboardAndPointer }
+}
+
 struct CleaningSession {
     enum EndReason: Equatable {
         case timeout
         case shortcut
     }
 
-    static let duration: TimeInterval = 10 * 60
     static let holdDuration: TimeInterval = 2
 
+    let mode: CleaningMode
     private let deadline: TimeInterval
     private var completed: EndReason?
     private var holdStartedAt: TimeInterval?
     private var suppressedKeys: Set<CGKeyCode> = []
     private var modifiers: CGEventFlags = []
 
-    init(startedAt: TimeInterval) {
-        deadline = startedAt + Self.duration
+    init(startedAt: TimeInterval, mode: CleaningMode) {
+        self.mode = mode
+        deadline = startedAt + mode.duration
     }
 
     mutating func receive(_ input: KeyboardInput, at now: TimeInterval) {

@@ -11,17 +11,28 @@ enum InputAccess {
         IsSecureEventInputEnabled()
     }
 
-    static func openAccessibilitySettings() {
-        if !canControlInput {
+    static func requestControlAccess() {
+        guard !canControlInput else { return }
+        if #available(macOS 27, *) {
+            _ = CGRequestPostEventAccess()
+        } else {
             let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true]
             _ = AXIsProcessTrustedWithOptions(options as CFDictionary)
         }
+    }
+
+    static func openAccessibilitySettings() {
+        requestControlAccess()
         openPrivacyPane("Privacy_Accessibility")
     }
 
     static func openInputMonitoringSettings() {
         if !CGPreflightListenEventAccess() { _ = CGRequestListenEventAccess() }
         openPrivacyPane("Privacy_ListenEvent")
+    }
+
+    static func revealApp() {
+        NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
     }
 
     private static func openPrivacyPane(_ name: String) {

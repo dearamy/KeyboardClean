@@ -26,6 +26,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     private var subscription: AnyCancellable?
 
     private lazy var toggleItem = menuItem("Lock Keyboard", action: #selector(startFromMenu))
+    private lazy var pointerItem = menuItem("Lock Trackpad and Mouse", action: #selector(togglePointerLock))
     private lazy var loginItem = menuItem("Launch at Login", action: #selector(toggleLogin))
     private lazy var loginSettingsItem = menuItem("Open Login Items Settings", action: #selector(openLoginSettings))
 
@@ -49,6 +50,10 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         if let statusItem { NSStatusBar.system.removeStatusItem(statusItem) }
     }
 
+    func applicationWillResignActive(_ notification: Notification) {
+        controller.endOnDeactivation()
+    }
+
     private func installStatusMenu() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         statusItem = item
@@ -56,6 +61,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         statusMenu.autoenablesItems = false
         statusMenu.addItem(menuItem("Open KeyboardClean", action: #selector(openPanel)))
         statusMenu.addItem(toggleItem)
+        statusMenu.addItem(pointerItem)
         statusMenu.addItem(.separator())
         statusMenu.addItem(loginItem)
         statusMenu.addItem(loginSettingsItem)
@@ -77,7 +83,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
 
     private func updateStatusIcon(locked: Bool) {
-        let label = locked ? "KeyboardClean — Keyboard Locked" : "KeyboardClean"
+        let label = locked ? "KeyboardClean — Cleaning Mode Active" : "KeyboardClean"
         let image = NSImage(systemSymbolName: locked ? "lock.fill" : "keyboard",
                             accessibilityDescription: label)
         image?.isTemplate = true
@@ -88,12 +94,14 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
 
     func menuWillOpen(_ menu: NSMenu) {
         switch controller.display {
-        case .ready: toggleItem.title = "Lock Keyboard"
+        case .ready: toggleItem.title = controller.mode.includesPointer ? "Lock Keyboard & Trackpad" : "Lock Keyboard"
         case .preparing: toggleItem.title = "Cancel"
-        case .locked: toggleItem.title = "Unlock Keyboard"
+        case .locked: toggleItem.title = "End Cleaning Mode"
         }
         toggleItem.action = controller.canEnd ? #selector(endFromMenu) : #selector(startFromMenu)
         toggleItem.isEnabled = controller.canStart || controller.canEnd
+        pointerItem.state = controller.mode.includesPointer ? .on : .off
+        pointerItem.isEnabled = controller.canStart
 
         let status = SMAppService.mainApp.status
         loginItem.state = status == .enabled || status == .requiresApproval ? .on : .off
@@ -161,6 +169,10 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
 
     @objc private func endFromMenu() {
         controller.endFromWindow()
+    }
+
+    @objc private func togglePointerLock() {
+        controller.setPointerLock(!controller.mode.includesPointer)
     }
 
     @objc private func toggleLogin() {

@@ -7,7 +7,7 @@ final class SessionController: ObservableObject {
     enum Display: Equatable {
         case ready
         case preparing
-        case locked(seconds: Int, holdProgress: Double)
+        case locked(mode: CleaningMode, seconds: Int, holdProgress: Double)
     }
 
     enum Notice: Equatable {
@@ -15,45 +15,66 @@ final class SessionController: ObservableObject {
         case tapUnavailable
         case secureInput
         case releaseKeys
+        case cursorUnavailable
+        case focusLost
         case interrupted
         case login(String)
+
+        var showsPermissionControls: Bool {
+            self == .accessRequired || self == .tapUnavailable
+        }
 
         var message: String {
             switch self {
             case .accessRequired:
-                return "Allow KeyboardClean in Privacy & Security › Accessibility, then check again."
+                return "Approve KeyboardClean in the macOS prompt, then check again. If no prompt appears, open Privacy & Security."
             case .tapUnavailable:
-                return "macOS didn’t allow the keyboard lock. Check Accessibility and Input Monitoring, then reopen KeyboardClean."
+                return "macOS didn’t allow the selected input lock. Check Accessibility and Input Monitoring, then reopen KeyboardClean."
             case .secureInput:
                 return "Secure Keyboard Entry is active. Leave the password field or close the app using secure input, then try again."
             case .releaseKeys:
-                return "Release K and the modifier keys before starting a cleaning session."
+                return "Release the shortcut and any held pointer buttons, then try again."
+            case .cursorUnavailable:
+                return "KeyboardClean couldn’t freeze the pointer. Bring its window to the front and try again."
+            case .focusLost:
+                return "Cleaning ended when another app became active. Your keyboard and pointer are available again."
             case .interrupted:
-                return "The keyboard lock stopped. Your keyboard is available."
+                return "Cleaning mode stopped. Input is available again."
             case .login(let message):
                 return message
             }
         }
     }
 
+    struct PermissionCheck {
+        let summary: String
+        let checkedAt = Date()
+    }
+
     private enum Phase {
         case idle
-        case preparing(until: TimeInterval)
+        case preparing(mode: CleaningMode, until: TimeInterval)
         case locked(CleaningSession)
         case draining(KeyboardReleaseFilter)
     }
 
     @Published private(set) var display: Display = .ready
     @Published private(set) var notice: Notice?
+    @Published private(set) var permissionCheck: PermissionCheck?
     @Published private(set) var shortcutAvailable = true
+    @Published private(set) var mode: CleaningMode
 
     var showWindow: (() -> Void)?
     var hideWindow: (() -> Void)?
 
-    private let blocker = KeyboardBlocker()
+    private static let pointerPreference = "lockTrackpadAndMouse"
+    private static let didRequestControlAccess = "didRequestControlAccessOnLaunch"
+    private let blocker = InputBlocker()
     private let hotKey = HotKeyManager()
     private var phase: Phase = .idle
     private var timer: Timer?
+    private var keepDisplayAwake: NSObjectProtocol?
+    private var cursorIsFrozen = false
     private var nextHealthCheck: TimeInterval = 0
 
     private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
@@ -71,6 +92,8 @@ final class SessionController: ObservableObject {
     }
 
     init() {
+        let includesPointer = UserDefaults.standard.object(forKey: Self.pointerPreference) as? Bool ?? true
+        mode = includesPointer ? .keyboardAndPointer : .keyboardOnly
         hotKey.onPress = { [weak self] in self?.startCleaning() }
         blocker.shouldSuppress = { [weak self] input in self?.filter(input) ?? false }
     }
@@ -80,12 +103,25 @@ final class SessionController: ObservableObject {
         if !InputAccess.canControlInput {
             notice = .accessRequired
             showWindow?()
+            let defaults = UserDefaults.standard
+            if !defaults.bool(forKey: Self.didRequestControlAccess) {
+                defaults.set(true, forKey: Self.didRequestControlAccess)
+                DispatchQueue.main.async { InputAccess.requestControlAccess() }
+            }
         }
+    }
+
+    func setPointerLock(_ includesPointer: Bool) {
+        guard canStart else { return }
+        mode = includesPointer ? .keyboardAndPointer : .keyboardOnly
+        permissionCheck = nil
+        UserDefaults.standard.set(includesPointer, forKey: Self.pointerPreference)
     }
 
     func startCleaning() {
         guard canStart else { return }
         notice = nil
+        permissionCheck = nil
         guard InputAccess.canControlInput else {
             showNotice(.accessRequired)
             return
@@ -96,9 +132,10 @@ final class SessionController: ObservableObject {
         }
 
         // Keep the Carbon registration until the press that started this request is released.
-        phase = .preparing(until: now + 3)
+        phase = .preparing(mode: mode, until: now + 3)
         setDisplay(.preparing)
         showWindow?()
+        if mode.includesPointer { activateForPointerLock() }
         tick()
         if canEnd { ensureTimer() }
     }
@@ -121,22 +158,42 @@ final class SessionController: ObservableObject {
         hideWindow?()
     }
 
+    func endOnDeactivation() {
+        // Reconnect the cursor before Core Graphics takes away foreground access.
+        if cursorIsFrozen {
+            reset()
+            notice = .focusLost
+        }
+    }
+
     func checkPermissionAgain() {
+        guard canStart else { return }
         if !InputAccess.canControlInput {
             notice = .accessRequired
-        } else if notice == .accessRequired || notice == .tapUnavailable {
+            permissionCheck = PermissionCheck(summary: "macOS still hasn’t authorized this copy.")
+        } else if InputAccess.secureInputIsOn {
+            notice = .secureInput
+            permissionCheck = PermissionCheck(summary: "Permission granted. Secure Keyboard Entry is active.")
+        } else if InputBlocker.canInstallTap(for: mode) {
             notice = nil
+            permissionCheck = PermissionCheck(summary: "Permission verified. Ready to clean.")
+        } else {
+            notice = .tapUnavailable
+            permissionCheck = PermissionCheck(summary: "macOS still won’t start the input lock.")
         }
-        if canStart { rearmShortcut() }
+        rearmShortcut()
     }
 
     func showNotice(_ notice: Notice) {
+        permissionCheck = nil
         self.notice = notice
         showWindow?()
     }
 
     func stop() {
+        releasePointer()
         blocker.stop()
+        endDisplayActivity()
         hotKey.unregister()
         stopTimer()
         phase = .idle
@@ -148,12 +205,12 @@ final class SessionController: ObservableObject {
         switch phase {
         case .idle:
             rearmShortcut()
-        case .preparing(let deadline):
-            if CleaningShortcut.canStartLock {
-                startBlocking(at: time)
+        case .preparing(let mode, let deadline):
+            let released = CleaningShortcut.canStartLock && (!mode.includesPointer || InputBlocker.pointerButtonsAreReleased)
+            if released && (!mode.includesPointer || NSApp.isActive) {
+                startBlocking(mode: mode, at: time)
             } else if time >= deadline {
-                reset()
-                showNotice(.releaseKeys)
+                interrupt(released ? .cursorUnavailable : .releaseKeys)
             }
         case .locked(let session):
             guard blocker.isActive else {
@@ -174,7 +231,7 @@ final class SessionController: ObservableObject {
             if let reason = session.endReason(at: time) {
                 beginRelease(of: session, endingByShortcut: reason == .shortcut)
             } else {
-                setDisplay(.locked(seconds: session.secondsRemaining(at: time),
+                setDisplay(.locked(mode: session.mode, seconds: session.secondsRemaining(at: time),
                                    holdProgress: session.holdProgress(at: time)))
             }
         case .draining(let filter):
@@ -183,20 +240,32 @@ final class SessionController: ObservableObject {
         }
     }
 
-    private func startBlocking(at time: TimeInterval) {
+    private func startBlocking(mode: CleaningMode, at time: TimeInterval) {
         hotKey.unregister()
         guard !InputAccess.secureInputIsOn else {
             interrupt(.secureInput)
             return
         }
-        let session = CleaningSession(startedAt: time)
-        guard blocker.start() else {
+        guard blocker.start(mode: mode) else {
             interrupt(InputAccess.canControlInput ? .tapUnavailable : .accessRequired)
             return
         }
+        if mode.includesPointer {
+            guard NSApp.isActive, CGAssociateMouseAndMouseCursorPosition(0) == .success else {
+                interrupt(.cursorUnavailable)
+                return
+            }
+            cursorIsFrozen = true
+            blocker.suppressPointer = true
+        }
+        let session = CleaningSession(startedAt: time, mode: mode)
         phase = .locked(session)
         nextHealthCheck = time
-        setDisplay(.locked(seconds: session.secondsRemaining(at: time), holdProgress: 0))
+        keepDisplayAwake = ProcessInfo.processInfo.beginActivity(
+            options: [.idleDisplaySleepDisabled, .idleSystemSleepDisabled],
+            reason: "KeyboardClean countdown is visible"
+        )
+        setDisplay(.locked(mode: mode, seconds: session.secondsRemaining(at: time), holdProgress: 0))
     }
 
     private func filter(_ event: KeyboardInput) -> Bool {
@@ -216,6 +285,8 @@ final class SessionController: ObservableObject {
     }
 
     private func beginRelease(of session: CleaningSession, endingByShortcut: Bool = false) {
+        releasePointer()
+        endDisplayActivity()
         let time = now
         let filter = session.releaseFilter(at: time, endingByShortcut: endingByShortcut)
         if blocker.isActive && !filter.isFinished(at: time) {
@@ -233,7 +304,9 @@ final class SessionController: ObservableObject {
     }
 
     private func reset() {
+        releasePointer()
         blocker.stop()
+        endDisplayActivity()
         phase = .idle
         setDisplay(.ready)
         rearmShortcut()
@@ -266,5 +339,28 @@ final class SessionController: ObservableObject {
     private func stopTimer() {
         timer?.invalidate()
         timer = nil
+    }
+
+    private func endDisplayActivity() {
+        if let keepDisplayAwake {
+            ProcessInfo.processInfo.endActivity(keepDisplayAwake)
+            self.keepDisplayAwake = nil
+        }
+    }
+
+    private func activateForPointerLock() {
+        if #available(macOS 14, *) {
+            NSApp.activate()
+        } else {
+            NSApp.activate(ignoringOtherApps: true)
+        }
+    }
+
+    private func releasePointer() {
+        blocker.suppressPointer = false
+        if cursorIsFrozen {
+            _ = CGAssociateMouseAndMouseCursorPosition(1)
+            cursorIsFrozen = false
+        }
     }
 }

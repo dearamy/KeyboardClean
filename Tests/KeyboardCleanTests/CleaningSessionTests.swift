@@ -4,7 +4,7 @@ import XCTest
 
 final class CleaningSessionTests: XCTestCase {
     func testHoldingShortcutUnlocksAfterTwoSecondsEvenWithKeyRepeat() {
-        var session = CleaningSession(startedAt: 100)
+        var session = CleaningSession(startedAt: 100, mode: .keyboardOnly)
         session.receive(shortcutDown(), at: 101)
         session.receive(shortcutDown(repeated: true), at: 102)
 
@@ -14,7 +14,7 @@ final class CleaningSessionTests: XCTestCase {
     }
 
     func testReleaseAfterThresholdStillUnlocksBeforeNextTimerTick() {
-        var session = CleaningSession(startedAt: 100)
+        var session = CleaningSession(startedAt: 100, mode: .keyboardOnly)
         session.receive(shortcutDown(), at: 101)
         session.receive(.up(CleaningShortcut.key), at: 103.01)
 
@@ -23,7 +23,7 @@ final class CleaningSessionTests: XCTestCase {
 
     func testEarlyReleaseOfKeyOrModifierCancelsHold() {
         for release in [KeyboardInput.up(CleaningShortcut.key), .modifiers([.maskCommand, .maskControl])] {
-            var session = CleaningSession(startedAt: 100)
+            var session = CleaningSession(startedAt: 100, mode: .keyboardOnly)
             session.receive(shortcutDown(), at: 101)
             session.receive(release, at: 102.9)
 
@@ -33,7 +33,7 @@ final class CleaningSessionTests: XCTestCase {
     }
 
     func testStrayKeyCancelsHoldAndRepeatsCannotRestartIt() {
-        var session = CleaningSession(startedAt: 100)
+        var session = CleaningSession(startedAt: 100, mode: .keyboardOnly)
         session.receive(shortcutDown(), at: 101)
         session.receive(.down(0, flags: CleaningShortcut.flags, repeated: false), at: 102)
         session.receive(.up(0), at: 102.1)
@@ -46,7 +46,7 @@ final class CleaningSessionTests: XCTestCase {
     }
 
     func testRepeatWithoutInitialPressAndShortcutWithExtraModifierCannotUnlock() {
-        var session = CleaningSession(startedAt: 100)
+        var session = CleaningSession(startedAt: 100, mode: .keyboardOnly)
         session.receive(shortcutDown(repeated: true), at: 101)
         XCTAssertNil(session.endReason(at: 104))
 
@@ -57,7 +57,7 @@ final class CleaningSessionTests: XCTestCase {
     }
 
     func testCountdownAndTenMinuteLimit() {
-        let session = CleaningSession(startedAt: 100)
+        let session = CleaningSession(startedAt: 100, mode: .keyboardOnly)
         XCTAssertEqual(session.secondsRemaining(at: 100), 600)
         XCTAssertEqual(session.secondsRemaining(at: 699.9), 1)
         XCTAssertNil(session.endReason(at: 699.9))
@@ -65,8 +65,21 @@ final class CleaningSessionTests: XCTestCase {
         XCTAssertEqual(session.endReason(at: 700), .timeout)
     }
 
+    func testCombinedModeRestoresInputAfterOneMinute() {
+        let session = CleaningSession(startedAt: 100, mode: .keyboardAndPointer)
+        XCTAssertEqual(session.secondsRemaining(at: 100), 60)
+        XCTAssertNil(session.endReason(at: 159.99))
+        XCTAssertEqual(session.endReason(at: 160), .timeout)
+    }
+
+    func testCombinedModeKeepsKeyboardUnlockAvailable() {
+        var session = CleaningSession(startedAt: 100, mode: .keyboardAndPointer)
+        session.receive(shortcutDown(), at: 101)
+        XCTAssertEqual(session.endReason(at: 103), .shortcut)
+    }
+
     func testReleaseFilterSuppressesOldKeyTailsAndLetsNewPressesThrough() {
-        var session = CleaningSession(startedAt: 100)
+        var session = CleaningSession(startedAt: 100, mode: .keyboardOnly)
         session.receive(shortcutDown(), at: 101)
         var filter = session.releaseFilter(at: 103)
 
@@ -79,19 +92,19 @@ final class CleaningSessionTests: XCTestCase {
     }
 
     func testReleaseFilterExpiresAndDoesNotCarryIntoNextSession() {
-        var first = CleaningSession(startedAt: 100)
+        var first = CleaningSession(startedAt: 100, mode: .keyboardOnly)
         first.receive(shortcutDown(), at: 101)
         var filter = first.releaseFilter(at: 103)
         XCTAssertTrue(filter.isFinished(at: 104))
         XCTAssertFalse(filter.suppresses(shortcutDown(repeated: true), at: 104))
 
-        let next = CleaningSession(startedAt: 104)
+        let next = CleaningSession(startedAt: 104, mode: .keyboardOnly)
         XCTAssertEqual(next.holdProgress(at: 105), 0)
         XCTAssertTrue(next.releaseFilter(at: 105).isFinished(at: 105))
     }
 
     func testHoldingBeyondUnlockKeepsOnlyTheOldPressFiltered() {
-        var session = CleaningSession(startedAt: 100)
+        var session = CleaningSession(startedAt: 100, mode: .keyboardOnly)
         session.receive(shortcutDown(), at: 101)
         var filter = session.releaseFilter(at: 103, endingByShortcut: true)
         XCTAssertFalse(filter.isFinished(at: 105, shortcutReleased: false))

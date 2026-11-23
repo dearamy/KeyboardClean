@@ -7,3 +7,4 @@ xcuserdata/
 *.xcuserstate
 .env
 .env.*
+/.keyboardclean-signing-identity
