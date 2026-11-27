@@ -1,26 +1,75 @@
 #include "app_ui.hpp"
+#include "autostart.hpp"
+#include "glass_renderer.hpp"
+#include "glass_theme.hpp"
+#include "glass_uia.hpp"
 #include "input_worker.hpp"
+#include "resource.h"
+#include "settings.hpp"
 #include <commctrl.h>
+#include <objbase.h>
+#include <roapi.h>
 #include <shellapi.h>
+#include <shobjidl.h>
+#include <windowsx.h>
 #include <wtsapi32.h>
 #include <algorithm>
+#include <cmath>
 #include <cwchar>
 #include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
 
 #pragma comment(linker, "/manifestdependency:\"type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
 namespace clean {
 namespace {
 constexpr UINT trayMessage = WM_APP + 2;
+constexpr UINT backdropFrameMessage = WM_APP + 12;
 constexpr UINT trayId = 1;
+constexpr UINT_PTR animTimerId = 1;
 constexpr wchar_t appName[] = L"KeyboardClean";
-constexpr wchar_t preferences[] = L"Software\\KeyboardClean";
 constexpr wchar_t instanceName[] = L"Local\\KeyboardClean.Instance";
 
-const wchar_t* issueText(Issue issue) {
+struct LaunchOptions {
+    bool background = false;
+    bool noAutoStart = false;
+    bool testFailRenderPreparing = false;
+    bool testFailRenderLocked = false;
+    bool testSimulateDeviceLoss = false;
+    bool testSimulateDeviceLossGdi = false;
+    std::wstring settingsKey;
+};
+
+LaunchOptions parseOptions(const wchar_t* cmdLine) {
+    LaunchOptions opts{};
+    if (!cmdLine || !*cmdLine) return opts;
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(cmdLine, &argc);
+    if (!argv) return opts;
+    for (int i = 0; i < argc; ++i) {
+        const std::wstring_view arg(argv[i]);
+        if (arg == L"--background") opts.background = true;
+        else if (arg == L"--no-autostart") opts.noAutoStart = true;
+        else if (arg == L"--test-fail-render-preparing") opts.testFailRenderPreparing = true;
+        else if (arg == L"--test-fail-render-locked") opts.testFailRenderLocked = true;
+        else if (arg == L"--test-simulate-device-loss") opts.testSimulateDeviceLoss = true;
+        else if (arg == L"--test-simulate-device-loss-gdi") {
+            opts.testSimulateDeviceLoss = true;
+            opts.testSimulateDeviceLossGdi = true;
+        } else if (arg == L"--settings-key" && i + 1 < argc) {
+            opts.settingsKey = argv[++i];
+        }
+    }
+    LocalFree(argv);
+    return opts;
+}
+
+std::wstring issueText(Issue issue, const Shortcut& shortcut) {
     switch (issue) {
     case Issue::releaseInput: return L"Release the shortcut and any mouse buttons, then try again.";
-    case Issue::shortcutUnavailable: return L"The shortcut is in use. Start from this window or the tray.";
+    case Issue::shortcutUnavailable: return L"The shortcut is in use. Change it in Settings or start from here.";
     case Issue::desktopUnavailable: return L"Open KeyboardClean on your active Windows desktop.";
     case Issue::keyboardHook: return L"Windows could not start the keyboard lock.";
     case Issue::mouseHook: return L"Windows could not start the mouse lock. Input is available.";
@@ -29,74 +78,388 @@ const wchar_t* issueText(Issue issue) {
     case Issue::powerChanged: return L"Cleaning ended when Windows went to sleep.";
     case Issue::displayChanged: return L"Cleaning ended when the display configuration changed.";
     case Issue::timedOut: return L"Timer finished. Input is available.";
-    case Issue::shortcutUnlock: return L"Unlocked with Ctrl+Alt+Shift+K.";
+    case Issue::shortcutUnlock: return L"Unlocked with " + formatShortcut(shortcut) + L".";
     case Issue::cancelled: return L"Cleaning ended. Input is available.";
+    case Issue::renderFailed: return L"KeyboardClean could not display the cleaning overlay. Input is available.";
     default: return L"";
     }
 }
 
-class App {
+bool readDwordPref(const wchar_t* subKey, const wchar_t* valueName, DWORD defaultVal) {
+    DWORD val = defaultVal;
+    DWORD len = sizeof(val);
+    if (RegGetValueW(HKEY_CURRENT_USER, subKey, valueName, RRF_RT_REG_DWORD,
+                     nullptr, &val, &len) == ERROR_SUCCESS) {
+        return val != 0;
+    }
+    return defaultVal != 0;
+}
+
+bool querySystemDarkMode() {
+    return !readDwordPref(L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                          L"AppsUseLightTheme", 1);
+}
+
+bool querySystemTransparency() {
+    return readDwordPref(L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                         L"EnableTransparency", 1);
+}
+
+bool queryHighContrast() {
+    HIGHCONTRASTW hc{sizeof(hc)};
+    return SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(hc), &hc, 0)
+        && ((hc.dwFlags & HCF_HIGHCONTRASTON) != 0);
+}
+
+bool queryReducedMotion() {
+    BOOL enabled = TRUE;
+    if (SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &enabled, 0)) {
+        return enabled == FALSE;
+    }
+    return false;
+}
+
+ToggleState toUiaToggleState(AutoStartVisualState s) {
+    switch (s) {
+    case AutoStartVisualState::on: return ToggleState_On;
+    case AutoStartVisualState::indeterminate: return ToggleState_Indeterminate;
+    case AutoStartVisualState::off:
+    case AutoStartVisualState::disabledByWindows:
+    default: return ToggleState_Off;
+    }
+}
+
+HitTarget uiaToHit(UiaNodeId id) {
+    switch (id) {
+    case UiaNodeId::settingsButton: return HitTarget::settingsButton;
+    case UiaNodeId::backButton: return HitTarget::backButton;
+    case UiaNodeId::lockSummary: return HitTarget::lockSummaryCard;
+    case UiaNodeId::primaryAction: return HitTarget::primaryAction;
+    case UiaNodeId::viewLog: return HitTarget::viewLog;
+    case UiaNodeId::closeButton: return HitTarget::closeButton;
+    case UiaNodeId::lockKeyboardToggle: return HitTarget::lockKeyboardSwitch;
+    case UiaNodeId::lockPointerToggle: return HitTarget::lockPointerSwitch;
+    case UiaNodeId::shortcutRecordButton: return HitTarget::shortcutRecordButton;
+    case UiaNodeId::shortcutResetButton: return HitTarget::shortcutResetButton;
+    case UiaNodeId::autoStartToggle: return HitTarget::autoStartSwitch;
+    case UiaNodeId::startupSettings: return HitTarget::startupSettings;
+    default: return HitTarget::none;
+    }
+}
+
+UiaNodeId hitToUia(HitTarget hit) {
+    switch (hit) {
+    case HitTarget::settingsButton: return UiaNodeId::settingsButton;
+    case HitTarget::backButton: return UiaNodeId::backButton;
+    case HitTarget::lockSummaryCard: return UiaNodeId::lockSummary;
+    case HitTarget::primaryAction: return UiaNodeId::primaryAction;
+    case HitTarget::viewLog: return UiaNodeId::viewLog;
+    case HitTarget::closeButton: return UiaNodeId::closeButton;
+    case HitTarget::lockKeyboardSwitch: return UiaNodeId::lockKeyboardToggle;
+    case HitTarget::lockPointerSwitch: return UiaNodeId::lockPointerToggle;
+    case HitTarget::shortcutRecordButton: return UiaNodeId::shortcutRecordButton;
+    case HitTarget::shortcutResetButton: return UiaNodeId::shortcutResetButton;
+    case HitTarget::autoStartSwitch: return UiaNodeId::autoStartToggle;
+    case HitTarget::startupSettings: return UiaNodeId::startupSettings;
+    default: return UiaNodeId::root;
+    }
+}
+
+std::wstring escapeMenuAmpersands(std::wstring_view text) {
+    std::wstring out;
+    out.reserve(text.size() + 4);
+    for (wchar_t ch : text) {
+        if (ch == L'&') out += L"&&";
+        else out.push_back(ch);
+    }
+    return out;
+}
+
+AutoStartPaths makeAutoStartPaths(const std::wstring& settingsKey) {
+    AutoStartPaths paths{};
+    if (!settingsKey.empty()) {
+        paths.runKey = settingsKey + L"\\Run";
+        paths.approvedKey = settingsKey + L"\\StartupApproved";
+        paths.prefKey = settingsKey;
+    }
+    return paths;
+}
+
+DipRect intersectDip(const DipRect& a, const DipRect& b) {
+    DipRect r{
+        std::max(a.left, b.left),
+        std::max(a.top, b.top),
+        std::min(a.right, b.right),
+        std::min(a.bottom, b.bottom)
+    };
+    return r.empty() ? DipRect{} : r;
+}
+
+bool isSettingsScrollNode(UiaNodeId id) {
+    switch (id) {
+    case UiaNodeId::lockKeyboardToggle:
+    case UiaNodeId::lockPointerToggle:
+    case UiaNodeId::shortcutRecordButton:
+    case UiaNodeId::shortcutResetButton:
+    case UiaNodeId::autoStartToggle:
+    case UiaNodeId::startupSettings:
+        return true;
+    default:
+        return false;
+    }
+}
+
+class App final : public UiaHostCallback {
 public:
-    explicit App(HINSTANCE instance) : instance_(instance) {
-        DWORD value = 1, length = sizeof(value);
-        if (RegGetValueW(HKEY_CURRENT_USER, preferences, L"LockPointer", RRF_RT_REG_DWORD,
-                         nullptr, &value, &length) == ERROR_SUCCESS && value == 0) mode_ = Mode::keyboard;
+    App(HINSTANCE instance, LaunchOptions opts)
+        : instance_(instance),
+          options_(std::move(opts)),
+          settingsStore_(options_.settingsKey),
+          autoStart_({}, makeAutoStartPaths(options_.settingsKey)) {
+        settings_ = settingsStore_.load();
+        activeTargets_ = settings_.targets;
+        activeShortcut_ = settings_.lockShortcut;
+    }
+    ~App() override {
+        destroyIcons();
     }
     int run();
+
+    // UiaHostCallback
+    bool uiaIsVisible(UiaNodeId id) const override;
+    bool uiaIsEnabled(UiaNodeId id) const override;
+    bool uiaIsOffscreen(UiaNodeId id) const override;
+    bool uiaIsWindowVisible() const override { return window_ && IsWindowVisible(window_) != FALSE; }
+    RECT uiaScreenRect(UiaNodeId id) const override;
+    std::wstring uiaName(UiaNodeId id) const override;
+    ToggleState uiaToggleState(UiaNodeId id) const override;
+    UiaNodeId uiaFocusedNode() const override { return hitToUia(focused_); }
+    void uiaSetFocus(UiaNodeId id) override;
+    bool uiaInvoke(UiaNodeId id) override;
+    bool uiaToggle(UiaNodeId id) override;
+    UiaNodeId uiaHitTestScreenPoint(int xPx, int yPx) const override;
+
 private:
     static LRESULT CALLBACK dispatch(HWND, UINT, WPARAM, LPARAM);
+    static LRESULT CALLBACK veilDispatch(HWND, UINT, WPARAM, LPARAM);
     LRESULT message(UINT, WPARAM, LPARAM);
-    HWND control(const wchar_t* type, const wchar_t* label, DWORD style, int id, int x, int y, int width, int height);
-    void createControls();
-    void redraw();
+
+    void loadIconsForDpi(int dpi);
+    void destroyIcons();
+    void createProxyControls();
+    void createVeilWindow();
+    void refreshSystemAppearance();
+    void refreshAutoStart(bool allowInteractiveSync);
+    void recomputeLayout();
+    void syncProxies();
+    void syncVeil();
+    void syncAnimationTimer();
+    void positionOnCursorMonitor(bool forceCenter);
+    void clampWindowToMonitor(HMONITOR monitor, const RECT* suggestedPx, bool center);
+    bool isWindowOnCurrentVirtualDesktop() const;
     void show(bool activate);
+    void hideToTray();
+    bool renderCurrentFrame();
+    GlassViewModel buildViewModel() const;
+
+    HICON trayIconForPhase() const;
     void addTray();
+    void updateTray();
     void trayMenu();
-    void select(Mode mode);
-    void redrawDiagnostics();
+
+    void openSettingsPage();
+    void closeSettingsPage();
+    void toggleLockTarget(bool isKeyboard);
+    void beginShortcutRecording();
+    void cancelShortcutRecording();
+    void toggleAutoStartAction();
+    bool isTargetVisible(HitTarget target) const;
+    bool isTargetEnabled(HitTarget target) const;
+    void clearStaleFocus();
+    DipRect dipRectForNode(UiaNodeId id) const;
+    void invokeTarget(HitTarget target);
     void openDiagnostics();
+    void cycleFocus(bool reverse);
+    void ensureFocusedVisibleInSettings();
+    std::vector<HitTarget> focusableTargets() const;
+
+    std::wstring currentStatusText() const;
+    std::wstring currentPrimaryActionText() const;
+    std::wstring currentAutoStartSubtext() const;
+    std::wstring currentLockNoteText() const;
+    std::wstring currentShortcutFeedback() const;
+    bool currentShortcutFeedbackIsError() const;
 
     HINSTANCE instance_;
-    HWND window_ = nullptr, keyboard_ = nullptr, both_ = nullptr, title_ = nullptr, hint_ = nullptr,
-         status_ = nullptr, time_ = nullptr, progress_ = nullptr, action_ = nullptr;
-    HWND logButton_ = nullptr, diagnosticStatus_ = nullptr;
-    HFONT font_ = nullptr, heading_ = nullptr;
+    LaunchOptions options_;
+    SettingsStore settingsStore_;
+    AppSettings settings_{};
+
+    HWND window_ = nullptr;
+    HWND veil_ = nullptr;
+    HWND proxyStatus_ = nullptr;
+    HWND proxyTime_ = nullptr;
+    HWND proxyAction_ = nullptr;
+    HICON iconBig_ = nullptr, iconSmall_ = nullptr, lockedBig_ = nullptr, trayLocked_ = nullptr;
+    HBRUSH veilBrush_ = nullptr;
     UINT taskbarCreated_ = 0;
+
     int dpi_ = 96;
-    Mode mode_ = Mode::both;
+    int widthPx_ = 680;
+    int heightPx_ = 588;
+    GlassLayout layout_{};
+    GlassRenderer renderer_;
+    GlassUiaController uia_;
+    AutoStart autoStart_;
+    AutoStartStatus autoStartStatus_{};
+
+    AppPage page_ = AppPage::main;
+    float settingsScroll_ = 0.0f;
+    bool lockGuardHint_ = false;
+    std::wstring lockNoteErrorText_;
+
+    bool recordingShortcut_ = false;
+    std::vector<std::wstring> recordingPreviewParts_;
+    std::wstring shortcutFeedback_;
+    bool shortcutFeedbackError_ = false;
+    std::uint32_t lastShortcutEventSeq_ = 0;
+    ShortcutUpdateStatus lastShortcutStatus_ = ShortcutUpdateStatus::none;
+
+    LockTargets activeTargets_ = LockTargets::both();
+    Shortcut activeShortcut_ = Shortcut::defaultLock();
     Phase phase_ = Phase::ready;
     Issue issue_ = Issue::none;
-    int seconds_ = 0, hold_ = 0;
+    int seconds_ = 0;
+    int hold_ = 0;
+    std::uint32_t sessionId_ = 0;
+    std::uint32_t lastAckedCancelToken_ = 0;
+    bool shortcutAvailable_ = true;
+    CloseGate closeGate_{};
+
+    ULONGLONG lastSecondTick_ = 0;
+    ULONGLONG lastAnimTick_ = 0;
+    int lastAnchorSeconds_ = 0;
+    float pulsePhase_ = 0.0f;
+    float urgencyMix_ = 0.0f;
+    float togglePos_ = 0.0f;
+    bool animTimerRunning_ = false;
+    bool trackingMouse_ = false;
+    bool isActive_ = false;
+    bool destroying_ = false;
+
+    bool isDark_ = true;
+    bool transparencyEnabled_ = true;
+    bool highContrast_ = false;
+    bool reducedMotion_ = false;
+    bool win11Backdrop_ = false;
+
+    HitTarget hovered_ = HitTarget::none;
+    HitTarget pressed_ = HitTarget::none;
+    HitTarget focused_ = HitTarget::none;
+    bool showFocusRing_ = false;
+
+    bool simulatedLossFired_ = false;
+    int renderFailCount_ = 0;
+
     Diagnostics diagnostics_;
-    InputWorker worker_{diagnostics_};
+    InputWorker worker_{diagnostics_, settingsStore_};
 };
 
+void App::destroyIcons() {
+    if (iconBig_) { DestroyIcon(iconBig_); iconBig_ = nullptr; }
+    if (iconSmall_) { DestroyIcon(iconSmall_); iconSmall_ = nullptr; }
+    if (lockedBig_) { DestroyIcon(lockedBig_); lockedBig_ = nullptr; }
+    if (trayLocked_) { DestroyIcon(trayLocked_); trayLocked_ = nullptr; }
+    if (veilBrush_) { DeleteObject(veilBrush_); veilBrush_ = nullptr; }
+}
+
+void App::loadIconsForDpi(int dpi) {
+    if (iconBig_) { DestroyIcon(iconBig_); iconBig_ = nullptr; }
+    if (iconSmall_) { DestroyIcon(iconSmall_); iconSmall_ = nullptr; }
+    if (lockedBig_) { DestroyIcon(lockedBig_); lockedBig_ = nullptr; }
+    if (trayLocked_) { DestroyIcon(trayLocked_); trayLocked_ = nullptr; }
+    const auto loadSized = [&](int id, int metric) {
+        const int sz = GetSystemMetricsForDpi(metric, static_cast<UINT>(dpi));
+        return static_cast<HICON>(LoadImageW(instance_, MAKEINTRESOURCEW(id), IMAGE_ICON, sz, sz, LR_DEFAULTCOLOR));
+    };
+    iconBig_ = loadSized(IDI_APP_ICON, SM_CXICON);
+    iconSmall_ = loadSized(IDI_APP_ICON, SM_CXSMICON);
+    lockedBig_ = loadSized(IDI_TRAY_LOCKED, SM_CXICON);
+    trayLocked_ = loadSized(IDI_TRAY_LOCKED, SM_CXSMICON);
+}
+
 int App::run() {
-    INITCOMMONCONTROLSEX common{sizeof(common), ICC_PROGRESS_CLASS};
+    INITCOMMONCONTROLSEX common{sizeof(common), ICC_STANDARD_CLASSES};
     InitCommonControlsEx(&common);
+
+    win11Backdrop_ = GlassRenderer::isWin11AcrylicSupported();
+    refreshSystemAppearance();
+    refreshAutoStart(!options_.background && !options_.noAutoStart);
+
+    POINT cursor{};
+    GetCursorPos(&cursor);
+    HMONITOR mon = MonitorFromPoint(cursor, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO mi{sizeof(mi)};
+    GetMonitorInfoW(mon, &mi);
     dpi_ = static_cast<int>(GetDpiForSystem());
+    loadIconsForDpi(dpi_);
+
+    WNDCLASSEXW veilClass{sizeof(veilClass)};
+    veilClass.lpfnWndProc = veilDispatch;
+    veilClass.hInstance = instance_;
+    veilClass.lpszClassName = veilWindowClass;
+    veilClass.hbrBackground = nullptr;
+    RegisterClassExW(&veilClass);
+
     WNDCLASSEXW type{sizeof(type)};
+    type.style = CS_DBLCLKS;
     type.lpfnWndProc = dispatch;
     type.hInstance = instance_;
     type.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    type.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
-    type.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+    type.hIcon = iconBig_ ? iconBig_ : LoadIconW(nullptr, IDI_APPLICATION);
+    type.hIconSm = iconSmall_ ? iconSmall_ : type.hIcon;
+    type.hbrBackground = nullptr;
     type.lpszClassName = windowClass;
-    if (!RegisterClassExW(&type)) return 1;
-    constexpr DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    RECT rect{0, 0, MulDiv(448, dpi_, 96), MulDiv(360, dpi_, 96)};
-    AdjustWindowRectEx(&rect, style, FALSE, 0);
-    if (!CreateWindowExW(0, windowClass, appName, style, CW_USEDEFAULT, CW_USEDEFAULT,
-                        rect.right - rect.left, rect.bottom - rect.top, nullptr, nullptr, instance_, this))
+    if (!RegisterClassExW(&type)) {
+        UnregisterClassW(veilWindowClass, instance_);
         return 1;
-    show(true);
+    }
+
+    const DipSize dipSize = GlassLayout::windowSizeForWorkArea(mi.rcWork, dpi_);
+    widthPx_ = std::max(1, dipToPx(dipSize.width, dpi_));
+    heightPx_ = std::max(1, dipToPx(dipSize.height, dpi_));
+    const int initX = mi.rcWork.left + ((mi.rcWork.right - mi.rcWork.left) - widthPx_) / 2;
+    const int initY = mi.rcWork.top + ((mi.rcWork.bottom - mi.rcWork.top) - heightPx_) / 2;
+
+    if (!CreateWindowExW(0, windowClass, appName, WS_POPUP | WS_CLIPCHILDREN,
+                         initX, initY, widthPx_, heightPx_, nullptr, nullptr, instance_, this)) {
+        UnregisterClassW(windowClass, instance_);
+        UnregisterClassW(veilWindowClass, instance_);
+        return 1;
+    }
+
+    const int windowDpi = static_cast<int>(GetDpiForWindow(window_));
+    if (windowDpi > 0 && windowDpi != dpi_) {
+        dpi_ = windowDpi;
+        loadIconsForDpi(dpi_);
+        SendMessageW(window_, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(iconBig_));
+        SendMessageW(window_, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(iconSmall_));
+        clampWindowToMonitor(mon, nullptr, true);
+        updateTray();
+    }
+
+    if (!options_.background) {
+        show(true);
+    }
+
     MSG item{};
     while (GetMessageW(&item, nullptr, 0, 0) > 0) {
-        if (!IsDialogMessageW(window_, &item)) {
-            TranslateMessage(&item);
-            DispatchMessageW(&item);
-        }
+        TranslateMessage(&item);
+        DispatchMessageW(&item);
     }
+
+    UnregisterClassW(windowClass, instance_);
+    UnregisterClassW(veilWindowClass, instance_);
     return 0;
 }
 
@@ -111,75 +474,609 @@ LRESULT CALLBACK App::dispatch(HWND window, UINT code, WPARAM w, LPARAM l) {
     return app ? app->message(code, w, l) : DefWindowProcW(window, code, w, l);
 }
 
-HWND App::control(const wchar_t* type, const wchar_t* label, DWORD style, int id, int x, int y, int width, int height) {
-    HWND result = CreateWindowExW(0, type, label, WS_CHILD | WS_VISIBLE | style, MulDiv(x, dpi_, 96),
-        MulDiv(y, dpi_, 96), MulDiv(width, dpi_, 96), MulDiv(height, dpi_, 96), window_,
-        reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), instance_, nullptr);
-    SendMessageW(result, WM_SETFONT, reinterpret_cast<WPARAM>(font_), TRUE);
-    return result;
-}
-
-void App::createControls() {
-    NONCLIENTMETRICSW metrics{sizeof(metrics)};
-    if (SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(metrics), &metrics, 0)) {
-        font_ = CreateFontIndirectW(&metrics.lfMessageFont);
-        metrics.lfMessageFont.lfHeight = MulDiv(-20, dpi_, 96);
-        metrics.lfMessageFont.lfWeight = FW_SEMIBOLD;
-        heading_ = CreateFontIndirectW(&metrics.lfMessageFont);
+LRESULT CALLBACK App::veilDispatch(HWND window, UINT code, WPARAM w, LPARAM l) {
+    auto* app = reinterpret_cast<App*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+    if (code == WM_NCCREATE) {
+        const auto* create = reinterpret_cast<const CREATESTRUCTW*>(l);
+        app = static_cast<App*>(create->lpCreateParams);
+        SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(app));
     }
-    title_ = control(L"STATIC", L"Cleaning Mode", 0, 0, 24, 21, 400, 29);
-    if (heading_) SendMessageW(title_, WM_SETFONT, reinterpret_cast<WPARAM>(heading_), TRUE);
-    keyboard_ = control(L"BUTTON", modeName(Mode::keyboard).data(), BS_AUTORADIOBUTTON | WS_TABSTOP | WS_GROUP,
-                        keyboardOnly, 24, 64, 400, 26);
-    both_ = control(L"BUTTON", L"Keyboard, Trackpad && Mouse", BS_AUTORADIOBUTTON,
-                    keyboardAndPointer, 24, 94, 400, 26);
-    hint_ = control(L"STATIC", L"", WS_GROUP | SS_NOPREFIX, 0, 24, 133, 400, 36);
-    status_ = control(L"STATIC", L"", 0, statusText, 24, 187, 400, 38);
-    time_ = control(L"STATIC", L"", 0, timeText, 24, 63, 400, 32);
-    progress_ = control(PROGRESS_CLASSW, L"", 0, 0, 24, 166, 400, 10);
-    action_ = control(L"BUTTON", L"Start Cleaning", BS_DEFPUSHBUTTON | WS_TABSTOP, startButton, 24, 244, 400, 34);
-    diagnosticStatus_ = control(L"STATIC", L"", 0, 0, 24, 288, 400, 22);
-    logButton_ = control(L"BUTTON", L"View Last Cleaning Log", BS_PUSHBUTTON | WS_TABSTOP, openLog,
-                         24, 316, 400, 30);
-    redraw();
+    if (code == WM_ERASEBKGND) return 1;
+    if (code == WM_PAINT && app) {
+        PAINTSTRUCT ps{};
+        HDC dc = BeginPaint(window, &ps);
+        if (dc && app->veilBrush_) {
+            RECT rc{};
+            GetClientRect(window, &rc);
+            FillRect(dc, &rc, app->veilBrush_);
+        }
+        EndPaint(window, &ps);
+        return 0;
+    }
+    if (code == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
+    return DefWindowProcW(window, code, w, l);
 }
 
-void App::redraw() {
-    const bool ready = phase_ == Phase::ready || phase_ == Phase::draining;
-    const bool locked = phase_ == Phase::locked;
-    const bool pointer = mode_ == Mode::both;
-    SetWindowTextW(title_, ready ? L"Cleaning Mode" : locked ? L"Cleaning in Progress" : L"Starting Cleaning");
-    ShowWindow(keyboard_, ready ? SW_SHOW : SW_HIDE);
-    ShowWindow(both_, ready ? SW_SHOW : SW_HIDE);
-    EnableWindow(keyboard_, phase_ == Phase::ready);
-    EnableWindow(both_, phase_ == Phase::ready);
-    SendMessageW(keyboard_, BM_SETCHECK, pointer ? BST_UNCHECKED : BST_CHECKED, 0);
-    SendMessageW(both_, BM_SETCHECK, pointer ? BST_CHECKED : BST_UNCHECKED, 0);
-    ShowWindow(time_, locked ? SW_SHOW : SW_HIDE);
-    ShowWindow(progress_, locked ? SW_SHOW : SW_HIDE);
-    if (locked) {
-        wchar_t elapsed[64]{};
-        swprintf_s(elapsed, L"Auto-unlocks in %d:%02d", seconds_ / 60, seconds_ % 60);
-        SetWindowTextW(time_, elapsed);
-        SetWindowTextW(hint_, modeName(mode_).data());
-        SendMessageW(progress_, PBM_SETPOS, hold_, 0);
+void App::createProxyControls() {
+    proxyStatus_ = CreateWindowExW(0, L"STATIC", L"", WS_CHILD, 0, 0, 1, 1, window_,
+                                   reinterpret_cast<HMENU>(static_cast<INT_PTR>(statusText)), instance_, nullptr);
+    proxyTime_ = CreateWindowExW(0, L"STATIC", L"", WS_CHILD, 0, 0, 1, 1, window_,
+                                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(timeText)), instance_, nullptr);
+    proxyAction_ = CreateWindowExW(0, L"BUTTON", L"Start Cleaning", WS_CHILD, 0, 0, 1, 1, window_,
+                                   reinterpret_cast<HMENU>(static_cast<INT_PTR>(startButton)), instance_, nullptr);
+}
+
+void App::createVeilWindow() {
+    veil_ = CreateWindowExW(
+        WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+        veilWindowClass, L"", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, instance_, this);
+    refreshSystemAppearance();
+}
+
+void App::refreshSystemAppearance() {
+    isDark_ = querySystemDarkMode();
+    transparencyEnabled_ = querySystemTransparency();
+    highContrast_ = queryHighContrast();
+    reducedMotion_ = queryReducedMotion();
+
+    const auto p = GlassPalette::make(isDark_, transparencyEnabled_ && !highContrast_, highContrast_);
+    if (veilBrush_) { DeleteObject(veilBrush_); veilBrush_ = nullptr; }
+    veilBrush_ = CreateSolidBrush(p.veilTint.toColorRef());
+    if (veil_) {
+        const BYTE alpha = static_cast<BYTE>(std::clamp(std::lround(p.veilTint.a * 255.0f), 0L, 255L));
+        SetLayeredWindowAttributes(veil_, 0, alpha, LWA_ALPHA);
+        if (IsWindowVisible(veil_)) InvalidateRect(veil_, nullptr, FALSE);
+    }
+}
+
+void App::refreshAutoStart(bool allowInteractiveSync) {
+    const auto prev = toUiaToggleState(autoStartStatus_.visualState());
+    autoStartStatus_ = allowInteractiveSync ? autoStart_.syncOnInteractiveLaunch() : autoStart_.query();
+    const auto nextState = autoStartStatus_.visualState();
+    if (nextState == AutoStartVisualState::on) togglePos_ = 1.0f;
+    else if (nextState == AutoStartVisualState::indeterminate) togglePos_ = 0.5f;
+    else togglePos_ = 0.0f;
+    uia_.notifyToggleChanged(UiaNodeId::autoStartToggle, prev, toUiaToggleState(nextState));
+}
+
+void App::recomputeLayout() {
+    const float wDip = pxToDip(widthPx_, dpi_);
+    const float hDip = pxToDip(heightPx_, dpi_);
+    const bool hasLog = !diagnostics_.latestLog().empty();
+    const LockTargets displayTargets = (phase_ == Phase::ready) ? settings_.targets : activeTargets_;
+    layout_ = GlassLayout::compute(wDip, hDip, phase_, displayTargets, page_,
+                                   autoStartStatus_.needsStartupSettingsLink(), hasLog, settingsScroll_);
+    settingsScroll_ = layout_.settingsScrollOffset;
+    syncProxies();
+}
+
+void App::syncProxies() {
+    const bool locked = (phase_ == Phase::locked);
+    if (proxyTime_) {
+        if (locked) {
+            wchar_t elapsed[64]{};
+            swprintf_s(elapsed, L"Auto-unlocks in %d:%02d", seconds_ / 60, seconds_ % 60);
+            SetWindowTextW(proxyTime_, elapsed);
+        } else {
+            SetWindowTextW(proxyTime_, L"");
+        }
+    }
+    if (proxyStatus_) {
+        const auto st = currentStatusText();
+        SetWindowTextW(proxyStatus_, st.c_str());
+    }
+    if (proxyAction_) {
+        const auto act = currentPrimaryActionText();
+        SetWindowTextW(proxyAction_, act.c_str());
+        const bool visibleBtn = !layout_.primaryActionRect.empty();
+        EnableWindow(proxyAction_, (visibleBtn && phase_ != Phase::draining) ? TRUE : FALSE);
+        if (visibleBtn) {
+            const RECT r = dipToPxRect(layout_.primaryActionRect, dpi_);
+            MoveWindow(proxyAction_, r.left, r.top, std::max(1L, r.right - r.left),
+                       std::max(1L, r.bottom - r.top), FALSE);
+        } else {
+            MoveWindow(proxyAction_, 0, 0, 1, 1, FALSE);
+        }
+    }
+}
+
+void App::syncVeil() {
+    if (!veil_) return;
+    const bool wantVeil = (phase_ == Phase::locked && showsVeil(activeTargets_)
+                           && closeGate_.allowsShowFromWorker(lastAckedCancelToken_)
+                           && window_ && IsWindowVisible(window_));
+    if (wantVeil) {
+        const int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        const int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        const int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        const int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        SetWindowPos(veil_, window_, vx, vy, vw, vh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        InvalidateRect(veil_, nullptr, FALSE);
+    } else if (IsWindowVisible(veil_)) {
+        ShowWindow(veil_, SW_HIDE);
+    }
+}
+
+void App::syncAnimationTimer() {
+    if (!window_) return;
+    const bool visible = IsWindowVisible(window_) != FALSE;
+    const bool allowed = closeGate_.allowsShowFromWorker(lastAckedCancelToken_);
+    const float targetToggle = (autoStartStatus_.visualState() == AutoStartVisualState::on) ? 1.0f
+                             : (autoStartStatus_.visualState() == AutoStartVisualState::indeterminate ? 0.5f : 0.0f);
+    const bool toggleAnimating = !reducedMotion_ && page_ == AppPage::settings
+                              && std::fabs(togglePos_ - targetToggle) > 0.01f;
+    const bool lockedAnimating = !reducedMotion_ && (phase_ == Phase::locked || phase_ == Phase::preparing);
+    const bool needTimer = visible && allowed && (lockedAnimating || toggleAnimating);
+
+    if (needTimer && !animTimerRunning_) {
+        lastAnimTick_ = GetTickCount64();
+        SetTimer(window_, animTimerId, 33, nullptr);
+        animTimerRunning_ = true;
+    } else if (!needTimer && animTimerRunning_) {
+        KillTimer(window_, animTimerId);
+        animTimerRunning_ = false;
+    }
+}
+
+void App::clampWindowToMonitor(HMONITOR monitor, const RECT* suggestedPx, bool center) {
+    if (!window_) return;
+    MONITORINFO mi{sizeof(mi)};
+    if (!monitor) monitor = MonitorFromWindow(window_, MONITOR_DEFAULTTOPRIMARY);
+    if (!GetMonitorInfoW(monitor, &mi)) return;
+
+    const DipSize dip = GlassLayout::windowSizeForWorkArea(mi.rcWork, dpi_);
+    const int newW = std::min<int>(mi.rcWork.right - mi.rcWork.left, std::max(1, dipToPx(dip.width, dpi_)));
+    const int newH = std::min<int>(mi.rcWork.bottom - mi.rcWork.top, std::max(1, dipToPx(dip.height, dpi_)));
+
+    int newX = mi.rcWork.left + ((mi.rcWork.right - mi.rcWork.left) - newW) / 2;
+    int newY = mi.rcWork.top + ((mi.rcWork.bottom - mi.rcWork.top) - newH) / 2;
+    if (!center) {
+        RECT cur{};
+        if (suggestedPx) cur = *suggestedPx;
+        else GetWindowRect(window_, &cur);
+        newX = std::clamp<int>(cur.left, mi.rcWork.left, std::max<int>(mi.rcWork.left, mi.rcWork.right - newW));
+        newY = std::clamp<int>(cur.top, mi.rcWork.top, std::max<int>(mi.rcWork.top, mi.rcWork.bottom - newH));
+    }
+
+    widthPx_ = newW;
+    heightPx_ = newH;
+    SetWindowPos(window_, nullptr, newX, newY, newW, newH,
+                 SWP_NOZORDER | SWP_NOACTIVATE);
+    renderer_.resize(widthPx_, heightPx_, dpi_);
+    recomputeLayout();
+}
+
+void App::positionOnCursorMonitor(bool forceCenter) {
+    POINT pt{};
+    GetCursorPos(&pt);
+    HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    clampWindowToMonitor(mon, nullptr, forceCenter);
+}
+
+bool App::isWindowOnCurrentVirtualDesktop() const {
+    if (!window_) return false;
+    IVirtualDesktopManager* vdm = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_VirtualDesktopManager, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(&vdm))) || !vdm) {
+        return false;
+    }
+    BOOL onCurrent = FALSE;
+    const HRESULT hr = vdm->IsWindowOnCurrentVirtualDesktop(window_, &onCurrent);
+    vdm->Release();
+    return SUCCEEDED(hr) && onCurrent != FALSE;
+}
+
+void App::show(bool activate) {
+    if (!window_) return;
+    const bool wasVisible = IsWindowVisible(window_) != FALSE;
+    if (!wasVisible) {
+        positionOnCursorMonitor(true);
     } else {
-        SetWindowTextW(time_, L"");
-        SetWindowTextW(hint_, pointer ? L"Pauses the trackpad and all connected mice. Auto-unlocks in 60 seconds."
-                                      : L"Trackpad and mouse stay active. Auto-unlocks in 10 minutes.");
+        HMONITOR mon = MonitorFromWindow(window_, MONITOR_DEFAULTTONEAREST);
+        clampWindowToMonitor(mon, nullptr, false);
     }
-    SetWindowTextW(status_, locked ? L"Hold Ctrl+Alt+Shift+K for 2 seconds to unlock."
-        : !ready ? L"Release Ctrl+Alt+Shift+K and any mouse buttons."
-        : issue_ != Issue::none ? issueText(issue_) : L"Press Ctrl+Alt+Shift+K, then release all four keys to start.");
-    SetWindowTextW(action_, ready ? L"Start Cleaning" : locked ? L"Unlock Keyboard" : L"Cancel");
-    ShowWindow(action_, locked && pointer ? SW_HIDE : SW_SHOW);
-    EnableWindow(action_, phase_ != Phase::draining);
-    redrawDiagnostics();
+
+    if (activate) {
+        isActive_ = true;
+        SetWindowPos(window_, HWND_NOTOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+        ShowWindow(window_, SW_RESTORE);
+        SetForegroundWindow(window_);
+    } else {
+        if (IsIconic(window_)) ShowWindow(window_, SW_SHOWNOACTIVATE);
+        SetWindowPos(window_, HWND_TOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    }
+    syncVeil();
+    syncAnimationTimer();
 }
 
-void App::redrawDiagnostics() {
-    SetWindowTextW(diagnosticStatus_, diagnostics_.incomplete() ? L"Diagnostics incomplete." : L"");
-    EnableWindow(logButton_, phase_ == Phase::ready && !diagnostics_.latestLog().empty());
+void App::hideToTray() {
+    cancelShortcutRecording();
+    if (page_ != AppPage::main) {
+        page_ = AppPage::main;
+        settingsScroll_ = 0.0f;
+        lockGuardHint_ = false;
+        lockNoteErrorText_.clear();
+        shortcutFeedback_.clear();
+        shortcutFeedbackError_ = false;
+        recomputeLayout();
+        uia_.notifyPhaseOrStatusChanged();
+    }
+    const auto token = closeGate_.beginClose();
+    worker_.cancel(Issue::cancelled, token);
+    if (veil_) ShowWindow(veil_, SW_HIDE);
+    if (window_) {
+        SetWindowPos(window_, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        ShowWindow(window_, SW_HIDE);
+    }
+    renderer_.setBackdropCaptureActive(false);
+    isActive_ = false;
+    hovered_ = HitTarget::none;
+    pressed_ = HitTarget::none;
+    clearStaleFocus();
+    syncAnimationTimer();
+}
+
+std::wstring App::currentStatusText() const {
+    const Shortcut shownShortcut = (phase_ == Phase::ready) ? settings_.lockShortcut : activeShortcut_;
+    const std::wstring chord = formatShortcut(shownShortcut);
+    if (phase_ == Phase::locked) {
+        return allowsPointerUnlock(activeTargets_)
+            ? (L"Hold " + chord + L" for 2 seconds or click End Cleaning.")
+            : (L"Hold " + chord + L" for 2 seconds to unlock.");
+    }
+    if (phase_ == Phase::preparing) {
+        return activeTargets_.pointer
+            ? (L"Release " + chord + L" and any mouse buttons.")
+            : (L"Release " + chord + L" to start cleaning.");
+    }
+    if (issue_ != Issue::none) return issueText(issue_, shownShortcut);
+    return L"Press " + chord + L", then release to lock. Hold 2s to unlock.";
+}
+
+std::wstring App::currentPrimaryActionText() const {
+    if (phase_ == Phase::ready || phase_ == Phase::draining) return L"Start Cleaning";
+    if (phase_ == Phase::locked) return L"End Cleaning";
+    return L"Cancel";
+}
+
+std::wstring App::currentAutoStartSubtext() const {
+    if (autoStartStatus_.lastError == AutoStartError::pathTooLong) {
+        return L"App path exceeds Windows 260-char Run limit";
+    }
+    if (autoStartStatus_.lastError == AutoStartError::accessDenied) {
+        return L"Permission denied reading or updating startup";
+    }
+    if (autoStartStatus_.runReadFailed) {
+        return L"Startup status couldn't be confirmed";
+    }
+    switch (autoStartStatus_.visualState()) {
+    case AutoStartVisualState::on:
+        return L"Starts hidden in tray when you sign in";
+    case AutoStartVisualState::disabledByWindows:
+        return L"Disabled in Windows Startup Apps";
+    case AutoStartVisualState::indeterminate:
+        if (autoStartStatus_.runEntryPresent && !autoStartStatus_.runEntryMatchesCommand) {
+            return L"Points to a different app location or flags";
+        }
+        return L"Startup status couldn't be confirmed";
+    case AutoStartVisualState::off:
+    default:
+        return L"Off \u2014 start manually or enable for login";
+    }
+}
+
+std::wstring App::currentLockNoteText() const {
+    if (!lockNoteErrorText_.empty()) return lockNoteErrorText_;
+    if (lockGuardHint_) return L"At least one item must stay selected.";
+    if (settings_.targets.keyboard && settings_.targets.pointer) {
+        return L"Auto-unlocks in 1:00 \u00B7 Hold shortcut for 2s to unlock";
+    }
+    if (settings_.targets.keyboard) {
+        return L"Auto-unlocks in 10:00 \u00B7 Mouse stays active";
+    }
+    return L"Auto-unlocks in 1:00 \u00B7 Keyboard stays active while wiping trackpad or mouse";
+}
+
+std::wstring App::currentShortcutFeedback() const {
+    if (!shortcutFeedback_.empty()) return shortcutFeedback_;
+    if (recordingShortcut_) return L"Press a combination with Ctrl + another modifier + letter, number, or Space (Esc to cancel).";
+    if (!shortcutAvailable_) return L"Current shortcut is in use by another app. Click Change to pick another.";
+    return L"Requires Ctrl + another modifier (Alt/Shift) + letter, number, or Space.";
+}
+
+bool App::currentShortcutFeedbackIsError() const {
+    if (!shortcutFeedback_.empty()) return shortcutFeedbackError_;
+    return !recordingShortcut_ && !shortcutAvailable_;
+}
+
+GlassViewModel App::buildViewModel() const {
+    const LockTargets displayTargets = (phase_ == Phase::ready) ? settings_.targets : activeTargets_;
+    const Shortcut displayShortcut = (phase_ == Phase::ready) ? settings_.lockShortcut : activeShortcut_;
+
+    GlassViewModel vm{};
+    vm.phase = phase_;
+    vm.page = (phase_ == Phase::ready) ? page_ : AppPage::main;
+    vm.targets = displayTargets;
+    vm.issue = issue_;
+    vm.seconds = seconds_;
+    vm.holdPercent = hold_;
+
+    const float totalSec = static_cast<float>(timeLimit(displayTargets).count());
+    if (phase_ == Phase::locked && totalSec > 0.0f) {
+        float smoothSec = static_cast<float>(seconds_);
+        if (!reducedMotion_ && lastSecondTick_ > 0 && seconds_ == lastAnchorSeconds_ && seconds_ > 0) {
+            const float elapsedSec = static_cast<float>(GetTickCount64() - lastSecondTick_) / 1000.0f;
+            smoothSec = std::max(static_cast<float>(seconds_ - 1),
+                                 static_cast<float>(seconds_) - std::clamp(elapsedSec, 0.0f, 1.0f));
+        }
+        vm.remainingRatio = std::clamp(smoothSec / totalSec, 0.0f, 1.0f);
+    } else {
+        vm.remainingRatio = 1.0f;
+    }
+
+    vm.statusText = currentStatusText();
+    vm.primaryActionText = currentPrimaryActionText();
+    vm.shortcutLabel = formatShortcut(displayShortcut);
+    vm.shortcutParts = formatShortcutParts(displayShortcut);
+
+    vm.recordingShortcut = recordingShortcut_;
+    vm.recordingPreviewParts = recordingPreviewParts_;
+    vm.shortcutFeedback = currentShortcutFeedback();
+    vm.shortcutFeedbackError = currentShortcutFeedbackIsError();
+    vm.canResetShortcut = (settings_.lockShortcut != Shortcut::defaultLock());
+    vm.lockNoteText = currentLockNoteText();
+    vm.lockNoteError = lockGuardHint_ || !lockNoteErrorText_.empty();
+
+    vm.autoStartSubtext = currentAutoStartSubtext();
+    vm.autoStartState = autoStartStatus_.visualState();
+    vm.showStartupLink = autoStartStatus_.needsStartupSettingsLink();
+    vm.hasLog = !diagnostics_.latestLog().empty();
+    vm.diagnosticsIncomplete = diagnostics_.incomplete();
+
+    vm.hovered = hovered_;
+    vm.pressed = pressed_;
+    vm.focused = focused_;
+    vm.showFocusRing = showFocusRing_;
+
+    vm.isActive = isActive_ && (phase_ == Phase::ready || phase_ == Phase::draining);
+    vm.isDark = isDark_;
+    vm.transparencyEnabled = transparencyEnabled_;
+    vm.highContrast = highContrast_;
+    vm.reducedMotion = reducedMotion_;
+    vm.win11BackdropSupported = win11Backdrop_;
+    vm.pulsePhase = pulsePhase_;
+    vm.urgencyMix = (phase_ == Phase::locked && seconds_ <= 10)
+        ? (reducedMotion_ ? 1.0f : urgencyMix_)
+        : (reducedMotion_ ? 0.0f : urgencyMix_);
+    vm.togglePos = togglePos_;
+    vm.dpi = dpi_;
+    return vm;
+}
+
+bool App::renderCurrentFrame() {
+    if (!window_) return false;
+    if (options_.testFailRenderPreparing && phase_ == Phase::preparing) {
+        ++renderFailCount_;
+        return false;
+    }
+    if (options_.testFailRenderLocked && phase_ == Phase::locked) {
+        ++renderFailCount_;
+        return false;
+    }
+    if (options_.testSimulateDeviceLoss && phase_ == Phase::locked && !simulatedLossFired_) {
+        simulatedLossFired_ = true;
+        renderer_.simulateDeviceLoss(options_.testSimulateDeviceLossGdi);
+    }
+    const bool ok = renderer_.render(buildViewModel(), layout_);
+    if (!ok) ++renderFailCount_;
+    return ok;
+}
+
+void App::openSettingsPage() {
+    if (phase_ != Phase::ready) return;
+    page_ = AppPage::settings;
+    settingsScroll_ = 0.0f;
+    lockGuardHint_ = false;
+    lockNoteErrorText_.clear();
+    shortcutFeedback_.clear();
+    shortcutFeedbackError_ = false;
+    hovered_ = HitTarget::none;
+    pressed_ = HitTarget::none;
+    refreshAutoStart(false);
+    recomputeLayout();
+    clearStaleFocus();
+    uia_.notifyPhaseOrStatusChanged();
+    if (IsWindowVisible(window_)) renderCurrentFrame();
+}
+
+void App::closeSettingsPage() {
+    cancelShortcutRecording();
+    if (page_ == AppPage::main) return;
+    page_ = AppPage::main;
+    settingsScroll_ = 0.0f;
+    lockGuardHint_ = false;
+    lockNoteErrorText_.clear();
+    shortcutFeedback_.clear();
+    shortcutFeedbackError_ = false;
+    hovered_ = HitTarget::none;
+    pressed_ = HitTarget::none;
+    recomputeLayout();
+    clearStaleFocus();
+    uia_.notifyPhaseOrStatusChanged();
+    if (IsWindowVisible(window_)) renderCurrentFrame();
+}
+
+void App::toggleLockTarget(bool isKeyboard) {
+    if (phase_ != Phase::ready) return;
+    LockTargets next = settings_.targets;
+    if (isKeyboard) next.keyboard = !next.keyboard;
+    else next.pointer = !next.pointer;
+
+    if (!next.any()) {
+        lockNoteErrorText_.clear();
+        lockGuardHint_ = true;
+        if (IsWindowVisible(window_)) renderCurrentFrame();
+        return;
+    }
+
+    if (!settingsStore_.saveTargets(next)) {
+        lockGuardHint_ = false;
+        lockNoteErrorText_ = L"Could not save lock preference.";
+        if (IsWindowVisible(window_)) renderCurrentFrame();
+        return;
+    }
+
+    const ToggleState prevKb = settings_.targets.keyboard ? ToggleState_On : ToggleState_Off;
+    const ToggleState prevPtr = settings_.targets.pointer ? ToggleState_On : ToggleState_Off;
+    lockGuardHint_ = false;
+    lockNoteErrorText_.clear();
+    settings_.targets = next;
+    activeTargets_ = next;
+    worker_.setTargets(next);
+    recomputeLayout();
+    uia_.notifyToggleChanged(UiaNodeId::lockKeyboardToggle, prevKb,
+                             next.keyboard ? ToggleState_On : ToggleState_Off);
+    uia_.notifyToggleChanged(UiaNodeId::lockPointerToggle, prevPtr,
+                             next.pointer ? ToggleState_On : ToggleState_Off);
+    if (IsWindowVisible(window_)) renderCurrentFrame();
+}
+
+void App::beginShortcutRecording() {
+    if (phase_ != Phase::ready || page_ != AppPage::settings) return;
+    shortcutFeedback_.clear();
+    shortcutFeedbackError_ = false;
+    SetForegroundWindow(window_);
+    SetFocus(window_);
+    worker_.startRecordingShortcut();
+}
+
+void App::cancelShortcutRecording() {
+    worker_.stopRecordingShortcut();
+}
+
+void App::toggleAutoStartAction() {
+    if (phase_ != Phase::ready) return;
+    const auto prev = toUiaToggleState(autoStartStatus_.visualState());
+    const bool turnOn = (autoStartStatus_.visualState() != AutoStartVisualState::on);
+    autoStartStatus_ = autoStart_.setEnabled(turnOn);
+    const auto nextState = autoStartStatus_.visualState();
+    if (reducedMotion_) {
+        togglePos_ = (nextState == AutoStartVisualState::on) ? 1.0f
+                   : (nextState == AutoStartVisualState::indeterminate ? 0.5f : 0.0f);
+    }
+    recomputeLayout();
+    clearStaleFocus();
+    uia_.notifyToggleChanged(UiaNodeId::autoStartToggle, prev, toUiaToggleState(nextState));
+    syncAnimationTimer();
+    if (IsWindowVisible(window_)) renderCurrentFrame();
+}
+
+bool App::isTargetVisible(HitTarget target) const {
+    const bool ready = (phase_ == Phase::ready || phase_ == Phase::draining);
+    const bool onSettings = ready && (page_ == AppPage::settings);
+    const bool onMain = ready && (page_ == AppPage::main);
+    switch (target) {
+    case HitTarget::settingsButton:
+    case HitTarget::lockSummaryCard:
+    case HitTarget::viewLog:
+        return onMain;
+    case HitTarget::backButton:
+    case HitTarget::lockKeyboardSwitch:
+    case HitTarget::lockPointerSwitch:
+    case HitTarget::shortcutRecordButton:
+    case HitTarget::shortcutResetButton:
+    case HitTarget::autoStartSwitch:
+        return onSettings;
+    case HitTarget::startupSettings:
+        return onSettings && autoStartStatus_.needsStartupSettingsLink();
+    case HitTarget::primaryAction:
+        return !onSettings && !layout_.primaryActionRect.empty();
+    case HitTarget::closeButton:
+        return !layout_.closeButtonRect.empty();
+    default:
+        return false;
+    }
+}
+
+bool App::isTargetEnabled(HitTarget target) const {
+    if (!isTargetVisible(target)) return false;
+    switch (target) {
+    case HitTarget::settingsButton:
+    case HitTarget::lockSummaryCard:
+    case HitTarget::backButton:
+    case HitTarget::lockKeyboardSwitch:
+    case HitTarget::lockPointerSwitch:
+    case HitTarget::shortcutRecordButton:
+    case HitTarget::autoStartSwitch:
+        return phase_ == Phase::ready;
+    case HitTarget::shortcutResetButton:
+        return phase_ == Phase::ready && !recordingShortcut_
+            && settings_.lockShortcut != Shortcut::defaultLock();
+    case HitTarget::startupSettings:
+        return phase_ == Phase::ready && autoStartStatus_.needsStartupSettingsLink();
+    case HitTarget::viewLog:
+        return phase_ == Phase::ready && !diagnostics_.latestLog().empty();
+    case HitTarget::primaryAction:
+        return phase_ != Phase::draining;
+    case HitTarget::closeButton:
+        return true;
+    default:
+        return false;
+    }
+}
+
+void App::clearStaleFocus() {
+    if (focused_ == HitTarget::none) return;
+    if (!window_ || !IsWindowVisible(window_) || !isTargetEnabled(focused_)) {
+        focused_ = HitTarget::none;
+        showFocusRing_ = false;
+    }
+}
+
+void App::invokeTarget(HitTarget target) {
+    if (!window_ || !IsWindowVisible(window_) || !isTargetEnabled(target)) return;
+    switch (target) {
+    case HitTarget::closeButton:
+        hideToTray();
+        break;
+    case HitTarget::settingsButton:
+    case HitTarget::lockSummaryCard:
+        openSettingsPage();
+        break;
+    case HitTarget::backButton:
+        closeSettingsPage();
+        break;
+    case HitTarget::primaryAction:
+        if (phase_ == Phase::ready) worker_.start(settings_.targets);
+        else if (phase_ != Phase::draining) worker_.cancel();
+        break;
+    case HitTarget::viewLog:
+        openDiagnostics();
+        break;
+    case HitTarget::lockKeyboardSwitch:
+        toggleLockTarget(true);
+        break;
+    case HitTarget::lockPointerSwitch:
+        toggleLockTarget(false);
+        break;
+    case HitTarget::shortcutRecordButton:
+        if (recordingShortcut_) cancelShortcutRecording();
+        else beginShortcutRecording();
+        break;
+    case HitTarget::shortcutResetButton:
+        worker_.resetShortcutToDefault();
+        break;
+    case HitTarget::autoStartSwitch:
+        toggleAutoStartAction();
+        break;
+    case HitTarget::startupSettings:
+        AutoStart::openStartupSettings(window_);
+        break;
+    default:
+        break;
+    }
 }
 
 void App::openDiagnostics() {
@@ -188,7 +1085,8 @@ void App::openDiagnostics() {
     if (path.empty()) return;
     const auto arguments = L"\"" + path + L"\"";
     wchar_t system[MAX_PATH]{};
-    if (const auto size = GetSystemDirectoryW(system, static_cast<UINT>(std::size(system))); size && size < std::size(system)) {
+    if (const auto size = GetSystemDirectoryW(system, static_cast<UINT>(std::size(system)));
+        size && size < std::size(system)) {
         const auto editor = std::wstring(system) + L"\\notepad.exe";
         if (reinterpret_cast<INT_PTR>(ShellExecuteW(window_, L"open", editor.c_str(), arguments.c_str(),
                                                      nullptr, SW_SHOWNORMAL)) > 32) return;
@@ -196,24 +1094,71 @@ void App::openDiagnostics() {
     MessageBoxW(window_, path.c_str(), L"Cleaning log location", MB_OK);
 }
 
-void App::show(bool activate) {
-    if (activate) {
-        ShowWindow(window_, SW_RESTORE);
-        SetForegroundWindow(window_);
-    } else {
-        if (IsIconic(window_)) ShowWindow(window_, SW_SHOWNOACTIVATE);
-        SetWindowPos(window_, HWND_TOPMOST, 0, 0, 0, 0,
-                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+std::vector<HitTarget> App::focusableTargets() const {
+    static constexpr HitTarget order[] = {
+        HitTarget::backButton,
+        HitTarget::lockSummaryCard,
+        HitTarget::primaryAction,
+        HitTarget::lockKeyboardSwitch,
+        HitTarget::lockPointerSwitch,
+        HitTarget::shortcutRecordButton,
+        HitTarget::shortcutResetButton,
+        HitTarget::autoStartSwitch,
+        HitTarget::startupSettings,
+        HitTarget::viewLog,
+        HitTarget::settingsButton,
+        HitTarget::closeButton
+    };
+    std::vector<HitTarget> out;
+    for (HitTarget t : order) {
+        if (isTargetEnabled(t)) out.push_back(t);
+    }
+    return out;
+}
+
+void App::ensureFocusedVisibleInSettings() {
+    if (page_ != AppPage::settings || layout_.settingsMaxScroll <= 0.0f) return;
+    DipRect targetR{};
+    switch (focused_) {
+    case HitTarget::lockKeyboardSwitch: targetR = layout_.lockCardRect; break;
+    case HitTarget::lockPointerSwitch: targetR = layout_.lockCardRect; break;
+    case HitTarget::shortcutRecordButton:
+    case HitTarget::shortcutResetButton: targetR = layout_.shortcutCardRect; break;
+    case HitTarget::autoStartSwitch:
+    case HitTarget::startupSettings: targetR = layout_.autoStartCardRect; break;
+    default: return;
+    }
+    if (targetR.top < layout_.settingsViewportRect.top) {
+        settingsScroll_ = std::max(0.0f, settingsScroll_ - (layout_.settingsViewportRect.top - targetR.top));
+        recomputeLayout();
+    } else if (targetR.bottom > layout_.settingsViewportRect.bottom) {
+        settingsScroll_ = std::min(layout_.settingsMaxScroll,
+                                   settingsScroll_ + (targetR.bottom - layout_.settingsViewportRect.bottom));
+        recomputeLayout();
     }
 }
 
-void App::select(Mode mode) {
-    if (phase_ != Phase::ready || mode_ == mode) return;
-    mode_ = mode;
-    const DWORD value = mode == Mode::both ? 1 : 0;
-    RegSetKeyValueW(HKEY_CURRENT_USER, preferences, L"LockPointer", REG_DWORD, &value, sizeof(value));
-    worker_.select(mode);
-    redraw();
+void App::cycleFocus(bool reverse) {
+    const auto targets = focusableTargets();
+    if (targets.empty()) return;
+    showFocusRing_ = true;
+    auto it = std::find(targets.begin(), targets.end(), focused_);
+    if (it == targets.end()) {
+        focused_ = reverse ? targets.back() : targets.front();
+    } else {
+        const std::ptrdiff_t idx = std::distance(targets.begin(), it);
+        const std::ptrdiff_t n = static_cast<std::ptrdiff_t>(targets.size());
+        focused_ = targets[static_cast<std::size_t>((idx + (reverse ? -1 : 1) + n) % n)];
+    }
+    ensureFocusedVisibleInSettings();
+    uia_.notifyFocusChanged(hitToUia(focused_));
+    if (IsWindowVisible(window_)) renderCurrentFrame();
+}
+
+HICON App::trayIconForPhase() const {
+    if (phase_ == Phase::locked && trayLocked_) return trayLocked_;
+    if (iconSmall_) return iconSmall_;
+    return LoadIconW(nullptr, IDI_APPLICATION);
 }
 
 void App::addTray() {
@@ -222,29 +1167,44 @@ void App::addTray() {
     item.uID = trayId;
     item.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     item.uCallbackMessage = trayMessage;
-    item.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
-    wcscpy_s(item.szTip, appName);
+    item.hIcon = trayIconForPhase();
+    wcscpy_s(item.szTip, phase_ == Phase::locked ? L"KeyboardClean \u2014 Cleaning Mode Active" : appName);
     Shell_NotifyIconW(NIM_ADD, &item);
 }
 
+void App::updateTray() {
+    const bool locked = phase_ == Phase::locked;
+    HICON smallIcon = trayIconForPhase();
+    HICON bigIcon = locked && lockedBig_ ? lockedBig_ : (iconBig_ ? iconBig_ : smallIcon);
+    if (window_) {
+        SendMessageW(window_, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(bigIcon));
+        SendMessageW(window_, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(smallIcon));
+    }
+    NOTIFYICONDATAW item{sizeof(item)};
+    item.hWnd = window_;
+    item.uID = trayId;
+    item.uFlags = NIF_ICON | NIF_TIP;
+    item.hIcon = smallIcon;
+    wcscpy_s(item.szTip, locked ? L"KeyboardClean \u2014 Cleaning Mode Active" : appName);
+    Shell_NotifyIconW(NIM_MODIFY, &item);
+}
+
 void App::trayMenu() {
+    refreshAutoStart(false);
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
     AppendMenuW(menu, MF_STRING, trayOpen, L"Open KeyboardClean");
-    const auto menuLabel = [](Mode mode) { return mode == Mode::both ? L"Keyboard, Trackpad && Mouse" : L"Keyboard Only"; };
-    std::wstring start = L"Clean " + std::wstring(menuLabel(mode_));
+    const std::wstring start = L"Start Cleaning (" + escapeMenuAmpersands(targetsSummary(settings_.targets))
+                             + L")\t" + formatShortcut(settings_.lockShortcut);
     AppendMenuW(menu, phase_ == Phase::draining ? MF_GRAYED : MF_STRING, trayStart,
                 phase_ == Phase::ready ? start.c_str() : L"End Cleaning");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    for (auto mode : {Mode::keyboard, Mode::both}) {
-        const auto flags = MF_STRING | (mode == mode_ ? MF_CHECKED : MF_UNCHECKED)
-                         | (phase_ == Phase::ready ? MF_ENABLED : MF_GRAYED);
-        AppendMenuW(menu, flags, mode == Mode::both ? keyboardAndPointer : keyboardOnly, menuLabel(mode));
-    }
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING | (phase_ == Phase::ready ? MF_ENABLED : MF_GRAYED), openSettings, L"Settings...");
     AppendMenuW(menu, MF_STRING | (phase_ == Phase::ready && !diagnostics_.latestLog().empty() ? 0 : MF_GRAYED),
                 openLog, L"View Last Cleaning Log");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, trayExit, L"Exit");
+
     POINT pos{};
     GetCursorPos(&pos);
     SetForegroundWindow(window_);
@@ -254,79 +1214,728 @@ void App::trayMenu() {
     PostMessageW(window_, WM_NULL, 0, 0);
 }
 
+// --- UiaHostCallback implementation ---
+bool App::uiaIsVisible(UiaNodeId id) const {
+    if (id == UiaNodeId::root) return true;
+    const bool ready = (phase_ == Phase::ready || phase_ == Phase::draining);
+    const bool onSettings = ready && (page_ == AppPage::settings);
+    if (id == UiaNodeId::countdownText) return phase_ == Phase::locked;
+    if (id == UiaNodeId::statusText) return !onSettings && !layout_.statusStripRect.empty();
+    return isTargetVisible(uiaToHit(id));
+}
+
+bool App::uiaIsEnabled(UiaNodeId id) const {
+    if (id == UiaNodeId::root || id == UiaNodeId::countdownText || id == UiaNodeId::statusText) {
+        return uiaIsVisible(id);
+    }
+    return isTargetEnabled(uiaToHit(id));
+}
+
+DipRect App::dipRectForNode(UiaNodeId id) const {
+    DipRect dr{};
+    switch (id) {
+    case UiaNodeId::settingsButton: dr = layout_.settingsButtonRect; break;
+    case UiaNodeId::backButton: dr = layout_.backButtonRect; break;
+    case UiaNodeId::lockSummary: dr = layout_.lockSummaryRect; break;
+    case UiaNodeId::statusText: dr = layout_.statusStripRect; break;
+    case UiaNodeId::countdownText: dr = layout_.countdownTextRect; break;
+    case UiaNodeId::primaryAction: dr = layout_.primaryActionRect; break;
+    case UiaNodeId::viewLog: dr = layout_.viewLogRect; break;
+    case UiaNodeId::closeButton: dr = layout_.closeButtonRect; break;
+    case UiaNodeId::lockKeyboardToggle: dr = layout_.lockKeyboardSwitchRect; break;
+    case UiaNodeId::lockPointerToggle: dr = layout_.lockPointerSwitchRect; break;
+    case UiaNodeId::shortcutRecordButton: dr = layout_.shortcutRecordRect; break;
+    case UiaNodeId::shortcutResetButton: dr = layout_.shortcutResetRect; break;
+    case UiaNodeId::autoStartToggle: dr = layout_.autoStartSwitchRect; break;
+    case UiaNodeId::startupSettings: dr = layout_.startupSettingsRect; break;
+    default: break;
+    }
+    if (isSettingsScrollNode(id)) {
+        return intersectDip(dr, layout_.settingsViewportRect);
+    }
+    return dr;
+}
+
+bool App::uiaIsOffscreen(UiaNodeId id) const {
+    if (!uiaIsWindowVisible() || !uiaIsVisible(id)) return true;
+    if (id == UiaNodeId::root) return false;
+    return dipRectForNode(id).empty();
+}
+
+RECT App::uiaScreenRect(UiaNodeId id) const {
+    if (!window_) return {};
+    if (id == UiaNodeId::root) {
+        RECT r{};
+        GetWindowRect(window_, &r);
+        return r;
+    }
+    const DipRect dr = dipRectForNode(id);
+    if (dr.empty()) return {};
+    RECT px = dipToPxRect(dr, dpi_);
+    POINT tl{px.left, px.top};
+    POINT br{px.right, px.bottom};
+    ClientToScreen(window_, &tl);
+    ClientToScreen(window_, &br);
+    return {tl.x, tl.y, br.x, br.y};
+}
+
+std::wstring App::uiaName(UiaNodeId id) const {
+    switch (id) {
+    case UiaNodeId::settingsButton: return L"Settings";
+    case UiaNodeId::backButton: return L"Back";
+    case UiaNodeId::lockSummary: return L"Lock Contents: " + std::wstring(targetsSummary(settings_.targets));
+    case UiaNodeId::statusText: return currentStatusText();
+    case UiaNodeId::countdownText: {
+        wchar_t buf[64]{};
+        swprintf_s(buf, L"Auto-unlocks in %d:%02d", seconds_ / 60, seconds_ % 60);
+        return buf;
+    }
+    case UiaNodeId::primaryAction: return currentPrimaryActionText();
+    case UiaNodeId::viewLog: return L"View Last Cleaning Log";
+    case UiaNodeId::closeButton: return L"Close to Tray";
+    case UiaNodeId::lockKeyboardToggle: return L"Lock Keyboard";
+    case UiaNodeId::lockPointerToggle: return L"Lock Mouse and Trackpad";
+    case UiaNodeId::shortcutRecordButton:
+        return recordingShortcut_ ? L"Cancel Shortcut Recording"
+                                  : (L"Change Lock Shortcut (" + formatShortcut(settings_.lockShortcut) + L")");
+    case UiaNodeId::shortcutResetButton: return L"Reset Shortcut to Default";
+    case UiaNodeId::autoStartToggle: return L"Launch at Login";
+    case UiaNodeId::startupSettings: return L"Open Startup Settings";
+    default: return L"KeyboardClean";
+    }
+}
+
+ToggleState App::uiaToggleState(UiaNodeId id) const {
+    switch (id) {
+    case UiaNodeId::lockKeyboardToggle: return settings_.targets.keyboard ? ToggleState_On : ToggleState_Off;
+    case UiaNodeId::lockPointerToggle: return settings_.targets.pointer ? ToggleState_On : ToggleState_Off;
+    case UiaNodeId::autoStartToggle: return toUiaToggleState(autoStartStatus_.visualState());
+    default: return ToggleState_Off;
+    }
+}
+
+void App::uiaSetFocus(UiaNodeId id) {
+    if (!window_ || !IsWindowVisible(window_)) return;
+    SetFocus(window_);
+    if (id == UiaNodeId::root) {
+        focused_ = HitTarget::none;
+        showFocusRing_ = false;
+        uia_.notifyFocusChanged(UiaNodeId::root);
+        renderCurrentFrame();
+        return;
+    }
+    const HitTarget t = uiaToHit(id);
+    if (t == HitTarget::none) return;
+    focused_ = t;
+    showFocusRing_ = true;
+    ensureFocusedVisibleInSettings();
+    uia_.notifyFocusChanged(id);
+    renderCurrentFrame();
+}
+
+bool App::uiaInvoke(UiaNodeId id) {
+    if (!uiaIsWindowVisible() || !uiaIsVisible(id) || !uiaIsEnabled(id)) return false;
+    const HitTarget t = uiaToHit(id);
+    if (t == HitTarget::none) return false;
+    invokeTarget(t);
+    return true;
+}
+
+bool App::uiaToggle(UiaNodeId id) {
+    if (!uiaIsWindowVisible() || !uiaIsVisible(id) || !uiaIsEnabled(id)) return false;
+    switch (id) {
+    case UiaNodeId::lockKeyboardToggle:
+        toggleLockTarget(true);
+        return true;
+    case UiaNodeId::lockPointerToggle:
+        toggleLockTarget(false);
+        return true;
+    case UiaNodeId::autoStartToggle:
+        toggleAutoStartAction();
+        return true;
+    default:
+        return false;
+    }
+}
+
+UiaNodeId App::uiaHitTestScreenPoint(int xPx, int yPx) const {
+    if (!window_ || !uiaIsWindowVisible()) return UiaNodeId::root;
+    POINT pt{xPx, yPx};
+    ScreenToClient(window_, &pt);
+    const float dx = pxToDip(pt.x, dpi_);
+    const float dy = pxToDip(pt.y, dpi_);
+
+    // Check interactive and read-only visible UIA nodes in hit-test priority order,
+    // including disabled buttons and read-only status/countdown nodes, clipped to scroll viewport.
+    constexpr UiaNodeId order[] = {
+        UiaNodeId::closeButton,
+        UiaNodeId::backButton,
+        UiaNodeId::settingsButton,
+        UiaNodeId::lockKeyboardToggle,
+        UiaNodeId::lockPointerToggle,
+        UiaNodeId::shortcutRecordButton,
+        UiaNodeId::shortcutResetButton,
+        UiaNodeId::startupSettings,
+        UiaNodeId::autoStartToggle,
+        UiaNodeId::primaryAction,
+        UiaNodeId::viewLog,
+        UiaNodeId::lockSummary,
+        UiaNodeId::countdownText,
+        UiaNodeId::statusText
+    };
+    for (UiaNodeId id : order) {
+        if (!uiaIsVisible(id)) continue;
+        if (dipRectForNode(id).contains(dx, dy)) return id;
+        if (id == UiaNodeId::shortcutRecordButton
+            && intersectDip(layout_.shortcutWellRect, layout_.settingsViewportRect).contains(dx, dy)) {
+            return id;
+        }
+    }
+    return UiaNodeId::root;
+}
+
+// --- Window Message Loop ---
 LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
     if (taskbarCreated_ && code == taskbarCreated_) { addTray(); return 0; }
     switch (code) {
     case WM_CREATE:
-        createControls();
+        createProxyControls();
+        createVeilWindow();
+        renderer_.setBackdropFrameNotificationMessage(backdropFrameMessage);
+        renderer_.initialize(window_, widthPx_, heightPx_, dpi_);
+        recomputeLayout();
+        uia_.attach(window_, this);
         taskbarCreated_ = RegisterWindowMessageW(L"TaskbarCreated");
         addTray();
         WTSRegisterSessionNotification(window_, NOTIFY_FOR_THIS_SESSION);
         diagnostics_.launch(window_);
-        if (!worker_.launch(window_)) return -1;
-        worker_.select(mode_);
+        if (!worker_.launch(window_, settings_)) return -1;
         return 0;
-    case inputStateMessage: {
-        const auto last = phase_;
-        phase_ = static_cast<Phase>(w & 0xff);
-        // The selected preference belongs to the UI while idle. The worker reports the actual
-        // session mode once a start request has been accepted.
-        if (phase_ == Phase::locked || phase_ == Phase::preparing) mode_ = static_cast<Mode>((w >> 8) & 0xff);
-        issue_ = static_cast<Issue>((w >> 16) & 0xff);
-        seconds_ = LOWORD(l);
-        hold_ = HIWORD(l);
-        redraw();
-        if (last != phase_) {
-            if (phase_ == Phase::locked || phase_ == Phase::preparing) {
-                show(false);
-            } else if (last == Phase::locked || last == Phase::preparing) {
-                SetWindowPos(window_, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+
+    case WM_GETOBJECT:
+        if (destroying_) return 0;
+        if (LRESULT r = uia_.handleGetObject(w, l); r != 0) return r;
+        break;
+
+    case WM_ERASEBKGND:
+        return 1;
+
+    case WM_PAINT: {
+        PAINTSTRUCT ps{};
+        HDC dc = BeginPaint(window_, &ps);
+        if (dc) {
+            if (!renderer_.isUsingGdiFallback()) {
+                renderer_.paintGpuBackingZeroAlpha(dc);
+                EndPaint(window_, &ps);
+                renderCurrentFrame();
+                return 0;
             }
+            renderer_.paintFallbackGdi(dc, buildViewModel(), layout_);
+        }
+        EndPaint(window_, &ps);
+        return 0;
+    }
+
+    case WM_SIZE:
+        widthPx_ = std::max(1, static_cast<int>(LOWORD(l)));
+        heightPx_ = std::max(1, static_cast<int>(HIWORD(l)));
+        renderer_.resize(widthPx_, heightPx_, dpi_);
+        renderer_.invalidateBackdropCapture();
+        recomputeLayout();
+        if (IsWindowVisible(window_)) renderCurrentFrame();
+        return 0;
+
+    case WM_MOVE:
+        if (IsWindowVisible(window_)) renderCurrentFrame();
+        return 0;
+
+    case WM_EXITSIZEMOVE:
+        renderer_.invalidateBackdropCapture();
+        if (IsWindowVisible(window_)) renderCurrentFrame();
+        return 0;
+
+    case WM_DPICHANGED: {
+        dpi_ = HIWORD(w);
+        const auto* suggested = reinterpret_cast<const RECT*>(l);
+        HMONITOR mon = MonitorFromRect(suggested, MONITOR_DEFAULTTONEAREST);
+        loadIconsForDpi(dpi_);
+        SendMessageW(window_, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(iconBig_));
+        SendMessageW(window_, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(iconSmall_));
+        updateTray();
+        clampWindowToMonitor(mon, suggested, false);
+        if (IsWindowVisible(window_)) renderCurrentFrame();
+        return 0;
+    }
+
+    case WM_ACTIVATE: {
+        const bool nowActive = (LOWORD(w) != WA_INACTIVE);
+        isActive_ = nowActive;
+        if (!nowActive && recordingShortcut_) {
+            cancelShortcutRecording();
+        }
+        if (nowActive) {
+            refreshAutoStart(false);
+            recomputeLayout();
+            renderer_.invalidateBackdropCapture();
+        }
+        if (IsWindowVisible(window_)) renderCurrentFrame();
+        return 0;
+    }
+
+    case WM_MOUSEACTIVATE:
+        if (phase_ == Phase::locked) return MA_NOACTIVATE;
+        return MA_ACTIVATE;
+
+    case WM_MOUSEWHEEL:
+        if (phase_ == Phase::ready && page_ == AppPage::settings && layout_.settingsMaxScroll > 0.0f) {
+            const int delta = GET_WHEEL_DELTA_WPARAM(w);
+            settingsScroll_ = std::clamp(settingsScroll_ - static_cast<float>(delta) * 0.35f,
+                                         0.0f, layout_.settingsMaxScroll);
+            recomputeLayout();
+            if (IsWindowVisible(window_)) renderCurrentFrame();
+            return 0;
+        }
+        break;
+
+    case WM_NCHITTEST: {
+        POINT pt{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+        ScreenToClient(window_, &pt);
+        const float dx = pxToDip(pt.x, dpi_);
+        const float dy = pxToDip(pt.y, dpi_);
+        const LockTargets displayTargets = (phase_ == Phase::ready) ? settings_.targets : activeTargets_;
+        const bool canReset = !recordingShortcut_ && settings_.lockShortcut != Shortcut::defaultLock();
+        const HitTarget hit = layout_.hitTest(dx, dy, phase_, displayTargets, page_,
+                                              autoStartStatus_.needsStartupSettingsLink(),
+                                              !diagnostics_.latestLog().empty(), canReset);
+        if (hit != HitTarget::none) return HTCLIENT;
+        if (phase_ == Phase::locked && activeTargets_.pointer) return HTCLIENT;
+        if (!layout_.slabRect.contains(dx, dy)) return HTCLIENT;
+        return HTCAPTION;
+    }
+
+    case WM_MOUSEMOVE: {
+        if (!trackingMouse_) {
+            TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, window_, 0};
+            TrackMouseEvent(&tme);
+            trackingMouse_ = true;
+        }
+        const LockTargets displayTargets = (phase_ == Phase::ready) ? settings_.targets : activeTargets_;
+        const bool canReset = !recordingShortcut_ && settings_.lockShortcut != Shortcut::defaultLock();
+        const HitTarget hit = layout_.hitTest(pxToDip(GET_X_LPARAM(l), dpi_), pxToDip(GET_Y_LPARAM(l), dpi_),
+                                              phase_, displayTargets, page_,
+                                              autoStartStatus_.needsStartupSettingsLink(),
+                                              !diagnostics_.latestLog().empty(), canReset);
+        if (hit != hovered_) {
+            hovered_ = hit;
+            SetCursor(LoadCursorW(nullptr, hit == HitTarget::none ? IDC_ARROW : IDC_HAND));
+            if (IsWindowVisible(window_)) renderCurrentFrame();
         }
         return 0;
     }
-    case diagnosticsChangedMessage: redrawDiagnostics(); return 0;
+
+    case WM_MOUSELEAVE:
+        trackingMouse_ = false;
+        if (hovered_ != HitTarget::none) {
+            hovered_ = HitTarget::none;
+            if (IsWindowVisible(window_)) renderCurrentFrame();
+        }
+        return 0;
+
+    case WM_LBUTTONDOWN: {
+        const LockTargets displayTargets = (phase_ == Phase::ready) ? settings_.targets : activeTargets_;
+        const bool canReset = !recordingShortcut_ && settings_.lockShortcut != Shortcut::defaultLock();
+        const HitTarget hit = layout_.hitTest(pxToDip(GET_X_LPARAM(l), dpi_), pxToDip(GET_Y_LPARAM(l), dpi_),
+                                              phase_, displayTargets, page_,
+                                              autoStartStatus_.needsStartupSettingsLink(),
+                                              !diagnostics_.latestLog().empty(), canReset);
+        showFocusRing_ = false;
+        if (recordingShortcut_ && hit != HitTarget::shortcutRecordButton) {
+            cancelShortcutRecording();
+        }
+        if (hit != HitTarget::none) {
+            pressed_ = hit;
+            SetCapture(window_);
+            if (IsWindowVisible(window_)) renderCurrentFrame();
+        }
+        return 0;
+    }
+
+    case WM_LBUTTONUP: {
+        const HitTarget wasPressed = pressed_;
+        pressed_ = HitTarget::none;
+        if (GetCapture() == window_) ReleaseCapture();
+        const LockTargets displayTargets = (phase_ == Phase::ready) ? settings_.targets : activeTargets_;
+        const bool canReset = !recordingShortcut_ && settings_.lockShortcut != Shortcut::defaultLock();
+        const HitTarget hit = layout_.hitTest(pxToDip(GET_X_LPARAM(l), dpi_), pxToDip(GET_Y_LPARAM(l), dpi_),
+                                              phase_, displayTargets, page_,
+                                              autoStartStatus_.needsStartupSettingsLink(),
+                                              !diagnostics_.latestLog().empty(), canReset);
+        if (wasPressed != HitTarget::none && hit == wasPressed) {
+            invokeTarget(wasPressed);
+        } else if (IsWindowVisible(window_)) {
+            renderCurrentFrame();
+        }
+        return 0;
+    }
+
+    case WM_CAPTURECHANGED:
+        if (pressed_ != HitTarget::none) {
+            pressed_ = HitTarget::none;
+            if (IsWindowVisible(window_)) renderCurrentFrame();
+        }
+        return 0;
+
+    case WM_SETCURSOR:
+        if (LOWORD(l) == HTCLIENT) {
+            SetCursor(LoadCursorW(nullptr, hovered_ == HitTarget::none ? IDC_ARROW : IDC_HAND));
+            return TRUE;
+        }
+        break;
+
+    case WM_SYSKEYDOWN:
+    case WM_SYSKEYUP:
+    case WM_KEYUP:
+    case WM_CHAR:
+    case WM_SYSCHAR:
+        if (recordingShortcut_) return 0;
+        break;
+
+    case WM_KEYDOWN:
+        if (recordingShortcut_) return 0;
+        switch (w) {
+        case VK_ESCAPE:
+            if (phase_ == Phase::ready && page_ == AppPage::settings) closeSettingsPage();
+            else if (phase_ == Phase::ready) hideToTray();
+            else if (phase_ == Phase::preparing) worker_.cancel();
+            return 0;
+        case VK_TAB:
+            cycleFocus((GetKeyState(VK_SHIFT) & 0x8000) != 0);
+            return 0;
+        case VK_RETURN:
+        case VK_SPACE:
+            // Ignore key auto-repeats (WM_KEYDOWN bit 30 = previous key state was down) so a held
+            // Enter/Space key cannot cancel preparation or start a second session after expiry.
+            if ((l & 0x40000000) != 0) return 0;
+            clearStaleFocus();
+            if (focused_ != HitTarget::none) {
+                invokeTarget(focused_);
+            } else if (phase_ == Phase::ready && page_ == AppPage::main) {
+                invokeTarget(HitTarget::primaryAction);
+            }
+            return 0;
+        }
+        break;
+
+    case WM_TIMER:
+        if (w == animTimerId) {
+            const ULONGLONG now = GetTickCount64();
+            const float dt = (lastAnimTick_ > 0 && now >= lastAnimTick_)
+                ? std::clamp(static_cast<float>(now - lastAnimTick_) / 1000.0f, 0.005f, 0.10f)
+                : 0.033f;
+            lastAnimTick_ = now;
+            pulsePhase_ += dt;
+            if (pulsePhase_ > 3600.0f) pulsePhase_ -= 3600.0f;
+
+            const float urgTarget = (phase_ == Phase::locked && seconds_ <= 10) ? 1.0f : 0.0f;
+            if (reducedMotion_) {
+                urgencyMix_ = urgTarget;
+            } else {
+                const float step = dt / 0.35f;
+                if (urgencyMix_ < urgTarget) urgencyMix_ = std::min(urgTarget, urgencyMix_ + step);
+                else if (urgencyMix_ > urgTarget) urgencyMix_ = std::max(urgTarget, urgencyMix_ - step);
+            }
+
+            const float target = (autoStartStatus_.visualState() == AutoStartVisualState::on) ? 1.0f
+                               : (autoStartStatus_.visualState() == AutoStartVisualState::indeterminate ? 0.5f : 0.0f);
+            togglePos_ += (target - togglePos_) * 0.30f;
+            if (std::fabs(target - togglePos_) < 0.01f) togglePos_ = target;
+
+            if (IsWindowVisible(window_)) {
+                if (!renderCurrentFrame() && phase_ == Phase::locked) {
+                    worker_.cancelSession(sessionId_, Issue::renderFailed);
+                }
+            }
+            syncAnimationTimer();
+            return 0;
+        }
+        break;
+
+    case WM_SETTINGCHANGE:
+    case WM_THEMECHANGED:
+        refreshSystemAppearance();
+        if (IsWindowVisible(window_)) renderCurrentFrame();
+        return 0;
+
+    case inputStateMessage: {
+        const auto snap = worker_.snapshot();
+        const auto lastPhase = phase_;
+        const auto lastIssue = issue_;
+        const auto lastPage = page_;
+        lastAckedCancelToken_ = snap.ackedCancelToken;
+        closeGate_.onWorkerAck(snap.ackedCancelToken);
+
+        phase_ = snap.phase;
+        settings_.lockShortcut = snap.configuredShortcut;
+        activeTargets_ = snap.sessionTargets;
+        activeShortcut_ = snap.sessionShortcut;
+        issue_ = snap.issue;
+        shortcutAvailable_ = snap.startShortcutAvailable;
+        recordingShortcut_ = snap.recordingActive;
+        recordingPreviewParts_ = recordingShortcut_
+            ? formatModifierParts(snap.recordingPreviewMods)
+            : std::vector<std::wstring>{};
+        lastShortcutStatus_ = snap.shortcutStatus;
+
+        if (snap.shortcutEventSeq != lastShortcutEventSeq_) {
+            lastShortcutEventSeq_ = snap.shortcutEventSeq;
+            switch (snap.shortcutStatus) {
+            case ShortcutUpdateStatus::applied:
+                shortcutFeedback_ = (snap.shortcutFromReset ? L"Reset to " : L"Saved ")
+                    + formatShortcut(snap.configuredShortcut) + L".";
+                shortcutFeedbackError_ = false;
+                break;
+            case ShortcutUpdateStatus::kept:
+                shortcutFeedback_ = L"Shortcut kept (" + formatShortcut(snap.configuredShortcut) + L").";
+                shortcutFeedbackError_ = false;
+                break;
+            case ShortcutUpdateStatus::inUse:
+                shortcutFeedback_ = snap.shortcutFromReset
+                    ? (L"Default shortcut (" + formatShortcut(snap.shortcutCandidate) + L") is in use by another app.")
+                    : (formatShortcut(snap.shortcutCandidate) + L" is already in use by another app.");
+                shortcutFeedbackError_ = true;
+                break;
+            case ShortcutUpdateStatus::saveFailed:
+                shortcutFeedback_ = L"Could not save shortcut preference. Previous shortcut kept.";
+                shortcutFeedbackError_ = true;
+                break;
+            case ShortcutUpdateStatus::invalid:
+                shortcutFeedback_ = validationMessage(snap.shortcutValidation);
+                shortcutFeedbackError_ = true;
+                break;
+            case ShortcutUpdateStatus::hookFailed:
+                shortcutFeedback_ = L"Windows could not start shortcut recording.";
+                shortcutFeedbackError_ = true;
+                break;
+            case ShortcutUpdateStatus::cancelled:
+                shortcutFeedback_.clear();
+                shortcutFeedbackError_ = false;
+                break;
+            case ShortcutUpdateStatus::none:
+            default:
+                break;
+            }
+        }
+
+        if (phase_ != Phase::ready) {
+            page_ = AppPage::main;
+        }
+
+        if (snap.seconds != seconds_ || lastPhase != phase_) {
+            lastSecondTick_ = GetTickCount64();
+            lastAnchorSeconds_ = snap.seconds;
+        }
+        seconds_ = snap.seconds;
+        hold_ = snap.hold;
+        sessionId_ = snap.sessionId;
+
+        recomputeLayout();
+        clearStaleFocus();
+        if ((lastPhase == Phase::locked) != (phase_ == Phase::locked)) updateTray();
+
+        const bool allowedToShow = closeGate_.allowsShowFromWorker(snap.ackedCancelToken);
+        if (phase_ == Phase::preparing || phase_ == Phase::locked) {
+            if (allowedToShow) {
+                if (IsWindowVisible(window_) && !isWindowOnCurrentVirtualDesktop()) {
+                    ShowWindow(window_, SW_HIDE);
+                }
+                if (lastPhase != phase_ || !IsWindowVisible(window_)) {
+                    renderer_.invalidateBackdropCapture();
+                    show(false);
+                }
+                const bool visibleOnActiveDesktop = IsWindowVisible(window_) != FALSE
+                    && !IsIconic(window_)
+                    && isWindowOnCurrentVirtualDesktop();
+                const bool rendered = visibleOnActiveDesktop && renderCurrentFrame();
+                if (!rendered) {
+                    worker_.cancelSession(sessionId_, Issue::renderFailed);
+                }
+            }
+        } else {
+            if (lastPhase == Phase::locked || lastPhase == Phase::preparing) {
+                SetWindowPos(window_, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                simulatedLossFired_ = false;
+                renderer_.invalidateBackdropCapture(true);
+            }
+            if (IsWindowVisible(window_)) renderCurrentFrame();
+        }
+
+        syncVeil();
+        syncAnimationTimer();
+        if (lastPhase != phase_ || lastIssue != issue_ || lastPage != page_) {
+            uia_.notifyPhaseOrStatusChanged();
+        }
+        return 0;
+    }
+
+    case verifyHudForLockMessage: {
+        const auto sid = static_cast<std::uint32_t>(w);
+        const auto verifySeq = static_cast<std::uint32_t>(l);
+        if (destroying_ || phase_ != Phase::preparing || sid == 0 || sid != sessionId_ || verifySeq == 0
+            || !closeGate_.allowsShowFromWorker(lastAckedCancelToken_)) {
+            return 0;
+        }
+        const bool visibleOnActiveDesktop = IsWindowVisible(window_) != FALSE
+            && !IsIconic(window_)
+            && isWindowOnCurrentVirtualDesktop();
+        const bool rendered = visibleOnActiveDesktop && renderCurrentFrame();
+        if (rendered) {
+            worker_.confirmHudRendered(sid, verifySeq);
+        } else {
+            worker_.cancelSession(sid, Issue::renderFailed);
+        }
+        return 0;
+    }
+
+    case backdropFrameMessage:
+        if (IsWindowVisible(window_) && !destroying_) renderCurrentFrame();
+        return 0;
+
+    case diagnosticsChangedMessage:
+        recomputeLayout();
+        if (IsWindowVisible(window_)) renderCurrentFrame();
+        return 0;
+
+    case queryTestStateMessage:
+        switch (w) {
+        case queryPendingCancelToken: return static_cast<LRESULT>(closeGate_.pendingCancelToken);
+        case queryCancelTokenSeq: return static_cast<LRESULT>(closeGate_.cancelTokenSeq);
+        case queryShortcutAvailable: return shortcutAvailable_ ? 1 : 0;
+        case queryUsingGdiFallback: return renderer_.isUsingGdiFallback() ? 1 : 0;
+        case queryGpuRecoveryCount: return static_cast<LRESULT>(renderer_.gpuRecoveryCount());
+        case queryRenderFailCount: return static_cast<LRESULT>(renderFailCount_);
+        case queryVeilVisible: return (veil_ && IsWindowVisible(veil_)) ? 1 : 0;
+        case querySettingsOpen: return (page_ == AppPage::settings) ? 1 : 0;
+        case queryLockTargetsMask: return static_cast<LRESULT>(settings_.targets.mask());
+        case queryLockShortcutPacked: return static_cast<LRESULT>(settings_.lockShortcut.pack());
+        case queryRecordingShortcut: return recordingShortcut_ ? 1 : 0;
+        case queryLastShortcutStatus: return static_cast<LRESULT>(lastShortcutStatus_);
+        default: return 0;
+        }
+
     case WM_INPUT:
         diagnostics_.rawInput(reinterpret_cast<HRAWINPUT>(l));
         break;
+
     case WM_COMMAND:
         switch (LOWORD(w)) {
-        case keyboardOnly: select(Mode::keyboard); return 0;
-        case keyboardAndPointer: select(Mode::both); return 0;
-        case startButton: case trayStart:
-            if (phase_ == Phase::ready) worker_.start(mode_);
+        case startButton:
+        case trayStart:
+            if (phase_ == Phase::ready) worker_.start(settings_.targets);
             else if (phase_ != Phase::draining) worker_.cancel();
             return 0;
-        case trayOpen: show(true); return 0;
-        case trayExit: DestroyWindow(window_); return 0;
-        case openLog: openDiagnostics(); return 0;
+        case trayOpen:
+            refreshAutoStart(false);
+            recomputeLayout();
+            show(true);
+            renderCurrentFrame();
+            return 0;
+        case openSettings:
+            openSettingsPage();
+            show(true);
+            renderCurrentFrame();
+            return 0;
+        case closeSettings:
+            closeSettingsPage();
+            return 0;
+        case toggleLockKeyboard:
+            toggleLockTarget(true);
+            return 0;
+        case toggleLockPointer:
+            toggleLockTarget(false);
+            return 0;
+        case resetShortcut:
+            if (phase_ == Phase::ready && !recordingShortcut_
+                && settings_.lockShortcut != Shortcut::defaultLock()) {
+                worker_.resetShortcutToDefault();
+            }
+            return 0;
+        case trayExit:
+            DestroyWindow(window_);
+            return 0;
+        case openLog:
+            openDiagnostics();
+            return 0;
+        case toggleAutoStart:
+            toggleAutoStartAction();
+            return 0;
+        case openStartupSettings:
+            AutoStart::openStartupSettings(window_);
+            return 0;
+        case closeToTray:
+            hideToTray();
+            return 0;
         }
         break;
+
     case trayMessage:
-        if (l == WM_LBUTTONUP) show(true);
-        else if (l == WM_RBUTTONUP) trayMenu();
+        if (l == WM_LBUTTONUP) {
+            refreshAutoStart(false);
+            recomputeLayout();
+            show(true);
+            renderCurrentFrame();
+        } else if (l == WM_RBUTTONUP) {
+            trayMenu();
+        }
         return 0;
+
     case WM_CLOSE:
-        worker_.cancel();
-        ShowWindow(window_, SW_HIDE);
+        hideToTray();
         return 0;
+
     case WM_WTSSESSION_CHANGE:
+        renderer_.invalidateBackdropCapture(true);
         if (w == WTS_SESSION_LOCK || w == WTS_SESSION_LOGOFF || w == WTS_CONSOLE_DISCONNECT
-             || w == WTS_REMOTE_DISCONNECT) worker_.cancel(Issue::sessionChanged);
+            || w == WTS_REMOTE_DISCONNECT) {
+            worker_.cancel(Issue::sessionChanged, 0);
+        }
         return 0;
+
     case WM_POWERBROADCAST:
-        if (w == PBT_APMSUSPEND || w == PBT_APMRESUMEAUTOMATIC) worker_.cancel(Issue::powerChanged);
+        renderer_.invalidateBackdropCapture(true);
+        if (w == PBT_APMSUSPEND || w == PBT_APMRESUMEAUTOMATIC) {
+            worker_.cancel(Issue::powerChanged, 0);
+        }
         return TRUE;
+
     case WM_DISPLAYCHANGE:
-        worker_.cancel(Issue::displayChanged);
+        worker_.cancel(Issue::displayChanged, 0);
+        renderer_.invalidateBackdropCapture(true);
+        if (IsWindowVisible(window_)) {
+            HMONITOR mon = MonitorFromWindow(window_, MONITOR_DEFAULTTONEAREST);
+            clampWindowToMonitor(mon, nullptr, false);
+            renderCurrentFrame();
+        }
         return 0;
+
     case WM_QUERYENDSESSION:
-        worker_.cancel();
+        worker_.cancel(Issue::applicationExit, 0);
         return TRUE;
+
     case WM_ENDSESSION:
         if (w) worker_.shutdown();
         return 0;
+
     case WM_DESTROY: {
+        destroying_ = true;
+        uia_.detachAndDestroy();
+        if (animTimerRunning_) {
+            KillTimer(window_, animTimerId);
+            animTimerRunning_ = false;
+        }
+        if (veil_) {
+            DestroyWindow(veil_);
+            veil_ = nullptr;
+        }
         worker_.shutdown();
         diagnostics_.shutdown();
         WTSUnRegisterSessionNotification(window_);
@@ -334,32 +1943,61 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
         icon.hWnd = window_;
         icon.uID = trayId;
         Shell_NotifyIconW(NIM_DELETE, &icon);
-        if (font_) DeleteObject(font_);
-        if (heading_) DeleteObject(heading_);
+        renderer_.shutdown();
         PostQuitMessage(0);
         return 0;
     }
     }
     return DefWindowProcW(window_, code, w, l);
 }
+
 }
 }
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t* args, int) {
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
     constexpr auto watch = std::wstring_view{L"--cursor-watch "};
-    if (std::wstring_view(args).starts_with(watch)) return clean::CursorLock::watch(args + watch.size());
+    if (args && std::wstring_view(args).starts_with(watch)) {
+        return clean::CursorLock::watch(args + watch.size());
+    }
+
+    const auto options = clean::parseOptions(args);
+
     DWORD session = 0;
     if (!ProcessIdToSessionId(GetCurrentProcessId(), &session) || session == 0) return 2;
+
     HANDLE only = CreateMutexW(nullptr, FALSE, clean::instanceName);
     if (!only) return 1;
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
-        if (HWND window = FindWindowW(clean::windowClass, nullptr))
-            PostMessageW(window, WM_COMMAND, clean::trayOpen, 0);
+        if (options.background) {
+            CloseHandle(only);
+            return 0;
+        }
+        HWND primary = nullptr;
+        const auto deadline = clean::Clock::now() + std::chrono::milliseconds(3000);
+        while (clean::Clock::now() < deadline) {
+            primary = FindWindowW(clean::windowClass, nullptr);
+            if (primary) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        }
+        if (!primary) {
+            CloseHandle(only);
+            return 3;
+        }
+        DWORD primaryPid = 0;
+        GetWindowThreadProcessId(primary, &primaryPid);
+        if (primaryPid) AllowSetForegroundWindow(primaryPid);
+        const BOOL posted = PostMessageW(primary, WM_COMMAND, clean::trayOpen, 0);
         CloseHandle(only);
-        return 0;
+        return posted ? 0 : 3;
     }
-    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
-    const auto status = clean::App(instance).run();
+
+    const HRESULT roHr = RoInitialize(RO_INIT_SINGLETHREADED);
+    const HRESULT comHr = FAILED(roHr) ? CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED) : S_FALSE;
+    const auto status = clean::App(instance, options).run();
+    if (SUCCEEDED(roHr)) RoUninitialize();
+    else if (SUCCEEDED(comHr)) CoUninitialize();
     CloseHandle(only);
     return status;
 }

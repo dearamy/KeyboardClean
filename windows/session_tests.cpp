@@ -1,6 +1,15 @@
+#include "autostart.hpp"
+#include "glass_theme.hpp"
+#include "liquid_glass_bytecode.hpp"
+#include "liquid_glass_shader.hpp"
 #include "session.hpp"
+#include "settings.hpp"
+#include <d3d11.h>
+#include <cstring>
 #include <iostream>
 #include <stdexcept>
+#include <string>
+#include <vector>
 
 using namespace clean;
 
@@ -9,7 +18,7 @@ void expect(bool result, const char* message) {
     if (!result) throw std::runtime_error(message);
 }
 
-void pressChord(Timeline& timeline, Clock::time_point now) {
+void pressDefaultChord(Timeline& timeline, Clock::time_point now) {
     for (unsigned key : {leftControl, rightAlt, leftShift, shortcutKey}) timeline.key(key, true, now);
 }
 
@@ -22,30 +31,43 @@ struct FakeInput {
     void releaseAll() { keyboard = mouse = cursor = false; }
 };
 
-void test() {
+void testSession() {
     Clock::time_point start{};
-    for (auto mode : {Mode::keyboard, Mode::both}) {
-        Timeline session(mode, start);
-        const auto duration = mode == Mode::both ? 60s : 600s;
+    const Shortcut def = Shortcut::defaultLock();
+
+    for (auto targets : {LockTargets::keyboardOnly(), LockTargets::pointerOnly(), LockTargets::both()}) {
+        Timeline session(targets, def, start);
+        const auto duration = targets.pointer ? 60s : 600s;
         expect(session.seconds(start) == duration.count(), "Wrong starting time");
         expect(!session.ended(start + duration - 1ms), "Timer ended early");
         expect(session.ended(start + duration) == End::timeout, "Timer did not end");
     }
-    Timeline held(Mode::both, start);
-    pressChord(held, start);
-    held.key(shortcutKey, true, start + 1s);
+
+    expect(showsVeil(LockTargets::both()), "Both targets should show veil");
+    expect(!showsVeil(LockTargets::keyboardOnly()), "Keyboard-only should not show veil");
+    expect(!showsVeil(LockTargets::pointerOnly()), "Pointer-only should not show veil");
+    expect(allowsPointerUnlock(LockTargets::keyboardOnly()), "Keyboard-only should allow pointer unlock");
+    expect(!allowsPointerUnlock(LockTargets::pointerOnly()), "Pointer-only must not allow pointer unlock");
+    expect(!allowsPointerUnlock(LockTargets::both()), "Both must not allow pointer unlock");
+
+    // Default 3-modifier chord hold + repeat + release between ticks
+    Timeline held(LockTargets::both(), def, start);
+    pressDefaultChord(held, start);
+    expect(held.key(shortcutKey, true, start + 1s), "Keyboard-locked key must suppress");
     expect(held.progress(start + 1s) == 50, "Repeated key reset hold progress");
     expect(!held.ended(start + 1999ms), "Shortcut triggered early");
     held.key(shortcutKey, false, start + 2001ms);
     expect(held.ended(start + 2002ms) == End::shortcut, "Release between ticks lost the completed hold");
 
-    Timeline released(Mode::both, start);
-    pressChord(released, start);
+    // Releasing modifier cancels hold
+    Timeline released(LockTargets::both(), def, start);
+    pressDefaultChord(released, start);
     released.key(rightAlt, false, start + 1s);
     expect(!released.ended(start + 3s), "Releasing Alt should cancel the hold");
 
-    Timeline stray(Mode::both, start);
-    pressChord(stray, start);
+    // Stray key cancels hold and repeats cannot restart it
+    Timeline stray(LockTargets::both(), def, start);
+    pressDefaultChord(stray, start);
     stray.key('J', true, start + 500ms);
     stray.key('J', false, start + 750ms);
     stray.key(shortcutKey, true, start + 1s);
@@ -54,30 +76,627 @@ void test() {
     stray.key(shortcutKey, true, start + 3s);
     expect(stray.ended(start + 5s) == End::shortcut, "A new hold should unlock");
 
+    // Custom 2-modifier shortcut (Ctrl+Alt+L): both sides of Ctrl count as 1 logical modifier, extra Shift rejected
+    const Shortcut custom{modControl | modAlt, 'L'};
+    expect(custom.isValid(), "Ctrl+Alt+L should be valid");
+    Timeline customTl(LockTargets::both(), custom, start);
+    customTl.key(leftControl, true, start);
+    customTl.key(rightControl, true, start);
+    customTl.key(leftAlt, true, start);
+    customTl.key('L', true, start);
+    expect(customTl.ended(start + 2s) == End::shortcut, "Both-sides Ctrl + Alt + L should unlock");
+
+    Timeline extraMod(LockTargets::both(), custom, start);
+    extraMod.key(leftControl, true, start);
+    extraMod.key(leftAlt, true, start);
+    extraMod.key(leftShift, true, start);
+    extraMod.key('L', true, start);
+    expect(!extraMod.ended(start + 3s), "Extra Shift modifier must not unlock Ctrl+Alt+L");
+
+    // Pointer-only observer mode: normal typing & modifiers pass through; only matched unlock primary key is swallowed
+    Timeline ptrOnly(LockTargets::pointerOnly(), custom, start);
+    expect(!ptrOnly.key('A', true, start + 10ms), "Normal key down must pass through in pointer-only");
+    expect(!ptrOnly.key('A', false, start + 20ms), "Normal key up must pass through in pointer-only");
+    expect(!ptrOnly.key('L', true, start + 30ms), "Unmodified primary key must pass through in pointer-only");
+    expect(!ptrOnly.key('L', false, start + 40ms), "Unmodified primary key up must pass through in pointer-only");
+    expect(!ptrOnly.key(leftControl, true, start + 50ms), "Ctrl down must pass through in pointer-only");
+    expect(!ptrOnly.key('C', true, start + 60ms), "Ctrl+C must pass through in pointer-only");
+    expect(!ptrOnly.key('C', false, start + 70ms), "Ctrl+C up must pass through in pointer-only");
+    expect(!ptrOnly.key(leftAlt, true, start + 80ms), "Alt down must pass through in pointer-only");
+    expect(ptrOnly.key('L', true, start + 100ms), "Exact unlock primary key down must be swallowed");
+    expect(ptrOnly.key('L', true, start + 500ms), "Swallowed unlock key repeat must stay swallowed");
+    expect(ptrOnly.suppressed()['L'] && !ptrOnly.suppressed()[leftControl] && !ptrOnly.suppressed()[leftAlt],
+           "Pointer-only suppressed set must contain ONLY the primary key, not modifiers");
+
+    // Stray key cancels hold, yet already-swallowed L repeats & key-up remain swallowed cleanly
+    expect(!ptrOnly.key('X', true, start + 600ms), "Stray key passes through in pointer-only");
+    expect(!ptrOnly.key('X', false, start + 650ms), "Stray key up passes through in pointer-only");
+    expect(ptrOnly.key('L', true, start + 700ms), "Repeat of already-swallowed L stays swallowed after cancel");
+    expect(ptrOnly.key('L', false, start + 800ms), "Release of swallowed L must be swallowed");
+    expect(!ptrOnly.suppressed().any(), "Suppressed set should be empty after L release");
+    expect(!ptrOnly.ended(start + 3s), "Cancelled hold must not unlock");
+
+    // Fresh hold unlocks cleanly
+    expect(ptrOnly.key('L', true, start + 1000ms), "Fresh unlock chord must swallow L");
+    expect(ptrOnly.ended(start + 3000ms) == End::shortcut, "Pointer-only 2s hold should unlock");
+    expect(ptrOnly.suppressed()['L'] && ptrOnly.suppressed().count() == 1,
+           "Draining set after pointer-only unlock must contain only L");
+
+    // Pressing L BEFORE modifiers must not swallow or trigger unlock
+    Timeline wrongOrder(LockTargets::pointerOnly(), custom, start);
+    expect(!wrongOrder.key('L', true, start), "Early L down passes through");
+    expect(!wrongOrder.key(leftControl, true, start + 10ms), "Ctrl after L passes through");
+    expect(!wrongOrder.key(leftAlt, true, start + 20ms), "Alt after L passes through");
+    expect(!wrongOrder.key('L', true, start + 100ms), "Repeat of unswallowed L passes through");
+    expect(!wrongOrder.ended(start + 3s), "Wrong key order must not unlock");
+    expect(!wrongOrder.key('L', false, start + 3100ms), "Unswallowed L up passes through");
+
+    // acquire() behavior across all 3 target combinations & failure rollback
     FakeInput input;
-    expect(acquire(Mode::keyboard, input) == Issue::none && input.keyboard && !input.mouse && !input.cursor,
-           "Keyboard-only mode touched the pointer");
+    expect(acquire(LockTargets::keyboardOnly(), input) == Issue::none && input.keyboard && !input.mouse && !input.cursor,
+           "Keyboard-only lock touched the pointer");
+    input.releaseAll();
+    expect(acquire(LockTargets::pointerOnly(), input) == Issue::none && input.keyboard && input.mouse && input.cursor,
+           "Pointer-only lock must install keyboard observer hook plus mouse hook & cursor pin");
     input.releaseAll();
     input.keyboardWorks = false;
-    expect(acquire(Mode::both, input) == Issue::keyboardHook && !input.mouse && !input.cursor,
+    expect(acquire(LockTargets::both(), input) == Issue::keyboardHook && !input.mouse && !input.cursor,
            "Keyboard hook failure should abort the lock");
     input.keyboardWorks = true;
     input.mouseWorks = false;
-    expect(acquire(Mode::both, input) == Issue::mouseHook && !input.keyboard && !input.mouse && !input.cursor,
+    expect(acquire(LockTargets::both(), input) == Issue::mouseHook && !input.keyboard && !input.mouse && !input.cursor,
            "Mouse hook failure left the keyboard locked");
     input.mouseWorks = true;
     input.cursorWorks = false;
-    expect(acquire(Mode::both, input) == Issue::cursor && !input.keyboard && !input.mouse && !input.cursor,
+    expect(acquire(LockTargets::both(), input) == Issue::cursor && !input.keyboard && !input.mouse && !input.cursor,
            "Cursor failure left input locked");
+}
+
+void testSettings() {
+    // Validation rules
+    expect(validateShortcut(modControl | modAlt | modShift, 'K', false, false) == ShortcutValidation::ok,
+           "Default Ctrl+Alt+Shift+K must validate");
+    expect(validateShortcut(modControl | modShift, vkSpace, false, false) == ShortcutValidation::ok,
+           "Ctrl+Shift+Space must validate");
+    expect(validateShortcut(modControl | modAlt, '9', false, false) == ShortcutValidation::ok,
+           "Ctrl+Alt+9 must validate");
+    expect(validateShortcut(modAlt | modShift, 'K', false, false) == ShortcutValidation::needsCtrl,
+           "Alt+Shift+K without Ctrl must be rejected");
+    expect(validateShortcut(modControl, 'K', false, false) == ShortcutValidation::needsTwoModifiers,
+           "Single-modifier Ctrl+K must be rejected");
+    expect(validateShortcut(modControl | modAlt, 'K', true, false) == ShortcutValidation::disallowedModifier,
+           "Win modifier must be rejected");
+    expect(validateShortcut(modControl | modAlt, VK_ESCAPE, false, false) == ShortcutValidation::unsupportedKey,
+           "Escape main key must be rejected");
+    expect(validateShortcut(modControl | modAlt, VK_F12, false, false) == ShortcutValidation::unsupportedKey,
+           "F12 main key must be rejected");
+
+    // Pack / unpack / formatting
+    const Shortcut custom{modControl | modShift, vkSpace};
+    expect(Shortcut::unpack(custom.pack()) == custom, "Shortcut pack/unpack round-trip failed");
+    expect(formatShortcut(custom) == L"Ctrl+Shift+Space", "formatShortcut mismatch");
+    expect(formatShortcutParts(custom).size() == 3, "formatShortcutParts count mismatch");
+    expect(formatModifierParts(modControl | modAlt).size() == 2, "formatModifierParts count mismatch");
+
+    // AltGr check must not reject non-Ctrl+Alt combinations, and must handle Shift/Space without crashing
+    const HKL currentLayout = GetKeyboardLayout(0);
+    expect(!isAltGrConflictOnLayout(modControl | modShift, 'E', currentLayout),
+           "Ctrl+Shift must never be flagged as AltGr conflict");
+    expect(!isAltGrConflictOnLayout(modControl | modShift, vkSpace, currentLayout),
+           "Ctrl+Shift+Space must never be flagged as AltGr conflict");
+    // Exercise Shift + Ctrl + Alt and Space paths on active layout (including dead keys if present)
+    (void)isAltGrConflictOnLayout(modControl | modAlt | modShift, 'E', currentLayout);
+    (void)isAltGrConflictOnLayout(modControl | modAlt, vkSpace, currentLayout);
+
+    // Isolated HKCU registry round-trip + legacy LockPointer migration + corruption fallback
+    const std::wstring testKey = L"Software\\KeyboardClean\\UnitTestSettings_" + std::to_wstring(GetCurrentProcessId());
+    const auto cleanup = [&]() { RegDeleteTreeW(HKEY_CURRENT_USER, testKey.c_str()); };
+    cleanup();
+    try {
+        SettingsStore store(testKey);
+
+        // Fresh install defaults
+        auto s = store.load();
+        expect(s.targets == LockTargets::both() && s.lockShortcut == Shortcut::defaultLock(),
+               "Fresh install defaults mismatch");
+
+        // Legacy migration: LockPointer=0 -> keyboardOnly
+        DWORD legacyZero = 0;
+        RegSetKeyValueW(HKEY_CURRENT_USER, testKey.c_str(), L"LockPointer", REG_DWORD, &legacyZero, sizeof(legacyZero));
+        s = store.load();
+        expect(s.targets == LockTargets::keyboardOnly(), "Legacy LockPointer=0 should migrate to keyboardOnly");
+
+        // Legacy migration: LockPointer=1 -> both
+        DWORD legacyOne = 1;
+        RegSetKeyValueW(HKEY_CURRENT_USER, testKey.c_str(), L"LockPointer", REG_DWORD, &legacyOne, sizeof(legacyOne));
+        s = store.load();
+        expect(s.targets == LockTargets::both(), "Legacy LockPointer=1 should migrate to both");
+
+        // Save pointerOnly + custom shortcut
+        expect(store.saveTargets(LockTargets::pointerOnly()), "saveTargets(pointerOnly) failed");
+        expect(store.saveShortcut(custom), "saveShortcut(custom) failed");
+        s = store.load();
+        expect(s.targets == LockTargets::pointerOnly() && s.lockShortcut == custom,
+               "Saved settings did not round-trip");
+
+        // Reject invalid writes
+        expect(!store.saveTargets(LockTargets{false, false}), "Empty LockTargets write must fail");
+        expect(!store.saveShortcut(Shortcut{modControl, 'K'}), "Invalid Shortcut write must fail");
+
+        // Corrupt registry values safely fall back to defaults
+        DWORD zero = 0;
+        DWORD badShortcut = 0x0002001B; // Ctrl + Escape
+        RegSetKeyValueW(HKEY_CURRENT_USER, testKey.c_str(), L"LockTargetsMask", REG_DWORD, &zero, sizeof(zero));
+        RegSetKeyValueW(HKEY_CURRENT_USER, testKey.c_str(), L"LockShortcut", REG_DWORD, &badShortcut, sizeof(badShortcut));
+        s = store.load();
+        expect(s.targets == LockTargets::both() && s.lockShortcut == Shortcut::defaultLock(),
+               "Corrupt registry values did not fall back to safe defaults");
+    } catch (...) {
+        cleanup();
+        throw;
+    }
+    cleanup();
+}
+
+void testCloseGate() {
+    CloseGate gate{};
+    expect(gate.allowsShowFromWorker(0), "Initial worker show should be allowed");
+
+    for (int i = 0; i < 40; ++i) gate.onWorkerAck(gate.beginClose());
+    const auto tok41 = gate.beginClose();
+    expect(tok41 == 41 && gate.pendingCancelToken == 41, "Close token did not advance to 41");
+    expect(!gate.allowsShowFromWorker(40), "Pre-close snapshot should be suppressed");
+
+    gate.onWorkerAck(41);
+    expect(gate.pendingCancelToken == 0, "Pending cancel token should clear on ack 41");
+    expect(gate.allowsShowFromWorker(41), "Genuine show 41 should pass");
+}
+
+void testAutoStart() {
+    AutoStartError err = AutoStartError::none;
+    const auto simple = AutoStart::formatCommand(L"E:\\pica\\键盘 清洁\\KeyboardClean.exe", &err);
+    expect(err == AutoStartError::none && simple == L"\"E:\\pica\\键盘 清洁\\KeyboardClean.exe\" --background",
+           "Unicode/space command formatting failed");
+    expect(AutoStart::commandMatchesCurrentExe(simple, L"e:/pica/键盘 清洁/KeyboardClean.exe"),
+           "Case-insensitive/slash-normalized command match failed");
+    expect(!AutoStart::commandMatchesCurrentExe(L"\"E:\\pica\\键盘 清洁\\KeyboardClean.exe\"",
+                                                L"E:\\pica\\键盘 清洁\\KeyboardClean.exe"),
+           "Command without --background must not match");
+    expect(!AutoStart::commandMatchesCurrentExe(L"\"E:\\other\\KeyboardClean.exe\" --background",
+                                                L"E:\\pica\\键盘 清洁\\KeyboardClean.exe"),
+           "Different executable path must not match");
+
+    const auto badQuote = AutoStart::formatCommand(L"C:\\bad\"path\\app.exe", &err);
+    expect(badQuote.empty() && err == AutoStartError::invalidPath, "Embedded quote should be rejected");
+
+    std::wstring path245 = L"C:\\" + std::wstring(242, L'a');
+    const auto cmd260 = AutoStart::formatCommand(path245, &err);
+    expect(cmd260.size() == 260 && err == AutoStartError::none, "260-char command should succeed");
+    std::wstring path246 = L"C:\\" + std::wstring(243, L'a');
+    const auto cmd261 = AutoStart::formatCommand(path246, &err);
+    expect(cmd261.empty() && err == AutoStartError::pathTooLong, "261-char command must fail with pathTooLong");
+
+    BYTE approvedOn[12]{0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    BYTE approvedOff[12]{0x03, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    BYTE approvedWeird[12]{0x99, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    BYTE approvedShort[4]{0x02, 0, 0, 0};
+    expect(AutoStart::decodeStartupApproved(ERROR_FILE_NOT_FOUND, 0, nullptr, 0) == ApprovalState::enabled,
+           "Missing StartupApproved should default enabled");
+    expect(AutoStart::decodeStartupApproved(ERROR_SUCCESS, REG_BINARY, approvedOn, 12) == ApprovalState::enabled,
+           "0x02 StartupApproved should decode enabled");
+    expect(AutoStart::decodeStartupApproved(ERROR_SUCCESS, REG_BINARY, approvedOff, 12) == ApprovalState::disabledByWindows,
+           "0x03 StartupApproved should decode disabledByWindows");
+    expect(AutoStart::decodeStartupApproved(ERROR_SUCCESS, REG_BINARY, approvedWeird, 12) == ApprovalState::unknown,
+           "Unrecognized byte must decode unknown");
+    expect(AutoStart::decodeStartupApproved(ERROR_SUCCESS, REG_BINARY, approvedShort, 4) == ApprovalState::unknown,
+           "Non-12-byte StartupApproved must decode unknown");
+    expect(AutoStart::decodeStartupApproved(ERROR_ACCESS_DENIED, REG_BINARY, approvedOn, 12) == ApprovalState::unknown,
+           "Access denied StartupApproved must decode unknown");
+
+    const std::wstring baseKey = L"Software\\KeyboardClean\\UnitTest_" + std::to_wstring(GetCurrentProcessId());
+    AutoStartPaths paths{};
+    paths.runKey = baseKey + L"\\Run";
+    paths.approvedKey = baseKey + L"\\StartupApproved";
+    paths.prefKey = baseKey + L"\\Pref";
+    paths.valueName = L"KeyboardClean";
+    paths.prefValueName = L"AutoStart";
+
+    const auto cleanup = [&]() { RegDeleteTreeW(HKEY_CURRENT_USER, baseKey.c_str()); };
+    cleanup();
+    try {
+        const std::wstring exeA = L"C:\\Apps\\Keyboard Clean\\KeyboardClean.exe";
+        const std::wstring exeB = L"D:\\Moved\\测试目录\\KeyboardClean.exe";
+        AutoStart mgrA(exeA, paths);
+
+        auto s = mgrA.syncOnInteractiveLaunch();
+        expect(s.visualState() == AutoStartVisualState::on && s.runEntryPresent && s.runEntryMatchesCommand,
+               "First-run interactive sync should enable Launch at Login");
+
+        s = mgrA.setEnabled(false);
+        expect(s.visualState() == AutoStartVisualState::off && !s.runEntryPresent && s.savedPreference == false,
+               "Disable should remove Run value and persist preference=0");
+
+        s = mgrA.syncOnInteractiveLaunch();
+        expect(s.visualState() == AutoStartVisualState::off && !s.runEntryPresent,
+               "Interactive launch must not re-enable after user disabled");
+
+        s = mgrA.setEnabled(true);
+        expect(s.visualState() == AutoStartVisualState::on, "Re-enable failed");
+        AutoStart mgrB(exeB, paths);
+        s = mgrB.query();
+        expect(s.visualState() == AutoStartVisualState::indeterminate && !s.runEntryMatchesCommand,
+               "Mismatched exe must report indeterminate");
+
+        RegSetKeyValueW(HKEY_CURRENT_USER, paths.approvedKey.c_str(), paths.valueName.c_str(),
+                        REG_BINARY, approvedWeird, sizeof(approvedWeird));
+        s = mgrB.syncOnInteractiveLaunch();
+        expect(s.visualState() == AutoStartVisualState::indeterminate && !s.runEntryMatchesCommand,
+               "Unknown approval must defer automatic path repair");
+
+        RegSetKeyValueW(HKEY_CURRENT_USER, paths.approvedKey.c_str(), paths.valueName.c_str(),
+                        REG_BINARY, approvedOn, sizeof(approvedOn));
+        s = mgrB.syncOnInteractiveLaunch();
+        expect(s.visualState() == AutoStartVisualState::on && s.runEntryMatchesCommand,
+               "Interactive sync should repair moved exe when approval is enabled");
+
+        RegSetKeyValueW(HKEY_CURRENT_USER, paths.approvedKey.c_str(), paths.valueName.c_str(),
+                        REG_BINARY, approvedOff, sizeof(approvedOff));
+        s = mgrB.query();
+        expect(s.visualState() == AutoStartVisualState::disabledByWindows && s.needsStartupSettingsLink(),
+               "Disabled StartupApproved must report disabledByWindows");
+
+        const DWORD badType = 12345;
+        RegSetKeyValueW(HKEY_CURRENT_USER, paths.runKey.c_str(), paths.valueName.c_str(),
+                        REG_DWORD, &badType, sizeof(badType));
+        RegDeleteKeyValueW(HKEY_CURRENT_USER, paths.approvedKey.c_str(), paths.valueName.c_str());
+        s = mgrB.query();
+        expect(s.runReadFailed && s.visualState() == AutoStartVisualState::indeterminate,
+               "Unreadable Run value must report indeterminate, never off");
+        auto afterSync = mgrB.syncOnInteractiveLaunch();
+        expect(afterSync.runReadFailed && afterSync.visualState() == AutoStartVisualState::indeterminate,
+               "Interactive sync must defer automatic writes when Run read fails");
+    } catch (...) {
+        cleanup();
+        throw;
+    }
+    cleanup();
+}
+
+void testLayoutAndContrast() {
+    const auto s1080 = GlassLayout::windowSizeForWorkArea({0, 0, 1920, 1040}, 96);
+    expect(s1080.width == 680.0f && s1080.height == 588.0f, "1080p@100% should use nominal 680x588");
+
+    const auto s768_150 = GlassLayout::windowSizeForWorkArea({0, 0, 1366, 720}, 144);
+    expect(dipToPx(s768_150.height, 144) <= 720 && s768_150.height == 432.0f, "1366x768@150% must fit rcWork");
+
+    const auto s720_200 = GlassLayout::windowSizeForWorkArea({0, 0, 1366, 720}, 192);
+    expect(s720_200.height == 336.0f && dipToPx(s720_200.height, 192) <= 720,
+           "720px@200% (360 DIP work area) must yield 336 DIP and fit strictly inside rcWork");
+
+    const auto sTiny = GlassLayout::windowSizeForWorkArea({0, 0, 150, 150}, 96);
+    expect(sTiny.width <= 150.0f && sTiny.height <= 150.0f,
+           "150 DIP work area must not be exceeded by any floor");
+
+    const DipSize sizes[] = {s1080, s768_150, s720_200, sTiny};
+    for (const auto& sz : sizes) {
+        // Main View
+        auto Lm = GlassLayout::compute(sz.width, sz.height, Phase::ready, LockTargets::both(), AppPage::main, true, true);
+        expect(!Lm.slabRect.empty() && Lm.slabRect.inside(sz.width, sz.height), "Crystal slab invalid");
+        expect(!Lm.lockSummaryRect.empty() && Lm.lockSummaryRect.inside(sz.width, sz.height),
+               "Lock summary card empty or out of bounds");
+        expect(!Lm.primaryActionRect.empty() && Lm.primaryActionRect.inside(sz.width, sz.height),
+               "Primary CTA empty or out of bounds");
+        expect(!Lm.settingsButtonRect.empty() && Lm.settingsButtonRect.inside(sz.width, sz.height),
+               "Settings gear empty or out of bounds");
+        expect(!Lm.closeButtonRect.empty() && Lm.closeButtonRect.inside(sz.width, sz.height),
+               "Close button empty or out of bounds");
+        expect(!Lm.lockSummaryRect.overlaps(Lm.primaryActionRect), "Summary overlaps CTA");
+        expect(!Lm.settingsButtonRect.overlaps(Lm.closeButtonRect), "Settings gear overlaps Close button");
+        expect(Lm.hitTest(Lm.primaryActionRect.centerX(), Lm.primaryActionRect.centerY(),
+                          Phase::ready, LockTargets::both(), AppPage::main, true, true, false) == HitTarget::primaryAction,
+               "Main CTA hit-test failed");
+        expect(Lm.hitTest(Lm.settingsButtonRect.centerX(), Lm.settingsButtonRect.centerY(),
+                          Phase::ready, LockTargets::both(), AppPage::main, true, true, false) == HitTarget::settingsButton,
+               "Main Settings gear hit-test failed");
+
+        // Settings View
+        auto Ls = GlassLayout::compute(sz.width, sz.height, Phase::ready, LockTargets::both(), AppPage::settings, true, true);
+        expect(!Ls.backButtonRect.empty() && Ls.backButtonRect.inside(sz.width, sz.height),
+               "Settings back button invalid");
+        expect(!Ls.lockCardRect.overlaps(Ls.shortcutCardRect), "Lock card overlaps shortcut card");
+        expect(!Ls.shortcutCardRect.overlaps(Ls.autoStartCardRect), "Shortcut card overlaps auto-start card");
+        expect(!Ls.lockKeyboardSwitchRect.overlaps(Ls.lockPointerSwitchRect), "Lock target switches overlap");
+        expect(Ls.hitTest(Ls.backButtonRect.centerX(), Ls.backButtonRect.centerY(),
+                          Phase::ready, LockTargets::both(), AppPage::settings, true, true, true) == HitTarget::backButton,
+               "Settings back button hit-test failed");
+
+        // Locked Keyboard-only View
+        auto Lk = GlassLayout::compute(sz.width, sz.height, Phase::locked, LockTargets::keyboardOnly(), AppPage::main, false, false);
+        expect(!Lk.dialAreaRect.empty() && Lk.dialAreaRect.inside(sz.width, sz.height),
+               "Liquid sphere out of bounds");
+        expect(!Lk.primaryActionRect.empty() && Lk.primaryActionRect.inside(sz.width, sz.height)
+               && !Lk.closeButtonRect.empty() && Lk.closeButtonRect.inside(sz.width, sz.height),
+               "Locked keyboard-only controls empty or out of bounds");
+        expect(!Lk.dialAreaRect.overlaps(Lk.primaryActionRect), "Sphere overlaps End Cleaning button");
+        expect(!Lk.holdSectionRect.overlaps(Lk.primaryActionRect), "Hold bar overlaps End Cleaning button");
+        expect(Lk.hitTest(Lk.primaryActionRect.centerX(), Lk.primaryActionRect.centerY(),
+                          Phase::locked, LockTargets::keyboardOnly(), AppPage::main, false, false, false) == HitTarget::primaryAction,
+               "Locked End Cleaning hit-test failed");
+
+        // Locked Pointer-only View hides clickable unlock & close button
+        auto Lp = GlassLayout::compute(sz.width, sz.height, Phase::locked, LockTargets::pointerOnly(), AppPage::main, false, false);
+        expect(Lp.primaryActionRect.empty() && Lp.closeButtonRect.empty(),
+               "Locked pointer-only must hide clickable unlock and close button");
+    }
+
+    // Nominal Settings fits without scroll on 1080p@100%
+    auto Ls1080 = GlassLayout::compute(s1080.width, s1080.height, Phase::ready, LockTargets::both(), AppPage::settings, true, true);
+    expect(Ls1080.settingsMaxScroll == 0.0f, "Settings should fit without scroll at 680x588");
+    expect(Ls1080.lockKeyboardSwitchRect.inside(s1080.width, s1080.height)
+           && Ls1080.shortcutRecordRect.inside(s1080.width, s1080.height)
+           && Ls1080.autoStartSwitchRect.inside(s1080.width, s1080.height),
+           "Settings controls out of bounds at 680x588");
+    expect(Ls1080.hitTest(Ls1080.lockKeyboardSwitchRect.centerX(), Ls1080.lockKeyboardSwitchRect.centerY(),
+                          Phase::ready, LockTargets::both(), AppPage::settings, true, true, true) == HitTarget::lockKeyboardSwitch,
+           "Settings keyboard switch hit-test failed");
+    expect(Ls1080.hitTest(Ls1080.shortcutRecordRect.centerX(), Ls1080.shortcutRecordRect.centerY(),
+                          Phase::ready, LockTargets::both(), AppPage::settings, true, true, true) == HitTarget::shortcutRecordButton,
+           "Settings shortcut record hit-test failed");
+
+    // Exact compact sphere diameters (292 DIP at 432h, 196 DIP at 336h, 64 DIP at 150h)
+    auto L432 = GlassLayout::compute(s768_150.width, s768_150.height, Phase::locked, LockTargets::keyboardOnly(), AppPage::main, false, false);
+    expect(std::fabs(L432.dialOuterRadius * 2.0f - 292.0f) < 1.0f, "432h sphere should be 292 DIP");
+    auto L336 = GlassLayout::compute(s720_200.width, s720_200.height, Phase::locked, LockTargets::keyboardOnly(), AppPage::main, false, false);
+    expect(std::fabs(L336.dialOuterRadius * 2.0f - 196.0f) < 1.0f, "336h sphere should be 196 DIP");
+    auto L150 = GlassLayout::compute(sTiny.width, sTiny.height, Phase::locked, LockTargets::keyboardOnly(), AppPage::main, false, false);
+    expect(std::fabs(L150.dialOuterRadius * 2.0f - 64.0f) < 1.0f, "150h micro sphere should be 64 DIP");
+
+    // Contrast & optical transparency verification
+    const auto dark = GlassPalette::make(true, true, false);
+    const auto light = GlassPalette::make(false, true, false);
+    const ColorRgba white{1, 1, 1, 1}, black{0, 0, 0, 1};
+
+    expect(contrastRatio(dark.textOnAccent, compositeOver(dark.ctaTextScrimStart, white)) >= 7.5,
+           "Dark CTA scrim start contrast below 7.5:1");
+    expect(contrastRatio(dark.textOnAccent, compositeOver(dark.ctaTextScrimEnd, white)) >= 9.0,
+           "Dark CTA scrim end contrast below 9.0:1");
+    expect(contrastRatio(light.textOnAccent, compositeOver(light.ctaTextScrimStart, white)) >= 7.5,
+           "Light CTA scrim start contrast below 7.5:1");
+    expect(contrastRatio(light.textOnAccent, compositeOver(light.ctaTextScrimEnd, white)) >= 9.0,
+           "Light CTA scrim end contrast below 9.0:1");
+
+    const ColorRgba backgrounds[] = {black, white};
+    for (const auto& bg : backgrounds) {
+        const auto lightSlab = compositeOver(light.slabWashMid, bg);
+        const auto darkSlab = compositeOver(dark.slabWashMid, bg);
+
+        const ColorRgba lightLiquidStates[] = {
+            compositeOver(light.sphereCavity, lightSlab),
+            compositeOver(light.liquidMid, compositeOver(light.sphereCavity, lightSlab)),
+            compositeOver(light.liquidBottom, compositeOver(light.sphereCavity, lightSlab)),
+            compositeOver(light.liquidUrgentBottom, compositeOver(light.sphereCavity, lightSlab))
+        };
+        for (const auto& s : lightLiquidStates) {
+            const auto backing = compositeOver(light.textBackplate, s);
+            expect(contrastRatio(light.digitCarveTop, backing) >= 7.0
+                   && contrastRatio(light.digitCarveBottom, backing) >= 7.0,
+                   "Light carved digit contrast below 7.0:1");
+        }
+
+        const ColorRgba darkLiquidStates[] = {
+            compositeOver(dark.sphereCavity, darkSlab),
+            compositeOver(dark.liquidMid, compositeOver(dark.sphereCavity, darkSlab)),
+            compositeOver(dark.liquidBottom, compositeOver(dark.sphereCavity, darkSlab)),
+            compositeOver(dark.liquidUrgentBottom, compositeOver(dark.sphereCavity, darkSlab))
+        };
+        for (const auto& s : darkLiquidStates) {
+            const auto backing = compositeOver(dark.textBackplate, s);
+            expect(contrastRatio(dark.digitCarveTop, backing) >= 7.0
+                   && contrastRatio(dark.digitCarveBottom, backing) >= 7.0,
+                   "Dark carved digit contrast below 7.0:1");
+        }
+
+        const auto lightSummaryBg = compositeOver(light.textBackplate, compositeOver(light.modeSelectedFill, lightSlab));
+        const auto darkSummaryBg = compositeOver(dark.textBackplate, compositeOver(dark.modeSelectedFill, darkSlab));
+        expect(contrastRatio(light.textPrimary, lightSummaryBg) >= 6.0, "Light summary primary text contrast below 6.0:1");
+        expect(contrastRatio(light.textSecondary, lightSummaryBg) >= 4.5, "Light summary secondary text contrast below 4.5:1");
+        expect(contrastRatio(dark.textPrimary, darkSummaryBg) >= 6.0, "Dark summary primary text contrast below 6.0:1");
+        expect(contrastRatio(dark.textSecondary, darkSummaryBg) >= 4.5, "Dark summary secondary text contrast below 4.5:1");
+    }
+
+    const float lightPanelPassThrough = 1.0f - light.slabWashMid.a;
+    const float darkPanelPassThrough = 1.0f - dark.slabWashMid.a;
+    const float lightSummaryPassThrough = (1.0f - light.slabWashMid.a) * (1.0f - light.modeSelectedFill.a);
+    const float darkSummaryPassThrough = (1.0f - dark.slabWashMid.a) * (1.0f - dark.modeSelectedFill.a);
+    const float lightSphereEmptyPassThrough = (1.0f - light.slabWashMid.a) * (1.0f - light.sphereCavity.a);
+    const float darkSphereEmptyPassThrough = (1.0f - dark.slabWashMid.a) * (1.0f - dark.sphereCavity.a);
+    expect(lightPanelPassThrough >= 0.88f && darkPanelPassThrough >= 0.88f, "Panel wash too opaque (< 88% clear)");
+    expect(lightSummaryPassThrough >= 0.72f && darkSummaryPassThrough >= 0.72f, "Summary card too opaque");
+    expect(lightSphereEmptyPassThrough >= 0.84f && darkSphereEmptyPassThrough >= 0.84f, "Sphere cavity too opaque");
+}
+
+void testRenderedShaderCtaContrast() {
+    // Render the ACTUAL precompiled v6 HLSL pixel shader via WARP over a pure #FFFFFF white backdrop
+    // and verify the FULL 2D glyph footprint of "Start Cleaning" meets >= 7.5:1 contrast across BOTH
+    // nominal (680x588) and compact (520x430) window sizes in normal, hovered, and pressed states!
+    ID3D11Device* dev = nullptr;
+    ID3D11DeviceContext* ctx = nullptr;
+    const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_0};
+    expect(SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                                       levels, 1, D3D11_SDK_VERSION, &dev, nullptr, &ctx)) && dev && ctx,
+           "WARP D3D11 device creation failed");
+
+    ID3D11VertexShader* vs = nullptr;
+    ID3D11PixelShader* ps = nullptr;
+    ID3D11SamplerState* samp = nullptr;
+    const auto cleanupBase = [&]() {
+        if (samp) samp->Release();
+        if (ps) ps->Release();
+        if (vs) vs->Release();
+        if (ctx) ctx->Release();
+        if (dev) dev->Release();
+    };
+
+    try {
+        expect(SUCCEEDED(dev->CreateVertexShader(kLiquidGlassVSBytecode, sizeof(kLiquidGlassVSBytecode), nullptr, &vs))
+               && SUCCEEDED(dev->CreatePixelShader(kLiquidGlassPSBytecode, sizeof(kLiquidGlassPSBytecode), nullptr, &ps)),
+               "Precompiled HLSL shader creation failed");
+
+        D3D11_SAMPLER_DESC sd{};
+        sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+        sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+        expect(SUCCEEDED(dev->CreateSamplerState(&sd, &samp)), "Sampler creation failed");
+
+        struct Case { UINT w; UINT h; bool hovered; bool pressed; };
+        const Case cases[] = {
+            {680, 588, false, false},
+            {680, 588, true,  false},
+            {680, 588, true,  true },
+            {520, 430, false, false},
+            {520, 430, true,  false},
+            {520, 430, true,  true }
+        };
+
+        for (const auto& tc : cases) {
+            const auto layout = GlassLayout::compute(static_cast<float>(tc.w), static_cast<float>(tc.h),
+                                                     Phase::ready, LockTargets::both(), AppPage::main, false, true);
+            ID3D11Buffer* cb = nullptr;
+            ID3D11Texture2D* bgTex = nullptr;
+            ID3D11ShaderResourceView* bgSrv = nullptr;
+            ID3D11Texture2D* rtTex = nullptr;
+            ID3D11RenderTargetView* rtv = nullptr;
+            ID3D11Texture2D* staging = nullptr;
+            const auto cleanupCase = [&]() {
+                if (staging) staging->Release();
+                if (rtv) rtv->Release();
+                if (rtTex) rtTex->Release();
+                if (bgSrv) bgSrv->Release();
+                if (bgTex) bgTex->Release();
+                if (cb) cb->Release();
+            };
+
+            try {
+                D3D11_TEXTURE2D_DESC td{};
+                td.Width = tc.w;
+                td.Height = tc.h;
+                td.MipLevels = 1;
+                td.ArraySize = 1;
+                td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+                td.SampleDesc.Count = 1;
+                td.Usage = D3D11_USAGE_DEFAULT;
+                td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+                std::vector<std::uint32_t> whitePx(static_cast<std::size_t>(tc.w) * tc.h, 0xFFFFFFFFu);
+                D3D11_SUBRESOURCE_DATA init{whitePx.data(), tc.w * 4, 0};
+                expect(SUCCEEDED(dev->CreateTexture2D(&td, &init, &bgTex))
+                       && SUCCEEDED(dev->CreateShaderResourceView(bgTex, nullptr, &bgSrv)),
+                       "White backdrop texture setup failed");
+
+                td.BindFlags = D3D11_BIND_RENDER_TARGET;
+                expect(SUCCEEDED(dev->CreateTexture2D(&td, nullptr, &rtTex))
+                       && SUCCEEDED(dev->CreateRenderTargetView(rtTex, nullptr, &rtv)),
+                       "Render target setup failed");
+
+                td.Usage = D3D11_USAGE_STAGING;
+                td.BindFlags = 0;
+                td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                expect(SUCCEEDED(dev->CreateTexture2D(&td, nullptr, &staging)), "Staging texture setup failed");
+
+                LiquidGlassCB data{};
+                data.windowMetrics[0] = static_cast<float>(tc.w);
+                data.windowMetrics[1] = static_cast<float>(tc.h);
+                data.windowMetrics[2] = 1.0f;
+                data.backdropUV[2] = 1.0f;
+                data.backdropUV[3] = 1.0f;
+                data.slabRect[0] = layout.slabRect.left;
+                data.slabRect[1] = layout.slabRect.top;
+                data.slabRect[2] = layout.slabRect.right;
+                data.slabRect[3] = layout.slabRect.bottom;
+                data.slabParams[0] = layout.slabRadius;
+                data.slabParams[1] = layout.slabThickness;
+                data.slabParams[2] = 0.0f; // Light mode over pure white!
+                data.slabParams[3] = 1.0f; // Real backdrop active!
+                data.ctaRect[0] = layout.primaryActionRect.left;
+                data.ctaRect[1] = layout.primaryActionRect.top;
+                data.ctaRect[2] = layout.primaryActionRect.right;
+                data.ctaRect[3] = layout.primaryActionRect.bottom;
+                data.ctaState[0] = 1.0f;
+                data.ctaState[1] = tc.hovered ? 1.0f : 0.0f;
+                data.ctaState[2] = tc.pressed ? 1.0f : 0.0f;
+
+                D3D11_BUFFER_DESC cbd{};
+                cbd.ByteWidth = static_cast<UINT>((sizeof(LiquidGlassCB) + 15u) & ~15u);
+                cbd.Usage = D3D11_USAGE_IMMUTABLE;
+                cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+                D3D11_SUBRESOURCE_DATA cbInit{&data, 0, 0};
+                expect(SUCCEEDED(dev->CreateBuffer(&cbd, &cbInit, &cb)), "CB creation failed");
+
+                D3D11_VIEWPORT vp{0, 0, static_cast<float>(tc.w), static_cast<float>(tc.h), 0, 1};
+                ctx->OMSetRenderTargets(1, &rtv, nullptr);
+                ctx->RSSetViewports(1, &vp);
+                ctx->IASetInputLayout(nullptr);
+                ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                ctx->VSSetShader(vs, nullptr, 0);
+                ctx->PSSetShader(ps, nullptr, 0);
+                ctx->PSSetConstantBuffers(0, 1, &cb);
+                ctx->PSSetSamplers(0, 1, &samp);
+                ctx->PSSetShaderResources(0, 1, &bgSrv);
+                ctx->Draw(3, 0);
+                ctx->CopyResource(staging, rtTex);
+
+                D3D11_MAPPED_SUBRESOURCE map{};
+                expect(SUCCEEDED(ctx->Map(staging, 0, D3D11_MAP_READ, 0, &map)), "Staging map failed");
+                const auto* base = static_cast<const BYTE*>(map.pData);
+                const float travel = tc.pressed ? 1.3f : 0.0f;
+                const float ctaW = layout.primaryActionRect.width();
+                const float ctaH = layout.primaryActionRect.height();
+                // Full 2D DirectWrite "Start Cleaning" glyph footprint (14%..86% width, 26%..74% height)
+                const int x0 = static_cast<int>(std::ceil(layout.primaryActionRect.left + ctaW * 0.14f));
+                const int x1 = static_cast<int>(std::floor(layout.primaryActionRect.left + ctaW * 0.86f));
+                const int y0 = static_cast<int>(std::ceil(layout.primaryActionRect.top + travel + ctaH * 0.26f));
+                const int y1 = static_cast<int>(std::floor(layout.primaryActionRect.top + travel + ctaH * 0.74f));
+                const ColorRgba white{1, 1, 1, 1};
+                double minRatio = 999.0;
+                for (int y = y0; y <= y1; y += 2) {
+                    const BYTE* row = base + static_cast<std::size_t>(y) * map.RowPitch;
+                    for (int x = x0; x <= x1; x += 2) {
+                        const BYTE* px = row + static_cast<std::size_t>(x) * 4;
+                        const float a = static_cast<float>(px[3]) / 255.0f;
+                        const ColorRgba rendered{
+                            static_cast<float>(px[2]) / 255.0f + (1.0f - a),
+                            static_cast<float>(px[1]) / 255.0f + (1.0f - a),
+                            static_cast<float>(px[0]) / 255.0f + (1.0f - a),
+                            1.0f
+                        };
+                        minRatio = std::min(minRatio, contrastRatio(white, rendered));
+                    }
+                }
+                ctx->Unmap(staging, 0);
+                expect(minRatio >= 7.5, "Rendered HLSL CTA 2D glyph footprint contrast over white fell below 7.5:1");
+            } catch (...) {
+                cleanupCase();
+                throw;
+            }
+            cleanupCase();
+        }
+    } catch (...) {
+        cleanupBase();
+        throw;
+    }
+    cleanupBase();
 }
 }
 
 int main() {
     try {
-        test();
-        std::cout << "Cleaning session checks passed\n";
+        testSession();
+        testSettings();
+        testCloseGate();
+        testAutoStart();
+        testLayoutAndContrast();
+        testRenderedShaderCtaContrast();
+        std::cout << "All KeyboardClean unit checks passed (session, settings, close-gate, autostart, layout, contrast, rendered-shader)\n";
     } catch (const std::exception& error) {
-        std::cerr << error.what() << '\n';
+        std::cerr << "FAIL: " << error.what() << '\n';
         return 1;
     }
 }

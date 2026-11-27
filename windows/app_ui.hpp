@@ -1,6 +1,41 @@
 #pragma once
+#include <windows.h>
+
 namespace clean {
 inline constexpr wchar_t windowClass[] = L"KeyboardClean.Main";
-enum ControlId { keyboardOnly = 100, keyboardAndPointer, startButton, statusText, timeText, trayOpen, trayStart, trayExit };
+inline constexpr wchar_t veilWindowClass[] = L"KeyboardClean.Veil";
+enum ControlId {
+    startButton = 102,
+    statusText = 103,
+    timeText = 104,
+    trayOpen = 105,
+    trayStart = 106,
+    trayExit = 107
+};
 inline constexpr int openLog = 108;
+inline constexpr int toggleAutoStart = 109;
+inline constexpr int openStartupSettings = 110;
+inline constexpr int closeToTray = 111;
+inline constexpr int openSettings = 112;
+inline constexpr int closeSettings = 113;
+inline constexpr int toggleLockKeyboard = 114;
+inline constexpr int toggleLockPointer = 115;
+inline constexpr int resetShortcut = 116;
+
+inline constexpr UINT queryTestStateMessage = WM_APP + 5;
+
+enum TestStateQuery : WPARAM {
+    queryPendingCancelToken = 1,
+    queryCancelTokenSeq = 2,
+    queryShortcutAvailable = 3,
+    queryUsingGdiFallback = 4,
+    queryGpuRecoveryCount = 5,
+    queryRenderFailCount = 6,
+    queryVeilVisible = 7,
+    querySettingsOpen = 8,
+    queryLockTargetsMask = 9,
+    queryLockShortcutPacked = 10,
+    queryRecordingShortcut = 11,
+    queryLastShortcutStatus = 12
+};
 }

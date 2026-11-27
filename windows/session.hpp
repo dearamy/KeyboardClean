@@ -1,6 +1,7 @@
 #pragma once
 #include <bitset>
 #include <chrono>
+#include <cstdint>
 #include <optional>
 #include <string_view>
 
@@ -8,73 +9,289 @@ namespace clean {
 using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
 
-enum class Mode { keyboard, both };
 enum class Phase { ready, preparing, locked, draining };
 enum class End { timeout, shortcut };
-enum class Issue { none, releaseInput, shortcutUnavailable, desktopUnavailable, keyboardHook, mouseHook, cursor, sessionChanged, powerChanged, displayChanged, timedOut, shortcutUnlock, cancelled, applicationExit };
+enum class Issue {
+    none,
+    releaseInput,
+    shortcutUnavailable,
+    desktopUnavailable,
+    keyboardHook,
+    mouseHook,
+    cursor,
+    sessionChanged,
+    powerChanged,
+    displayChanged,
+    timedOut,
+    shortcutUnlock,
+    cancelled,
+    applicationExit,
+    renderFailed
+};
 
-inline constexpr unsigned shortcutKey = 0x4b; // K
-inline constexpr unsigned leftShift = 0xa0, rightShift = 0xa1;
-inline constexpr unsigned leftControl = 0xa2, rightControl = 0xa3;
-inline constexpr unsigned leftAlt = 0xa4, rightAlt = 0xa5;
+inline constexpr std::uint32_t modAlt     = 0x0001u;
+inline constexpr std::uint32_t modControl = 0x0002u;
+inline constexpr std::uint32_t modShift   = 0x0004u;
+inline constexpr std::uint32_t modAllAllowed = modAlt | modControl | modShift;
+
+inline constexpr unsigned vkSpace        = 0x20u;
+inline constexpr unsigned shortcutKey    = 0x4Bu; // Default 'K'
+inline constexpr unsigned genericShift   = 0x10u;
+inline constexpr unsigned genericControl = 0x11u;
+inline constexpr unsigned genericAlt     = 0x12u;
+inline constexpr unsigned leftWin        = 0x5Bu, rightWin     = 0x5Cu;
+inline constexpr unsigned leftShift      = 0xA0u, rightShift   = 0xA1u;
+inline constexpr unsigned leftControl    = 0xA2u, rightControl = 0xA3u;
+inline constexpr unsigned leftAlt        = 0xA4u, rightAlt     = 0xA5u;
 inline constexpr auto holdTime = 2s;
-inline constexpr auto timeLimit(Mode mode) { return mode == Mode::both ? 60s : 600s; }
-inline constexpr std::wstring_view modeName(Mode mode) {
-    return mode == Mode::both ? L"Keyboard, Trackpad & Mouse" : L"Keyboard Only";
+
+struct LockTargets {
+    bool keyboard = true;
+    bool pointer = true;
+
+    [[nodiscard]] constexpr bool any() const { return keyboard || pointer; }
+    [[nodiscard]] constexpr bool operator==(const LockTargets&) const = default;
+
+    [[nodiscard]] constexpr std::uint32_t mask() const {
+        return (keyboard ? 1u : 0u) | (pointer ? 2u : 0u);
+    }
+
+    static constexpr LockTargets fromMask(std::uint32_t m) {
+        return {(m & 1u) != 0, (m & 2u) != 0};
+    }
+
+    static constexpr LockTargets both() { return {true, true}; }
+    static constexpr LockTargets keyboardOnly() { return {true, false}; }
+    static constexpr LockTargets pointerOnly() { return {false, true}; }
+};
+
+inline constexpr auto timeLimit(LockTargets targets) {
+    return targets.pointer ? 60s : 600s;
 }
+
+inline constexpr bool showsVeil(LockTargets targets) {
+    return targets.keyboard && targets.pointer;
+}
+
+inline constexpr bool allowsPointerUnlock(LockTargets targets) {
+    return !targets.pointer;
+}
+
+inline constexpr std::wstring_view targetsSummary(LockTargets targets) {
+    if (targets.keyboard && targets.pointer) return L"Keyboard, Trackpad & Mouse";
+    if (targets.keyboard) return L"Keyboard";
+    if (targets.pointer) return L"Trackpad & Mouse";
+    return L"None";
+}
+
+struct Shortcut {
+    std::uint32_t modifiers = modControl | modAlt | modShift;
+    unsigned vk = shortcutKey;
+
+    [[nodiscard]] constexpr bool operator==(const Shortcut&) const = default;
+
+    static constexpr Shortcut defaultLock() {
+        return {modControl | modAlt | modShift, shortcutKey};
+    }
+
+    static constexpr bool isAllowedKey(unsigned key) {
+        return (key >= 'A' && key <= 'Z') || (key >= '0' && key <= '9') || key == vkSpace;
+    }
+
+    static constexpr int modifierCount(std::uint32_t mods) {
+        int count = 0;
+        if (mods & modControl) ++count;
+        if (mods & modAlt) ++count;
+        if (mods & modShift) ++count;
+        return count;
+    }
+
+    [[nodiscard]] constexpr bool isValid() const {
+        if ((modifiers & ~modAllAllowed) != 0) return false;
+        if ((modifiers & modControl) == 0) return false;
+        if (modifierCount(modifiers) < 2) return false;
+        return isAllowedKey(vk);
+    }
+
+    [[nodiscard]] constexpr std::uint32_t pack() const {
+        return ((modifiers & 0xFFFFu) << 16) | (vk & 0xFFFFu);
+    }
+
+    static constexpr Shortcut unpack(std::uint32_t packed) {
+        return {(packed >> 16) & 0xFFFFu, packed & 0xFFFFu};
+    }
+};
+
+inline constexpr bool isModifierVk(unsigned vk) {
+    return vk == genericShift || vk == leftShift || vk == rightShift
+        || vk == genericControl || vk == leftControl || vk == rightControl
+        || vk == genericAlt || vk == leftAlt || vk == rightAlt
+        || vk == leftWin || vk == rightWin;
+}
+
+// Monotonic close-token visibility gate shared between UI state handling and unit tests.
+struct CloseGate {
+    std::uint32_t cancelTokenSeq = 0;
+    std::uint32_t pendingCancelToken = 0;
+
+    std::uint32_t beginClose() {
+        ++cancelTokenSeq;
+        pendingCancelToken = cancelTokenSeq;
+        return cancelTokenSeq;
+    }
+
+    void onWorkerAck(std::uint32_t ackedCancelToken) {
+        if (pendingCancelToken != 0 && ackedCancelToken >= pendingCancelToken) {
+            pendingCancelToken = 0;
+        }
+    }
+
+    [[nodiscard]] bool allowsShowFromWorker(std::uint32_t ackedCancelToken) const {
+        return pendingCancelToken == 0 || ackedCancelToken >= pendingCancelToken;
+    }
+};
 
 class Timeline {
 public:
-    Timeline(Mode mode, Clock::time_point now) : deadline_(now + timeLimit(mode)) {}
-    void key(unsigned vk, bool down, Clock::time_point now) {
-        if (vk >= keys_.size()) return;
+    Timeline(LockTargets targets, Shortcut shortcut, Clock::time_point now)
+        : targets_(targets),
+          shortcut_(shortcut.isValid() ? shortcut : Shortcut::defaultLock()),
+          deadline_(now + timeLimit(targets)) {}
+
+    // Returns true if this key event should be suppressed (swallowed) by the hook.
+    bool key(unsigned vk, bool down, Clock::time_point now) {
+        if (vk >= pressed_.size()) return targets_.keyboard;
         if (auto reason = ended(now)) finished_ = reason;
-        const bool wasDown = keys_[vk];
-        keys_.set(vk, down);
-        if (vk == shortcutKey && down && !wasDown && chord() && keys_.count() == 4) {
+
+        const bool wasDown = pressed_[vk];
+        pressed_.set(vk, down);
+
+        if (vk == shortcut_.vk && down && !wasDown && chordExact()) {
             heldSince_ = now;
-        } else if (!chord() || (down && !wasDown)) {
+        } else if (!chordExact() || (down && !wasDown)) {
             heldSince_.reset();
         }
+
+        if (targets_.keyboard) {
+            if (down) suppressed_.set(vk, true);
+            else suppressed_.set(vk, false);
+            return true;
+        }
+
+        // Pointer-only mode: pass through normal typing & modifiers; suppress only the
+        // primary unlock key while it participates in a hold chord (including repeats & key-up).
+        if (vk == shortcut_.vk) {
+            if (down) {
+                if (!wasDown && heldSince_.has_value()) {
+                    suppressed_.set(vk, true);
+                    return true;
+                }
+                if (suppressed_[vk]) {
+                    return true;
+                }
+                return false;
+            }
+            if (suppressed_[vk]) {
+                suppressed_.set(vk, false);
+                return true;
+            }
+            return false;
+        }
+        return false;
     }
+
     [[nodiscard]] std::optional<End> ended(Clock::time_point now) const {
         if (finished_) return finished_;
         if (now >= deadline_) return End::timeout;
         if (heldSince_ && now - *heldSince_ >= holdTime) return End::shortcut;
         return {};
     }
+
     [[nodiscard]] int seconds(Clock::time_point now) const {
         return now >= deadline_ ? 0 : static_cast<int>(std::chrono::ceil<std::chrono::seconds>(deadline_ - now).count());
     }
+
     [[nodiscard]] int progress(Clock::time_point now) const {
         if (!heldSince_) return 0;
         const auto percent = std::chrono::duration_cast<std::chrono::milliseconds>(now - *heldSince_).count() / 20;
         return static_cast<int>(percent < 100 ? percent : 100);
     }
-    [[nodiscard]] const std::bitset<256>& pressed() const { return keys_; }
+
+    [[nodiscard]] LockTargets targets() const { return targets_; }
+    [[nodiscard]] Shortcut shortcut() const { return shortcut_; }
+    [[nodiscard]] const std::bitset<256>& pressed() const { return pressed_; }
+    [[nodiscard]] const std::bitset<256>& suppressed() const { return suppressed_; }
+
 private:
-    [[nodiscard]] bool chord() const {
-        return keys_[shortcutKey] && (keys_[leftControl] || keys_[rightControl])
-            && (keys_[leftAlt] || keys_[rightAlt]) && (keys_[leftShift] || keys_[rightShift]);
+    [[nodiscard]] std::uint32_t logicalModifiers() const {
+        std::uint32_t mods = 0;
+        if (pressed_[leftControl] || pressed_[rightControl] || pressed_[genericControl]) mods |= modControl;
+        if (pressed_[leftAlt] || pressed_[rightAlt] || pressed_[genericAlt]) mods |= modAlt;
+        if (pressed_[leftShift] || pressed_[rightShift] || pressed_[genericShift]) mods |= modShift;
+        return mods;
     }
+
+    [[nodiscard]] bool hasWinPressed() const {
+        return pressed_[leftWin] || pressed_[rightWin];
+    }
+
+    [[nodiscard]] std::size_t nonModifierCount() const {
+        std::size_t count = 0;
+        for (unsigned vk = 0; vk < pressed_.size(); ++vk) {
+            if (pressed_[vk] && !isModifierVk(vk)) ++count;
+        }
+        return count;
+    }
+
+    [[nodiscard]] bool chordExact() const {
+        return !hasWinPressed()
+            && logicalModifiers() == shortcut_.modifiers
+            && pressed_[shortcut_.vk]
+            && nonModifierCount() == 1;
+    }
+
+    LockTargets targets_;
+    Shortcut shortcut_;
     Clock::time_point deadline_;
-    std::bitset<256> keys_;
+    std::bitset<256> pressed_;
+    std::bitset<256> suppressed_;
     std::optional<Clock::time_point> heldSince_;
     std::optional<End> finished_;
 };
 
-template<class Platform>
-Issue acquire(Mode mode, Platform& input) {
+template<class Platform, class CanContinue>
+Issue acquire(LockTargets targets, Platform& input, CanContinue&& canContinue,
+              Issue expiredIssue = Issue::renderFailed) {
+    if (!targets.any()) return Issue::none;
+    if (!canContinue()) return expiredIssue;
+    // Always install the keyboard hook so hold-to-unlock works in both full and pointer-only locks.
     if (!input.installKeyboard()) return Issue::keyboardHook;
-    if (mode == Mode::keyboard) return Issue::none;
+    if (!canContinue()) {
+        input.releaseAll();
+        return expiredIssue;
+    }
+    if (!targets.pointer) return Issue::none;
     if (!input.installMouse()) {
         input.releaseAll();
         return Issue::mouseHook;
     }
+    if (!canContinue()) {
+        input.releaseAll();
+        return expiredIssue;
+    }
     if (!input.pinCursor()) {
         input.releaseAll();
-        return Issue::cursor;
+        return !canContinue() ? expiredIssue : Issue::cursor;
+    }
+    if (!canContinue()) {
+        input.releaseAll();
+        return expiredIssue;
     }
     return Issue::none;
+}
+
+template<class Platform>
+Issue acquire(LockTargets targets, Platform& input) {
+    return acquire(targets, input, []() { return true; });
 }
 }

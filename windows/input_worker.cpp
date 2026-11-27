@@ -1,18 +1,39 @@
 #include "input_worker.hpp"
+#include <algorithm>
 #include <initializer_list>
 
 namespace clean {
 namespace {
-constexpr int hotkeyId = 1;
-constexpr auto chordModifiers = MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT;
+constexpr auto kDrainInactivityTimeout = 1500ms;
+
+bool keyDown(int vk) {
+    return (GetAsyncKeyState(vk) & 0x8000) != 0;
+}
 
 bool anyPressed(std::initializer_list<int> keys) {
-    for (auto key : keys) if (GetAsyncKeyState(key) & 0x8000) return true;
+    for (auto key : keys) if (keyDown(key)) return true;
     return false;
 }
 
-bool shortcutPressed() {
-    return anyPressed({VK_SHIFT, VK_CONTROL, VK_MENU, shortcutKey, VK_LWIN, VK_RWIN});
+bool allStartInputReleased(const Shortcut& shortcut) {
+    return !anyPressed({VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN,
+                        VK_RETURN, VK_SPACE, static_cast<int>(shortcut.vk)});
+}
+
+bool shortcutKeysPressed(const Shortcut& shortcut) {
+    if (keyDown(static_cast<int>(shortcut.vk))) return true;
+    if ((shortcut.modifiers & modControl) && keyDown(VK_CONTROL)) return true;
+    if ((shortcut.modifiers & modAlt) && keyDown(VK_MENU)) return true;
+    if ((shortcut.modifiers & modShift) && keyDown(VK_SHIFT)) return true;
+    return false;
+}
+
+std::uint32_t logicalModsFromBitset(const std::bitset<256>& keys) {
+    std::uint32_t mods = 0;
+    if (keys[leftControl] || keys[rightControl] || keys[genericControl]) mods |= modControl;
+    if (keys[leftAlt] || keys[rightAlt] || keys[genericAlt]) mods |= modAlt;
+    if (keys[leftShift] || keys[rightShift] || keys[genericShift]) mods |= modShift;
+    return mods;
 }
 
 bool defaultInputDesktop() {
@@ -24,12 +45,35 @@ bool defaultInputDesktop() {
     CloseDesktop(desktop);
     return ok;
 }
+
+bool snapshotsEqual(const InputSnapshot& a, const InputSnapshot& b) {
+    return a.phase == b.phase
+        && a.configuredTargets == b.configuredTargets
+        && a.sessionTargets == b.sessionTargets
+        && a.configuredShortcut == b.configuredShortcut
+        && a.sessionShortcut == b.sessionShortcut
+        && a.issue == b.issue && a.seconds == b.seconds && a.hold == b.hold
+        && a.sessionId == b.sessionId && a.ackedCancelToken == b.ackedCancelToken
+        && a.startShortcutAvailable == b.startShortcutAvailable
+        && a.recordingActive == b.recordingActive
+        && a.recordingPreviewMods == b.recordingPreviewMods
+        && a.shortcutEventSeq == b.shortcutEventSeq
+        && a.shortcutStatus == b.shortcutStatus
+        && a.shortcutValidation == b.shortcutValidation
+        && a.shortcutCandidate == b.shortcutCandidate
+        && a.shortcutFromReset == b.shortcutFromReset;
+}
 }
 
 thread_local InputWorker* InputWorker::current_ = nullptr;
 
-bool InputWorker::launch(HWND window) {
+bool InputWorker::launch(HWND window, AppSettings initialSettings) {
     window_ = window;
+    configuredTargets_ = initialSettings.targets.any() ? initialSettings.targets : LockTargets::both();
+    sessionTargets_ = configuredTargets_;
+    configuredShortcut_ = initialSettings.lockShortcut.isValid() ? initialSettings.lockShortcut : Shortcut::defaultLock();
+    sessionShortcut_ = configuredShortcut_;
+
     HANDLE ready = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (!ready) return false;
     try {
@@ -43,41 +87,120 @@ bool InputWorker::launch(HWND window) {
     return true;
 }
 
+InputSnapshot InputWorker::snapshot() const {
+    std::lock_guard lock(snapshotMutex_);
+    return published_;
+}
+
+DWORD InputWorker::nextWaitTimeoutMs() const {
+    if (phase_ != Phase::ready || recordingActive_) return 25;
+    if (startRegistered_) return INFINITE;
+
+    const auto now = Clock::now();
+    const auto target = shortcutKeysPressed(configuredShortcut_) ? (now + 25ms) : nextStartReg_;
+    if (target <= now) return 25;
+    const auto delta = std::chrono::duration_cast<std::chrono::milliseconds>(target - now).count();
+    return static_cast<DWORD>(std::clamp<long long>(delta, 25, 1000));
+}
+
 void InputWorker::run(HANDLE ready) {
     current_ = this;
     MSG message{};
     PeekMessageW(&message, nullptr, WM_APP, WM_APP, PM_NOREMOVE);
     threadId_ = GetCurrentThreadId();
     SetEvent(ready);
-    publish();
+    rearm();
+    publish(true);
     bool done = false;
     while (!done) {
-        // A bounded batch leaves time for the deadline even while the user is wiping the keyboard.
-        MsgWaitForMultipleObjectsEx(0, nullptr, 25, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        const DWORD waitMs = nextWaitTimeoutMs();
+        MsgWaitForMultipleObjectsEx(0, nullptr, waitMs, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         for (int i = 0; i < 32 && PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE); ++i) {
             switch (message.message) {
-            case WM_HOTKEY: if (message.wParam == hotkeyId) begin(mode_); break;
-            case startMessage: begin(static_cast<Mode>(message.wParam)); break;
-            case modeMessage: if (phase_ == Phase::ready) mode_ = static_cast<Mode>(message.wParam); break;
-            case cancelMessage:
-                if (phase_ != Phase::ready) {
-                    const auto issue = static_cast<Issue>(message.wParam);
-                    issue_ = issue == Issue::none ? Issue::cancelled : issue;
-                    end();
+            case WM_HOTKEY:
+                if (static_cast<int>(message.wParam) == activeHotkeyId_) {
+                    if (!recordingActive_) {
+                        begin(configuredTargets_);
+                    }
                 }
                 break;
-            case quitMessage: case WM_QUIT: done = true; break;
-            default: TranslateMessage(&message); DispatchMessageW(&message); break;
+            case startMessage: {
+                const LockTargets t = LockTargets::fromMask(static_cast<std::uint32_t>(message.wParam));
+                begin(t.any() ? t : configuredTargets_);
+                break;
+            }
+            case targetsMessage: {
+                // Always record next-session targets even if a session is currently preparing/locked.
+                const LockTargets t = LockTargets::fromMask(static_cast<std::uint32_t>(message.wParam));
+                if (t.any()) {
+                    configuredTargets_ = t;
+                    if (phase_ == Phase::ready) sessionTargets_ = t;
+                    publish();
+                }
+                break;
+            }
+            case startRecordingMessage:
+                beginRecording();
+                break;
+            case stopRecordingMessage:
+                endRecording();
+                break;
+            case resetShortcutMessage:
+                if (phase_ == Phase::ready && !recordingActive_) {
+                    commitShortcut(Shortcut::defaultLock(), true);
+                }
+                break;
+            case confirmUiMessage: {
+                const auto sid = static_cast<std::uint32_t>(message.wParam);
+                const auto seq = static_cast<std::uint32_t>(message.lParam);
+                if (sid != 0 && sid == currentSessionId_ && seq != 0 && seq == pendingVerifySeq_) {
+                    confirmedVerifySeq_ = seq;
+                }
+                break;
+            }
+            case cancelSessionMessage: {
+                const auto sid = static_cast<std::uint32_t>(message.wParam);
+                const auto issue = static_cast<Issue>(message.lParam);
+                if (sid != 0 && sid == currentSessionId_ && phase_ != Phase::ready) {
+                    issue_ = issue == Issue::none ? Issue::cancelled : issue;
+                    end(phase_ == Phase::locked);
+                }
+                break;
+            }
+            case cancelMessage: {
+                const auto issue = static_cast<Issue>(message.wParam);
+                const auto token = static_cast<std::uint32_t>(message.lParam);
+                if (token != 0 && token > lastCancelToken_) lastCancelToken_ = token;
+                if (recordingActive_) endRecording();
+                if (phase_ == Phase::locked) {
+                    issue_ = issue == Issue::none ? Issue::cancelled : issue;
+                    end(true);
+                } else if (phase_ == Phase::preparing) {
+                    issue_ = issue == Issue::none ? Issue::cancelled : issue;
+                    end(false);
+                }
+                publish(true);
+                break;
+            }
+            case quitMessage:
+            case WM_QUIT:
+                done = true;
+                break;
+            default:
+                TranslateMessage(&message);
+                DispatchMessageW(&message);
+                break;
             }
             if (done) break;
         }
         if (!done) tick();
     }
+    if (recordingActive_) endRecording();
     if (phase_ != Phase::ready) {
         issue_ = Issue::applicationExit;
-        end();
+        end(false);
     }
-    unregisterStart();
+    unregisterHotkeys();
     releaseAll();
     current_ = nullptr;
 }
@@ -88,46 +211,247 @@ void InputWorker::shutdown() {
     thread_.join();
 }
 
-void InputWorker::start(Mode mode) {
-    if (threadId_) PostThreadMessageW(threadId_, startMessage, static_cast<WPARAM>(mode), 0);
+void InputWorker::start(LockTargets targets) {
+    if (threadId_) PostThreadMessageW(threadId_, startMessage, static_cast<WPARAM>(targets.mask()), 0);
 }
 
-void InputWorker::select(Mode mode) {
-    if (threadId_) PostThreadMessageW(threadId_, modeMessage, static_cast<WPARAM>(mode), 0);
+void InputWorker::setTargets(LockTargets targets) {
+    if (threadId_ && targets.any()) {
+        PostThreadMessageW(threadId_, targetsMessage, static_cast<WPARAM>(targets.mask()), 0);
+    }
 }
 
-void InputWorker::cancel(Issue issue) {
-    if (threadId_) PostThreadMessageW(threadId_, cancelMessage, static_cast<WPARAM>(issue), 0);
+void InputWorker::startRecordingShortcut() {
+    if (threadId_) PostThreadMessageW(threadId_, startRecordingMessage, 0, 0);
 }
 
-void InputWorker::begin(Mode mode) {
+void InputWorker::stopRecordingShortcut() {
+    if (threadId_) PostThreadMessageW(threadId_, stopRecordingMessage, 0, 0);
+}
+
+void InputWorker::resetShortcutToDefault() {
+    if (threadId_) PostThreadMessageW(threadId_, resetShortcutMessage, 0, 0);
+}
+
+void InputWorker::cancel(Issue issue, std::uint32_t closeToken) {
+    if (threadId_) {
+        PostThreadMessageW(threadId_, cancelMessage,
+                           static_cast<WPARAM>(issue), static_cast<LPARAM>(closeToken));
+    }
+}
+
+void InputWorker::cancelSession(std::uint32_t sessionId, Issue issue) {
+    if (threadId_ && sessionId != 0) {
+        PostThreadMessageW(threadId_, cancelSessionMessage,
+                           static_cast<WPARAM>(sessionId), static_cast<LPARAM>(issue));
+    }
+}
+
+void InputWorker::confirmHudRendered(std::uint32_t sessionId, std::uint32_t verifySeq) {
+    if (threadId_ && sessionId != 0 && verifySeq != 0) {
+        PostThreadMessageW(threadId_, confirmUiMessage,
+                           static_cast<WPARAM>(sessionId), static_cast<LPARAM>(verifySeq));
+    }
+}
+
+void InputWorker::emitShortcutEvent(ShortcutUpdateStatus status, ShortcutValidation validation,
+                                    Shortcut candidate, bool fromReset) {
+    ++shortcutEventSeq_;
+    shortcutStatus_ = status;
+    shortcutValidation_ = validation;
+    shortcutCandidate_ = candidate;
+    shortcutFromReset_ = fromReset;
+    publish(true);
+}
+
+void InputWorker::beginRecording() {
     if (phase_ != Phase::ready) return;
-    mode_ = mode;
+    if (recordingActive_) {
+        recordingPendingStop_ = false;
+        publish(true);
+        return;
+    }
+    recordHook_ = SetWindowsHookExW(WH_KEYBOARD_LL, recordKeyboardProc, GetModuleHandleW(nullptr), 0);
+    if (!recordHook_) {
+        emitShortcutEvent(ShortcutUpdateStatus::hookFailed, ShortcutValidation::ok, configuredShortcut_, false);
+        return;
+    }
+    recordingActive_ = true;
+    recordingPendingStop_ = false;
+    recordingSwallowedVk_ = 0;
+    recordingPressed_.reset();
+    // Seed modifier keys that may already be down when recording begins.
+    for (unsigned vk : {leftControl, rightControl, leftAlt, rightAlt, leftShift, rightShift, leftWin, rightWin}) {
+        if (keyDown(static_cast<int>(vk))) recordingPressed_.set(vk, true);
+    }
+    recordingPreviewMods_ = logicalModsFromBitset(recordingPressed_);
+    publish(true);
+}
+
+void InputWorker::endRecording() {
+    if (recordHook_) {
+        UnhookWindowsHookEx(recordHook_);
+        recordHook_ = nullptr;
+    }
+    recordingActive_ = false;
+    recordingPendingStop_ = false;
+    recordingSwallowedVk_ = 0;
+    recordingPressed_.reset();
+    recordingPreviewMods_ = 0;
+    publish(true);
+}
+
+ShortcutUpdateStatus InputWorker::commitShortcut(Shortcut candidate, bool fromReset) {
+    if (phase_ != Phase::ready || !candidate.isValid()) {
+        emitShortcutEvent(ShortcutUpdateStatus::invalid, ShortcutValidation::unsupportedKey, candidate, fromReset);
+        return ShortcutUpdateStatus::invalid;
+    }
+
+    if (candidate == configuredShortcut_ && startRegistered_) {
+        // Ensure persisted even if an earlier legacy load defaulted to it.
+        if (!settingsStore_.saveShortcut(candidate)) {
+            emitShortcutEvent(ShortcutUpdateStatus::saveFailed, ShortcutValidation::ok, candidate, fromReset);
+            return ShortcutUpdateStatus::saveFailed;
+        }
+        emitShortcutEvent(ShortcutUpdateStatus::kept, ShortcutValidation::ok, candidate, fromReset);
+        return ShortcutUpdateStatus::kept;
+    }
+
+    // Step 1: Probe-register with alternate ID while preserving existing active registration!
+    const int probeId = (activeHotkeyId_ == 1) ? 2 : 1;
+    const UINT mods = toWin32Modifiers(candidate.modifiers) | MOD_NOREPEAT;
+    if (!RegisterHotKey(nullptr, probeId, mods, candidate.vk)) {
+        emitShortcutEvent(ShortcutUpdateStatus::inUse, ShortcutValidation::ok, candidate, fromReset);
+        return ShortcutUpdateStatus::inUse;
+    }
+
+    // Step 2: Persist BEFORE dropping the old hotkey so save failure rolls back cleanly!
+    if (!settingsStore_.saveShortcut(candidate)) {
+        UnregisterHotKey(nullptr, probeId);
+        emitShortcutEvent(ShortcutUpdateStatus::saveFailed, ShortcutValidation::ok, candidate, fromReset);
+        return ShortcutUpdateStatus::saveFailed;
+    }
+
+    // Step 3: Commit atomically.
+    if (startRegistered_) {
+        UnregisterHotKey(nullptr, activeHotkeyId_);
+    }
+    activeHotkeyId_ = probeId;
+    configuredShortcut_ = candidate;
+    sessionShortcut_ = candidate;
+    startRegistered_ = true;
+    startConflict_ = false;
+    if (issue_ == Issue::shortcutUnavailable) issue_ = Issue::none;
+    emitShortcutEvent(ShortcutUpdateStatus::applied, ShortcutValidation::ok, candidate, fromReset);
+    return ShortcutUpdateStatus::applied;
+}
+
+void InputWorker::begin(LockTargets targets) {
+    if (phase_ != Phase::ready || !targets.any()) return;
+    if (recordingActive_) endRecording();
+    sessionTargets_ = targets;
+    sessionShortcut_ = configuredShortcut_;
     issue_ = Issue::none;
     phase_ = Phase::preparing;
+    currentSessionId_ = ++nextSessionId_;
+    if (currentSessionId_ == 0) currentSessionId_ = ++nextSessionId_;
+    pendingVerifySeq_ = 0;
+    confirmedVerifySeq_ = 0;
     limit_ = Clock::now() + 3s;
-    publish();
+    publish(true);
 }
 
 void InputWorker::tick() {
     const auto now = Clock::now();
+    if (recordingActive_) {
+        if (GetForegroundWindow() != window_) {
+            endRecording();
+        } else if (recordingPendingStop_) {
+            if (recordingSwallowedVk_ == 0 || now >= recordingSwallowDeadline_) {
+                endRecording();
+            }
+        } else if (recordingSwallowedVk_ != 0 && now >= recordingSwallowDeadline_) {
+            recordingSwallowedVk_ = 0;
+        }
+    }
+
     switch (phase_) {
     case Phase::ready:
-        rearm();
+        if (!recordingActive_) rearm();
         break;
-    case Phase::preparing:
-        if (shortcutPressed() || (mode_ == Mode::both && anyPressed(
-                {VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2}))) {
-            if (now >= limit_) { issue_ = Issue::releaseInput; end(); }
+    case Phase::preparing: {
+        const auto isStartInputHeld = [&]() -> bool {
+            return !allStartInputReleased(sessionShortcut_)
+                || (sessionTargets_.pointer && anyPressed({VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2}));
+        };
+        const bool inputHeld = isStartInputHeld();
+        // Enforce 3-second preparation deadline FIRST so an expired request can never lock!
+        if (now >= limit_) {
+            issue_ = inputHeld ? Issue::releaseInput : Issue::renderFailed;
+            end(false);
             break;
         }
-        unregisterStart();
-        issue_ = defaultInputDesktop() ? acquire(mode_, *this) : Issue::desktopUnavailable;
-        if (issue_ != Issue::none) { end(); break; }
-        timeline_.emplace(mode_, Clock::now());
+        if (inputHeld) {
+            // Retire any active verification sequence immediately while input is held so a delayed
+            // reply from an earlier release can NEVER be accepted after input was pressed again!
+            pendingVerifySeq_ = 0;
+            confirmedVerifySeq_ = 0;
+            break;
+        }
+        if (pendingVerifySeq_ == 0) {
+            // Issue exactly ONE verification sequence per release (never churn/invalidate slow replies!).
+            if (++nextVerifySeq_ == 0) ++nextVerifySeq_;
+            pendingVerifySeq_ = nextVerifySeq_;
+            confirmedVerifySeq_ = 0;
+            PostMessageW(window_, verifyHudForLockMessage,
+                         static_cast<WPARAM>(currentSessionId_),
+                         static_cast<LPARAM>(pendingVerifySeq_));
+            break;
+        }
+        if (confirmedVerifySeq_ != pendingVerifySeq_) {
+            break;
+        }
+        const bool onDefaultDesktop = defaultInputDesktop();
+        const bool heldAfterDesktop = isStartInputHeld();
+        // Check deadline AFTER both defaultInputDesktop() and key-state read!
+        if (Clock::now() >= limit_) {
+            issue_ = heldAfterDesktop ? Issue::releaseInput : Issue::renderFailed;
+            end(false);
+            break;
+        }
+        if (heldAfterDesktop) {
+            pendingVerifySeq_ = 0;
+            confirmedVerifySeq_ = 0;
+            break;
+        }
+        unregisterHotkeys();
+        // Recheck key state FIRST, then check deadline AFTER key-state read immediately before hooks!
+        const bool heldAfterUnreg = isStartInputHeld();
+        if (Clock::now() >= limit_) {
+            issue_ = heldAfterUnreg ? Issue::releaseInput : Issue::renderFailed;
+            end(false);
+            break;
+        }
+        if (heldAfterUnreg) {
+            pendingVerifySeq_ = 0;
+            confirmedVerifySeq_ = 0;
+            break;
+        }
+        issue_ = onDefaultDesktop
+            ? acquire(sessionTargets_, *this, [&]() { return Clock::now() < limit_; }, Issue::renderFailed)
+            : Issue::desktopUnavailable;
+        if (issue_ != Issue::none) { end(false); break; }
+        const auto lockNow = Clock::now();
+        if (lockNow >= limit_) {
+            issue_ = Issue::renderFailed;
+            end(false);
+            break;
+        }
+        timeline_.emplace(sessionTargets_, sessionShortcut_, lockNow);
         phase_ = Phase::locked;
         SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
         break;
+    }
     case Phase::locked:
         if (GetTickCount64() - countStart_ >= 1000) flushInputCounts();
         if (auto reason = timeline_->ended(now)) {
@@ -136,7 +460,11 @@ void InputWorker::tick() {
         }
         break;
     case Phase::draining:
-        if (tail_.none() || now >= limit_) end();
+        // Activity-based watchdog: auto-repeats of swallowed keys refresh limit_ inside key();
+        // ends immediately when all swallowed keys receive WM_KEYUP, or after 1.5s of silence.
+        if (tail_.none() || now >= limit_) {
+            end(false);
+        }
         break;
     }
     publish();
@@ -145,50 +473,84 @@ void InputWorker::tick() {
 void InputWorker::end(bool drain) {
     if (phase_ == Phase::ready) return;
     if (phase_ == Phase::locked) flushInputCounts();
+    pendingVerifySeq_ = 0;
+    confirmedVerifySeq_ = 0;
     SetThreadExecutionState(ES_CONTINUOUS);
-    if (drain && timeline_ && timeline_->pressed().any()) {
-        tail_ = timeline_->pressed();
+    if (drain && timeline_ && timeline_->suppressed().any()) {
+        tail_ = timeline_->suppressed();
         phase_ = Phase::draining;
-        limit_ = Clock::now() + 1s;
+        limit_ = Clock::now() + kDrainInactivityTimeout;
         cursor_.release();
         if (mouse_) { UnhookWindowsHookEx(mouse_); mouse_ = nullptr; }
     } else {
         releaseAll();
         phase_ = Phase::ready;
+        sessionTargets_ = configuredTargets_;
+        sessionShortcut_ = configuredShortcut_;
         tail_.reset();
+        rearm();
     }
     timeline_.reset();
-    publish();
+    publish(true);
 }
 
 void InputWorker::rearm() {
-    if (registered_ || shortcutPressed() || Clock::now() < nextRegistration_) return;
-    registered_ = RegisterHotKey(nullptr, hotkeyId, chordModifiers, shortcutKey) != FALSE;
-    registrationFailed_ = !registered_;
-    nextRegistration_ = Clock::now() + 1s;
-}
-
-void InputWorker::unregisterStart() {
-    if (registered_) UnregisterHotKey(nullptr, hotkeyId);
-    registered_ = false;
-}
-
-void InputWorker::publish() {
-    const auto issue = issue_ == Issue::none && phase_ == Phase::ready && registrationFailed_
-        ? Issue::shortcutUnavailable : issue_;
-    const WPARAM status = static_cast<WPARAM>(phase_) | (static_cast<WPARAM>(mode_) << 8)
-        | (static_cast<WPARAM>(issue) << 16);
     const auto now = Clock::now();
-    const LPARAM time = timeline_ ? MAKELPARAM(timeline_->seconds(now), timeline_->progress(now)) : 0;
+    if (!startRegistered_ && !shortcutKeysPressed(configuredShortcut_) && now >= nextStartReg_) {
+        const UINT mods = toWin32Modifiers(configuredShortcut_.modifiers) | MOD_NOREPEAT;
+        startRegistered_ = RegisterHotKey(nullptr, activeHotkeyId_, mods, configuredShortcut_.vk) != FALSE;
+        startConflict_ = !startRegistered_;
+        nextStartReg_ = now + 1s;
+    }
+}
+
+void InputWorker::unregisterHotkeys() {
+    if (startRegistered_) UnregisterHotKey(nullptr, activeHotkeyId_);
+    startRegistered_ = false;
+}
+
+void InputWorker::publish(bool force) {
+    const auto reportedIssue = (issue_ == Issue::none && phase_ == Phase::ready && startConflict_)
+        ? Issue::shortcutUnavailable : issue_;
+    const auto now = Clock::now();
+    InputSnapshot next{};
+    next.phase = phase_;
+    next.configuredTargets = configuredTargets_;
+    next.sessionTargets = (phase_ == Phase::ready) ? configuredTargets_ : sessionTargets_;
+    next.configuredShortcut = configuredShortcut_;
+    next.sessionShortcut = (phase_ == Phase::ready) ? configuredShortcut_ : sessionShortcut_;
+    next.issue = reportedIssue;
+    next.seconds = timeline_ ? timeline_->seconds(now) : 0;
+    next.hold = timeline_ ? timeline_->progress(now) : 0;
+    next.sessionId = currentSessionId_;
+    next.ackedCancelToken = lastCancelToken_;
+    next.startShortcutAvailable = !startConflict_;
+    next.recordingActive = recordingActive_ && !recordingPendingStop_;
+    next.recordingPreviewMods = recordingPreviewMods_;
+    next.shortcutEventSeq = shortcutEventSeq_;
+    next.shortcutStatus = shortcutStatus_;
+    next.shortcutValidation = shortcutValidation_;
+    next.shortcutCandidate = shortcutCandidate_;
+    next.shortcutFromReset = shortcutFromReset_;
+
     if (lastLoggedPhase_ != phase_) {
         lastLoggedPhase_ = phase_;
-        diagnostics_.transition(phase_, mode_, issue_);
+        diagnostics_.transition(phase_, sessionTargets_, issue_);
         if (phase_ == Phase::locked) countStart_ = GetTickCount64();
     }
-    if (lastStatus_ == status && lastTime_ == time) return;
-    lastStatus_ = status;
-    lastTime_ = time;
-    PostMessageW(window_, inputStateMessage, status, time);
+
+    bool changed = force;
+    {
+        std::lock_guard lock(snapshotMutex_);
+        if (!hasPublished_ || !snapshotsEqual(published_, next)) {
+            published_ = next;
+            hasPublished_ = true;
+            changed = true;
+        }
+    }
+    if (!changed) return;
+    PostMessageW(window_, inputStateMessage, static_cast<WPARAM>(next.ackedCancelToken),
+                 static_cast<LPARAM>(next.sessionId));
 }
 
 void InputWorker::flushInputCounts() {
@@ -216,17 +578,99 @@ void InputWorker::releaseAll() {
 
 bool InputWorker::key(unsigned vk, bool down) {
     if (phase_ == Phase::locked) {
-        if (vk == VK_SLEEP) ++inputCounts_.system;
-        else if (vk >= VK_BROWSER_BACK && vk <= VK_LAUNCH_APP2) ++inputCounts_.media;
-        else ++inputCounts_.keyboard;
-        timeline_->key(vk, down, Clock::now());
-        return true;
+        const bool suppress = timeline_->key(vk, down, Clock::now());
+        if (suppress) {
+            if (vk == VK_SLEEP) ++inputCounts_.system;
+            else if (vk >= VK_BROWSER_BACK && vk <= VK_LAUNCH_APP2) ++inputCounts_.media;
+            else ++inputCounts_.keyboard;
+        }
+        return suppress;
     }
     if (phase_ == Phase::draining && vk < tail_.size() && tail_[vk]) {
-        if (!down) tail_.reset(vk);
+        if (!down) {
+            tail_.reset(vk);
+        } else {
+            // Active repeat of a still-held swallowed key extends the safety watchdog.
+            limit_ = Clock::now() + kDrainInactivityTimeout;
+        }
         return true;
     }
     return false;
+}
+
+bool InputWorker::recordKey(unsigned vk, bool down) {
+    if (!recordingActive_ || vk >= recordingPressed_.size()) return false;
+    if (GetForegroundWindow() != window_) {
+        endRecording();
+        return false;
+    }
+
+    recordingPressed_.set(vk, down);
+
+    if (recordingPendingStop_) {
+        if (vk == recordingSwallowedVk_) {
+            if (!down) {
+                recordingSwallowedVk_ = 0;
+                endRecording();
+            } else {
+                recordingSwallowDeadline_ = Clock::now() + kDrainInactivityTimeout;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    if (vk == recordingSwallowedVk_) {
+        if (!down) {
+            recordingSwallowedVk_ = 0;
+        } else {
+            recordingSwallowDeadline_ = Clock::now() + kDrainInactivityTimeout;
+        }
+        return true;
+    }
+
+    const std::uint32_t mods = logicalModsFromBitset(recordingPressed_);
+    const bool hasWin = recordingPressed_[leftWin] || recordingPressed_[rightWin];
+
+    if (isModifierVk(vk)) {
+        recordingPreviewMods_ = mods;
+        if (down && hasWin) {
+            emitShortcutEvent(ShortcutUpdateStatus::invalid, ShortcutValidation::disallowedModifier,
+                              configuredShortcut_, false);
+        } else {
+            publish();
+        }
+        return false; // Always pass modifiers through so OS modifier state stays consistent.
+    }
+
+    if (!down) return false;
+
+    if (vk == VK_ESCAPE) {
+        recordingSwallowedVk_ = VK_ESCAPE;
+        recordingPendingStop_ = true;
+        recordingSwallowDeadline_ = Clock::now() + kDrainInactivityTimeout;
+        emitShortcutEvent(ShortcutUpdateStatus::cancelled, ShortcutValidation::ok, configuredShortcut_, false);
+        return true;
+    }
+
+    // Swallow the candidate key down (and its repeats/key-up) BEFORE RegisterHotKey can dispatch
+    // it to either KeyboardClean or another application!
+    recordingSwallowedVk_ = vk;
+    recordingSwallowDeadline_ = Clock::now() + kDrainInactivityTimeout;
+
+    const ShortcutValidation validation = validateShortcut(mods, vk, hasWin, true);
+    if (validation != ShortcutValidation::ok) {
+        emitShortcutEvent(ShortcutUpdateStatus::invalid, validation, Shortcut{mods, vk}, false);
+        return true;
+    }
+
+    const Shortcut candidate{mods, vk};
+    const auto status = commitShortcut(candidate, false);
+    if (status == ShortcutUpdateStatus::applied || status == ShortcutUpdateStatus::kept) {
+        recordingPendingStop_ = true;
+        publish(true);
+    }
+    return true;
 }
 
 LRESULT CALLBACK InputWorker::keyboardProc(int code, WPARAM message, LPARAM data) {
@@ -238,8 +682,20 @@ LRESULT CALLBACK InputWorker::keyboardProc(int code, WPARAM message, LPARAM data
     return CallNextHookEx(nullptr, code, message, data);
 }
 
+LRESULT CALLBACK InputWorker::recordKeyboardProc(int code, WPARAM message, LPARAM data) {
+    if (code == HC_ACTION && current_) {
+        const auto& event = *reinterpret_cast<const KBDLLHOOKSTRUCT*>(data);
+        const bool down = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
+        if ((down || message == WM_KEYUP || message == WM_SYSKEYUP) && current_->recordKey(event.vkCode, down)) return 1;
+    }
+    return CallNextHookEx(nullptr, code, message, data);
+}
+
 LRESULT CALLBACK InputWorker::mouseProc(int code, WPARAM message, LPARAM data) {
-    if (code == HC_ACTION && current_ && current_->phase_ == Phase::locked) return 1;
+    if (code == HC_ACTION && current_ && current_->phase_ == Phase::locked) {
+        ++current_->inputCounts_.pointer;
+        return 1;
+    }
     return CallNextHookEx(nullptr, code, message, data);
 }
 }

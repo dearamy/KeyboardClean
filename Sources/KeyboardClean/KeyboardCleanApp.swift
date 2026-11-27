@@ -1,6 +1,5 @@
 import AppKit
 import Combine
-import ServiceManagement
 import SwiftUI
 
 @main
@@ -20,20 +19,23 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     private let controller = SessionController()
     private let statusMenu = NSMenu()
     private var statusItem: NSStatusItem?
-    private var panel: NSPanel?
+    private var panel: LiquidGlassPanel?
     private var workspaceObservers: [NSObjectProtocol] = []
     private var screenLockObserver: NSObjectProtocol?
     private var subscription: AnyCancellable?
 
     private lazy var toggleItem = menuItem("Start Cleaning", action: #selector(startFromMenu))
-    private let modeMenu = NSMenu(title: "Default Cleaning Mode")
-    private lazy var modeItem = NSMenuItem(title: modeMenu.title, action: nil, keyEquivalent: "")
-    private lazy var loginItem = menuItem("Launch at Login", action: #selector(toggleLogin))
-    private lazy var loginSettingsItem = menuItem("Open Login Items Settings", action: #selector(openLoginSettings))
+    private lazy var settingsItem = menuItem("Settings…", action: #selector(openSettingsFromMenu))
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         controller.showWindow = { [weak self] in self?.showPanel() }
+        controller.showWindowForSession = { [weak self] token in self?.showPanel(confirmingSession: token) }
         controller.hideWindow = { [weak self] in self?.panel?.orderOut(nil) }
+        controller.focusWindowForRecording = { [weak self] in self?.focusPanelForRecording() }
+        controller.isHudVisibleForLock = { [weak self] in
+            guard let panel = self?.panel else { return false }
+            return panel.isVisible && panel.isOnActiveSpace && panel.occlusionState.contains(.visible)
+        }
         installStatusMenu()
         observeSessionChanges()
         controller.beginStandby()
@@ -52,6 +54,9 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
 
     func applicationWillResignActive(_ notification: Notification) {
+        if controller.isRecordingShortcut {
+            controller.cancelShortcutRecording()
+        }
         controller.endOnDeactivation()
     }
 
@@ -63,16 +68,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         statusMenu.addItem(menuItem("Open KeyboardClean", action: #selector(openPanel)))
         statusMenu.addItem(toggleItem)
         statusMenu.addItem(.separator())
-        for mode in CleaningMode.allCases {
-            let item = menuItem(mode.title, action: #selector(selectModeFromMenu(_:)))
-            item.representedObject = mode
-            modeMenu.addItem(item)
-        }
-        modeItem.submenu = modeMenu
-        statusMenu.addItem(modeItem)
-        statusMenu.addItem(.separator())
-        statusMenu.addItem(loginItem)
-        statusMenu.addItem(loginSettingsItem)
+        statusMenu.addItem(settingsItem)
         statusMenu.addItem(.separator())
         statusMenu.addItem(menuItem("Quit KeyboardClean", action: #selector(quit)))
         item.menu = statusMenu
@@ -102,43 +98,58 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
 
     func menuWillOpen(_ menu: NSMenu) {
         switch controller.display {
-        case .ready: toggleItem.title = "Clean \(controller.mode.title)"
+        case .ready: toggleItem.title = "Start Cleaning (\(controller.targets.title))"
         case .preparing: toggleItem.title = "Cancel"
         case .locked: toggleItem.title = "End Cleaning Mode"
         }
         toggleItem.action = controller.canEnd ? #selector(endFromMenu) : #selector(startFromMenu)
         toggleItem.isEnabled = controller.canStart || controller.canEnd
-        modeItem.isEnabled = controller.canStart
-        for item in modeMenu.items {
-            item.state = item.representedObject as? CleaningMode == controller.mode ? .on : .off
-        }
-
-        let status = SMAppService.mainApp.status
-        loginItem.state = status == .enabled || status == .requiresApproval ? .on : .off
-        loginSettingsItem.isHidden = status != .requiresApproval
+        settingsItem.isEnabled = controller.canStart
     }
 
-    private func showPanel() {
-        if panel == nil {
-            let panel = NSPanel(contentRect: NSRect(origin: .zero, size: CleaningView.size),
-                                styleMask: [.titled, .closable, .nonactivatingPanel, .fullSizeContentView],
-                                backing: .buffered, defer: false)
-            panel.title = "KeyboardClean"
-            panel.titleVisibility = .hidden
-            panel.titlebarAppearsTransparent = true
-            panel.isReleasedWhenClosed = false
-            panel.isRestorable = false
-            panel.isMovableByWindowBackground = true
-            panel.hidesOnDeactivate = false
-            panel.isFloatingPanel = true
-            panel.level = .floating
-            panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-            panel.contentView = ClickThroughHost(rootView: CleaningView(controller: controller))
-            panel.delegate = self
-            self.panel = panel
+    private func ensurePanel() -> LiquidGlassPanel {
+        if let panel { return panel }
+        let panel = LiquidGlassPanel(
+            contentRect: NSRect(origin: .zero, size: CleaningView.size),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        panel.title = "KeyboardClean"
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = false
+        panel.isReleasedWhenClosed = false
+        panel.isRestorable = false
+        panel.isMovableByWindowBackground = true
+        panel.hidesOnDeactivate = false
+        panel.isFloatingPanel = true
+        panel.level = .floating
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        panel.onEscape = { [weak self] in
+            guard let self else { return }
+            if self.controller.isRecordingShortcut {
+                self.controller.cancelShortcutRecording()
+            } else if self.controller.display == .ready && self.controller.isShowingSettings {
+                self.controller.closeSettings()
+            } else if self.controller.display == .ready || self.controller.display == .preparing {
+                self.controller.endFromWindow()
+            }
         }
+        let host = ClickThroughHost(rootView: CleaningView(controller: controller))
+        host.wantsLayer = true
+        host.layer?.backgroundColor = NSColor.clear.cgColor
+        panel.contentView = host
+        panel.delegate = self
+        self.panel = panel
+        return panel
+    }
 
-        guard let panel else { return }
+    private func showPanel(confirmingSession token: UInt64? = nil) {
+        let panel = ensurePanel()
+        if panel.isVisible && !panel.isOnActiveSpace {
+            panel.orderOut(nil)
+        }
         if !panel.isVisible {
             let pointer = NSEvent.mouseLocation
             if let screen = NSScreen.screens.first(where: { $0.frame.contains(pointer) }) ?? NSScreen.main {
@@ -148,6 +159,44 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
             }
         }
         panel.orderFrontRegardless()
+        guard let token else { return }
+        panel.displayIfNeeded()
+        confirmPanelOnActiveSpace(panel, token: token, remainingRetries: 60)
+    }
+
+    private func confirmPanelOnActiveSpace(_ panel: NSPanel, token: UInt64, remainingRetries: Int) {
+        DispatchQueue.main.async { [weak self, weak panel] in
+            MainActor.assumeIsolated {
+                guard let self, let panel, self.controller.display == .preparing else { return }
+                if panel.isVisible && panel.isOnActiveSpace && panel.occlusionState.contains(.visible) {
+                    self.controller.confirmHudVisible(for: token)
+                } else if remainingRetries > 0 {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(50)) { [weak self, weak panel] in
+                        MainActor.assumeIsolated {
+                            guard let self, let panel else { return }
+                            self.confirmPanelOnActiveSpace(panel, token: token, remainingRetries: remainingRetries - 1)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func focusPanelForRecording() {
+        let panel = ensurePanel()
+        if !panel.isVisible { showPanel() }
+        if #available(macOS 14, *) {
+            NSApp.activate()
+        } else {
+            NSApp.activate(ignoringOtherApps: true)
+        }
+        panel.makeKeyAndOrderFront(nil)
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        if controller.isRecordingShortcut {
+            controller.cancelShortcutRecording()
+        }
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
@@ -170,7 +219,12 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
 
     @objc private func openPanel() {
+        controller.closeSettings()
         showPanel()
+    }
+
+    @objc private func openSettingsFromMenu() {
+        controller.openSettings()
     }
 
     @objc private func startFromMenu() {
@@ -181,34 +235,20 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         controller.endFromWindow()
     }
 
-    @objc private func selectModeFromMenu(_ sender: NSMenuItem) {
-        if let mode = sender.representedObject as? CleaningMode {
-            controller.selectMode(mode)
-        }
-    }
-
-    @objc private func toggleLogin() {
-        let service = SMAppService.mainApp
-        do {
-            if service.status == .enabled || service.status == .requiresApproval {
-                try service.unregister()
-            } else {
-                try service.register()
-                if service.status == .requiresApproval {
-                    controller.showNotice(.login("Allow KeyboardClean in System Settings › General › Login Items."))
-                }
-            }
-        } catch {
-            controller.showNotice(.login("The login setting couldn’t be changed. Move KeyboardClean to Applications and try again."))
-        }
-    }
-
-    @objc private func openLoginSettings() {
-        SMAppService.openSystemSettingsLoginItems()
-    }
-
     @objc private func quit() {
         NSApp.terminate(nil)
+    }
+}
+
+/// Borderless floating optical Liquid Glass panel that can still become key for custom shortcut recording and Escape handling.
+private final class LiquidGlassPanel: NSPanel {
+    var onEscape: (() -> Void)?
+
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+
+    override func cancelOperation(_ sender: Any?) {
+        onEscape?()
     }
 }
 

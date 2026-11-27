@@ -15,9 +15,11 @@ staging="$(mktemp -d "$PWD/.build/keyboardclean.XXXXXX")"
 trap 'rm -rf -- "$staging"' EXIT
 
 bundle="$staging/KeyboardClean.app"
-mkdir -p "$bundle/Contents/MacOS" "$PWD/dist"
+mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources" "$PWD/dist"
 install -m 755 "$bin_dir/KeyboardClean" "$bundle/Contents/MacOS/KeyboardClean"
 install -m 644 Info.plist "$bundle/Contents/Info.plist"
+install -m 644 assets/icon/AppIcon.icns "$bundle/Contents/Resources/AppIcon.icns"
+install -m 644 assets/icon/AppIconLocked.icns "$bundle/Contents/Resources/AppIconLocked.icns"
 plutil -lint "$bundle/Contents/Info.plist"
 codesign --force --sign "${signing_identity:--}" --timestamp=none "$bundle"
 codesign --verify --strict "$bundle"

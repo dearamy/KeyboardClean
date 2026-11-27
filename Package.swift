@@ -6,7 +6,8 @@ let package = Package(
     name: "KeyboardClean",
     platforms: [.macOS(.v13)],
     targets: [
-        .executableTarget(name: "KeyboardClean"),
+        .target(name: "TouchBarBridge", linkerSettings: [.linkedFramework("AppKit")]),
+        .executableTarget(name: "KeyboardClean", dependencies: ["TouchBarBridge"]),
         .testTarget(name: "KeyboardCleanTests", dependencies: ["KeyboardClean"])
     ],
     swiftLanguageModes: [.v5]

@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <!-- Normal / Idle Small & System Tray Icon (16-32px): Pure Clean Liquid-Glass Keycap + Stroke-Free Carved K-1 (NO bubbles) -->
+    <linearGradient id="tray-bg" x1="8%" y1="4%" x2="92%" y2="96%">
+      <stop offset="0%" stop-color="#68FCE0"/>
+      <stop offset="44%" stop-color="#20D2EE"/>
+      <stop offset="100%" stop-color="#176DF4"/>
+    </linearGradient>
+
+    <linearGradient id="tray-cap-lip" x1="10%" y1="0%" x2="90%" y2="100%">
+      <stop offset="0%" stop-color="#B8FFF5"/>
+      <stop offset="100%" stop-color="#4A9BF5"/>
+    </linearGradient>
+
+    <linearGradient id="tray-cap-face" x1="12%" y1="8%" x2="88%" y2="92%">
+      <stop offset="0%" stop-color="#D6F3FF"/>
+      <stop offset="38%" stop-color="#F2FDFF"/>
+      <stop offset="100%" stop-color="#FFFFFF"/>
+    </linearGradient>
+
+    <!-- Crisp carved sky-azure cavity (stronger deboss contrast for 16-32px legibility, zero stroke) -->
+    <linearGradient id="tray-k-carve" x1="12%" y1="6%" x2="88%" y2="94%">
+      <stop offset="0%" stop-color="#1E96EC"/>
+      <stop offset="52%" stop-color="#58C2FA"/>
+      <stop offset="100%" stop-color="#9BE0FF"/>
+    </linearGradient>
+
+    <linearGradient id="tray-rim" x1="50%" y1="0%" x2="50%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.65"/>
+      <stop offset="100%" stop-color="#9CEEFF" stop-opacity="0.28"/>
+    </linearGradient>
+
+    <filter id="tray-deboss" x="-20%" y="-20%" width="145%" height="145%">
+      <feDropShadow in="SourceGraphic" dx="8" dy="10" stdDeviation="4" flood-color="#FFFFFF" flood-opacity="0.96" result="with-lip"/>
+      <feFlood flood-color="#073D9E" flood-opacity="0.72" result="s1-col"/>
+      <feComposite in="s1-col" in2="SourceAlpha" operator="out" result="s1-inv"/>
+      <feOffset in="s1-inv" dx="14" dy="16" result="s1-off"/>
+      <feGaussianBlur in="s1-off" stdDeviation="9" result="s1-blur"/>
+      <feComposite in="s1-blur" in2="SourceAlpha" operator="in" result="inner-shadow"/>
+      <feMerge><feMergeNode in="with-lip"/><feMergeNode in="inner-shadow"/></feMerge>
+    </filter>
+  </defs>
+
+  <rect x="32" y="32" width="960" height="960" rx="224" fill="url(#tray-bg)"/>
+  <rect x="44" y="44" width="936" height="936" rx="212" fill="none" stroke="url(#tray-rim)" stroke-width="26"/>
+
+  <!-- Pure Clean Keycap (no bubbles!) -->
+  <rect x="164" y="218" width="700" height="676" rx="168" fill="#082A75" fill-opacity="0.30"/>
+  <rect x="152" y="196" width="700" height="676" rx="168" fill="url(#tray-cap-lip)"/>
+  <rect x="152" y="160" width="700" height="676" rx="168" fill="url(#tray-cap-face)" stroke="#FFFFFF" stroke-width="24"/>
+
+  <!-- Bold Stroke-Free Carved K-1 Soft-Grotesk (scaled crisply for 16-32px readability) -->
+  <path d="M 378,348 C 378,332 390,322 408,322 L 428,322 C 446,322 458,332 458,348 L 458,476 L 584,336 C 596,324 608,322 624,322 L 648,322 C 666,322 674,338 660,354 L 542,482 L 670,654 C 682,670 672,686 652,686 L 624,686 C 606,686 596,680 586,666 L 490,534 L 458,568 L 458,660 C 458,676 446,686 428,686 L 408,686 C 390,686 378,676 378,660 Z"
+        fill="url(#tray-k-carve)" filter="url(#tray-deboss)"/>
+</svg>

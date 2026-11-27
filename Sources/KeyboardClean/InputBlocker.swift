@@ -21,14 +21,15 @@ final class InputBlocker {
     private static let corePointerMask = mask(for: pointerTypes.map(\.rawValue))
     private static let pointerMask = corePointerMask | mask(for: gestureTypes.map { UInt32($0.rawValue) })
 
-    static func requiredMask(for mode: CleaningMode) -> CGEventMask {
+    static func requiredMask(for targets: LockTargets) -> CGEventMask {
+        // Keyboard events are always required so hold-to-unlock works in both full and pointer-only locks.
         let keyboard = mask(for: keyboardTypes.map(\.rawValue))
-        return mode.includesPointer ? keyboard | corePointerMask : keyboard
+        return targets.includesPointer ? keyboard | corePointerMask : keyboard
     }
 
-    static func eventMask(for mode: CleaningMode) -> CGEventMask {
-        let mediaAndKeyboard = requiredMask(for: .keyboardOnly) | mask(for: [systemDefinedType])
-        return mode.includesPointer ? mediaAndKeyboard | pointerMask : mediaAndKeyboard
+    static func eventMask(for targets: LockTargets) -> CGEventMask {
+        let keyboardAndSystem = requiredMask(for: .keyboardOnly) | mask(for: [systemDefinedType])
+        return targets.includesPointer ? keyboardAndSystem | pointerMask : keyboardAndSystem
     }
 
     static func isPointerEvent(rawType: UInt32, subtype: Int16? = nil) -> Bool {
@@ -52,28 +53,45 @@ final class InputBlocker {
         return CGEvent.tapIsEnabled(tap: port)
     }
 
-    static func canInstallTap(for mode: CleaningMode) -> Bool {
+    static func canInstallTap(for targets: LockTargets) -> Bool {
         let probe = InputBlocker()
-        // No callback filters keys and pointer filtering stays off for this probe.
-        return probe.start(mode: mode)
+        return probe.start(targets: targets)
     }
 
     @discardableResult
-    func start(mode: CleaningMode) -> Bool {
+    func start(targets: LockTargets, beforeAttempt: () -> Bool = { true }) -> Bool {
         stop()
-        // Input methods can install HID taps, before anything reaches a session tap.
+        let events = Self.eventMask(for: targets)
+        let required = Self.requiredMask(for: targets)
         for location: CGEventTapLocation in [.cghidEventTap, .cgSessionEventTap] {
-            if install(mode: mode, at: location) { return true }
+            guard beforeAttempt() else { return false }
+            if install(events: events, required: required, at: location) {
+                guard beforeAttempt() else {
+                    stop()
+                    return false
+                }
+                return true
+            }
         }
         return false
     }
 
-    private func install(mode: CleaningMode, at location: CGEventTapLocation) -> Bool {
+    @discardableResult
+    func startRecording() -> Bool {
+        stop()
+        let mask = Self.requiredMask(for: .keyboardOnly)
+        for location: CGEventTapLocation in [.cghidEventTap, .cgSessionEventTap] {
+            if install(events: mask, required: mask, at: location) { return true }
+        }
+        return false
+    }
+
+    private func install(events: CGEventMask, required: CGEventMask, at location: CGEventTapLocation) -> Bool {
         guard let port = CGEvent.tapCreate(
             tap: location,
             place: .headInsertEventTap,
             options: .defaultTap,
-            eventsOfInterest: Self.eventMask(for: mode),
+            eventsOfInterest: events,
             callback: { _, type, event, context in
                 guard let context else { return Unmanaged.passUnretained(event) }
                 return Unmanaged<InputBlocker>.fromOpaque(context)
@@ -90,7 +108,7 @@ final class InputBlocker {
         self.source = source
         CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
         CGEvent.tapEnable(tap: port, enable: true)
-        guard isActive, Self.installedTapContains(Self.requiredMask(for: mode), at: location) else {
+        guard isActive, Self.installedTapContains(required, at: location) else {
             stop()
             return false
         }
@@ -148,7 +166,6 @@ final class InputBlocker {
     }
 
     private static func installedTapContains(_ required: CGEventMask, at location: CGEventTapLocation) -> Bool {
-        // macOS can grant only a subset of the requested event mask.
         var count: UInt32 = 0
         guard CGGetEventTapList(0, nil, &count) == .success, count > 0 else { return false }
         var taps = Array(repeating: CGEventTapInformation(), count: Int(count))

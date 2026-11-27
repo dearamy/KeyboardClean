@@ -11,7 +11,8 @@ void restoreIfPinned(const RECT& pin, const RECT& original) {
 }
 }
 
-bool CursorLock::acquire() {
+bool CursorLock::acquire(std::optional<std::chrono::steady_clock::time_point> deadline) {
+    if (deadline && std::chrono::steady_clock::now() >= *deadline) return false;
     POINT point{};
     if (!GetCursorPos(&point) || !GetClipCursor(&original_)) return false;
     pinned_ = {point.x, point.y, point.x + 1, point.y + 1};
@@ -44,6 +45,11 @@ bool CursorLock::acquire() {
     }
     CloseHandle(child.hThread);
     watcher_ = child.hProcess;
+    if (deadline && std::chrono::steady_clock::now() >= *deadline) {
+        // Deadline crossed during watcher launch: exit cleanly without calling ClipCursor!
+        release();
+        return false;
+    }
     active_ = ClipCursor(&pinned_) != FALSE;
     if (!active_) release();
     return active_;

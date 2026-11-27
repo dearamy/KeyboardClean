@@ -12,6 +12,7 @@ struct InputCounts {
     unsigned keyboard = 0;
     unsigned media = 0;
     unsigned system = 0;
+    unsigned pointer = 0;
 };
 
 class Diagnostics {
@@ -20,7 +21,7 @@ public:
     ~Diagnostics();
     bool launch(HWND window);
     void shutdown();
-    void transition(Phase phase, Mode mode, Issue issue) noexcept;
+    void transition(Phase phase, LockTargets targets, Issue issue) noexcept;
     void counted(ULONGLONG from, ULONGLONG until, InputCounts counts) noexcept;
     void rawInput(HRAWINPUT input) noexcept;
     bool incomplete() const;

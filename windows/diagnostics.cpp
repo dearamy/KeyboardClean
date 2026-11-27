@@ -42,6 +42,7 @@ const char* endReason(Issue issue) {
     case Issue::timedOut: return "timer_finished";
     case Issue::shortcutUnlock: return "shortcut";
     case Issue::applicationExit: return "application_exit";
+    case Issue::renderFailed: return "render_failed";
     default: return "cancelled";
     }
 }
@@ -129,7 +130,7 @@ enum class EntryType { start, phase, end, count, rawCount, show, foreground };
 struct Session {
     std::wstring id;
     ULONGLONG start;
-    Mode mode;
+    LockTargets targets;
     ULONGLONG locked = 0;
     ULONGLONG unlocking = 0;
     ULONGLONG end = 0;
@@ -163,15 +164,22 @@ std::string serialize(const Entry& entry, bool incomplete) {
     row << ",\"phase\":\"" << phaseName(entry.phase) << '"';
     switch (entry.type) {
     case EntryType::start:
-        row << ",\"event\":\"session_started\",\"schema\":1,\"mode\":\""
-            << (session.mode == Mode::both ? "keyboard_and_pointer" : "keyboard")
-            << "\",\"backend\":\"win32_hooks\",\"driver_version\":null"
-            << ",\"coverage\":[\"win32_keyboard\"";
-        if (session.mode == Mode::both) row << ",\"win32_pointer\"";
-        row << "],\"raw_control_observer\":" << (session.rawObserverReady ? "true" : "false");
+        row << ",\"event\":\"session_started\",\"schema\":2,\"requested_targets\":{\"keyboard\":"
+            << (session.targets.keyboard ? "true" : "false")
+            << ",\"pointer\":" << (session.targets.pointer ? "true" : "false")
+            << "},\"duration_seconds\":" << timeLimit(session.targets).count()
+            << ",\"backend\":\"win32_hooks\",\"driver_version\":null"
+            << ",\"raw_control_observer\":" << (session.rawObserverReady ? "true" : "false");
         break;
     case EntryType::phase:
         row << ",\"event\":\"phase_changed\"";
+        if (entry.phase == Phase::locked) {
+            row << ",\"coverage\":[";
+            if (session.targets.keyboard) row << "\"win32_keyboard\"";
+            else row << "\"win32_keyboard_observer\"";
+            if (session.targets.pointer) row << ",\"win32_pointer\"";
+            row << ']';
+        }
         if (entry.phase == Phase::draining) row << ",\"reason\":\"" << endReason(entry.issue) << '"';
         break;
     case EntryType::end:
@@ -181,7 +189,9 @@ std::string serialize(const Entry& entry, bool incomplete) {
     case EntryType::count:
         row << ",\"event\":\"input_counts\",\"duration_ms\":" << entry.duration
             << ",\"keyboard\":" << entry.counts.keyboard
-            << ",\"media\":" << entry.counts.media << ",\"system\":" << entry.counts.system;
+            << ",\"media\":" << entry.counts.media
+            << ",\"system\":" << entry.counts.system
+            << ",\"pointer\":" << entry.counts.pointer;
         break;
     case EntryType::rawCount:
         row << ",\"event\":\"raw_hid_reports_observed\",\"duration_ms\":" << entry.duration
@@ -359,7 +369,7 @@ void Diagnostics::shutdown() {
     if (state_->writer.joinable()) state_->writer.join();
 }
 
-void Diagnostics::transition(Phase phase, Mode mode, Issue issue) noexcept {
+void Diagnostics::transition(Phase phase, LockTargets targets, Issue issue) noexcept {
     try {
         const auto now = GetTickCount64();
         std::lock_guard lock(state_->mutex);
@@ -372,7 +382,7 @@ void Diagnostics::transition(Phase phase, Mode mode, Issue issue) noexcept {
                 + L"-" + std::to_wstring(++state_->sequence);
             state_->incomplete = !state_->hooksReady || !state_->rawReady || !state_->writer.joinable() || state_->writerFailed;
             state_->notify();
-            active = std::make_shared<Session>(Session{id, now, mode});
+            active = std::make_shared<Session>(Session{id, now, targets});
             active->rawObserverReady = state_->rawReady;
             state_->enqueue({active, EntryType::start, now, phase});
         } else if (active) {
@@ -421,7 +431,7 @@ void Diagnostics::rawInput(HRAWINPUT input) noexcept {
 void Diagnostics::counted(ULONGLONG from, ULONGLONG until, InputCounts counts) noexcept {
     try {
         std::lock_guard lock(state_->mutex);
-        if (state_->active && (counts.keyboard || counts.media || counts.system)) {
+        if (state_->active && (counts.keyboard || counts.media || counts.system || counts.pointer)) {
             Entry entry{state_->active, EntryType::count, from, Phase::locked, Issue::none, counts};
             entry.duration = until - from;
             state_->enqueue(std::move(entry));

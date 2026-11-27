@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <!-- Locked / Cleaning Active Small & System Tray Icon (16-32px): Extra-Thick 3D Crystal Fault + Deep Obsidian Pit + Rising Bottom-Right -> Top-Left Bubbles -->
+    <clipPath id="tray-tile-clip">
+      <rect x="32" y="32" width="960" height="960" rx="224"/>
+    </clipPath>
+
+    <clipPath id="tray-raised-clip">
+      <path d="M 10,10 L 1014,10 L 1014,132 Q 466,464 106,964 L 10,964 Z"/>
+    </clipPath>
+
+    <linearGradient id="tray-pit" x1="100%" y1="100%" x2="10%" y2="10%">
+      <stop offset="0%" stop-color="#04060B"/>
+      <stop offset="100%" stop-color="#172034"/>
+    </linearGradient>
+
+    <linearGradient id="tray-bg-clean" x1="8%" y1="4%" x2="88%" y2="88%">
+      <stop offset="0%" stop-color="#68FCE0"/>
+      <stop offset="48%" stop-color="#20D2EE"/>
+      <stop offset="100%" stop-color="#1778F4"/>
+    </linearGradient>
+
+    <!-- Thick glowing 3D crystal wall clearly readable even at 16-32px -->
+    <linearGradient id="tray-cut-wall" x1="25%" y1="15%" x2="75%" y2="85%">
+      <stop offset="0%" stop-color="#E6FFFD"/>
+      <stop offset="28%" stop-color="#58E0FF"/>
+      <stop offset="72%" stop-color="#1472EB"/>
+      <stop offset="100%" stop-color="#083090"/>
+    </linearGradient>
+
+    <linearGradient id="tray-k-carve" x1="12%" y1="6%" x2="88%" y2="94%">
+      <stop offset="0%" stop-color="#1E96EC"/>
+      <stop offset="55%" stop-color="#58C2FA"/>
+      <stop offset="100%" stop-color="#9BE0FF"/>
+    </linearGradient>
+
+    <radialGradient id="tray-bubble" cx="30%" cy="26%" r="72%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.72"/>
+      <stop offset="42%" stop-color="#9CFFF8" stop-opacity="0.28"/>
+      <stop offset="88%" stop-color="#4EE6FF" stop-opacity="0.78"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.98"/>
+    </radialGradient>
+
+    <linearGradient id="tray-rim" x1="50%" y1="0%" x2="50%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.62"/>
+      <stop offset="100%" stop-color="#586A96" stop-opacity="0.42"/>
+    </linearGradient>
+  </defs>
+
+  <g clip-path="url(#tray-tile-clip)">
+    <!-- 1. Deep Obsidian Bottom-Right Pit -->
+    <rect x="32" y="32" width="960" height="960" fill="url(#tray-pit)"/>
+    <rect x="196" y="212" width="690" height="670" rx="160" fill="#161D2F" stroke="#42547D" stroke-width="24"/>
+
+    <!-- Deep overhang shadow beneath the extra-thick 3D glass fault -->
+    <path d="M 1014,230 Q 532,576 196,1054 L 278,1054 Q 612,640 1074,314 Z" fill="#000000" fill-opacity="0.82"/>
+
+    <!-- 2. Raised Top-Left Frosted-Glass Slab + Carved K-1 -->
+    <g clip-path="url(#tray-raised-clip)">
+      <rect x="32" y="32" width="960" height="960" fill="url(#tray-bg-clean)"/>
+      <rect x="148" y="156" width="690" height="670" rx="160" fill="#FFFFFF"/>
+      <path d="M 378,348 C 378,332 390,322 408,322 L 428,322 C 446,322 458,332 458,348 L 458,476 L 584,336 C 596,324 608,322 624,322 L 648,322 C 666,322 674,338 660,354 L 542,482 L 670,654 C 682,670 672,686 652,686 L 624,686 C 606,686 596,680 586,666 L 490,534 L 458,568 L 458,660 C 458,676 446,686 428,686 L 408,686 C 390,686 378,676 378,660 Z"
+            fill="url(#tray-k-carve)"/>
+    </g>
+
+    <!-- 3. Extra-Thick ~110px 3D Refractive Glass Cut Wall (unmistakable physical depth even at 16-32px!) -->
+    <path d="M 1014,132 Q 466,464 106,964 L 198,1040 Q 558,554 1072,226 Z" fill="url(#tray-cut-wall)"/>
+    <!-- Crisp bright bottom internal-reflection rim + razor white top chamfer -->
+    <path d="M 1072,226 Q 558,554 198,1040" fill="none" stroke="#9CFFF8" stroke-width="18" opacity="0.82"/>
+    <path d="M 1014,132 Q 466,464 106,964" fill="none" stroke="#FFFFFF" stroke-width="34" stroke-linecap="round"/>
+
+    <!-- 4. Crisp Bottom-Right -> Top-Left Rising Crystal Bubbles legible at 16-32px -->
+    <circle cx="808" cy="792" r="46" fill="url(#tray-bubble)" stroke="#FFFFFF" stroke-width="16"/>
+    <circle cx="716" cy="642" r="98" fill="url(#tray-bubble)" stroke="#FFFFFF" stroke-width="24"/>
+    <path d="M 658,604 A 62,62 0 0 1 716,568" fill="none" stroke="#FFFFFF" stroke-width="22" stroke-linecap="round"/>
+    <circle cx="674" cy="458" r="64" fill="url(#tray-bubble)" stroke="#FFFFFF" stroke-width="18"/>
+
+    <rect x="44" y="44" width="936" height="936" rx="212" fill="none" stroke="url(#tray-rim)" stroke-width="26"/>
+  </g>
+</svg>

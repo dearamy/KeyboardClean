@@ -7,12 +7,45 @@ add_compile_definitions(UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN WINVER=0x0
 if(MSVC)
   add_compile_options(/W4 /permissive- /utf-8)
 endif()
-add_executable(KeyboardClean WIN32 app.cpp input_worker.cpp cursor_lock.cpp diagnostics.cpp)
-target_link_libraries(KeyboardClean PRIVATE user32 shell32 gdi32 comctl32 wtsapi32 advapi32 ole32 uuid)
+set(GENERATED_SHADER_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
+set(GENERATED_SHADER_HEADER "${GENERATED_SHADER_DIR}/liquid_glass_bytecode.hpp")
+
+add_executable(KeyboardCleanShaderCompiler compile_shaders.cpp)
+target_link_libraries(KeyboardCleanShaderCompiler PRIVATE d3dcompiler)
+
+add_custom_command(
+  OUTPUT "${GENERATED_SHADER_HEADER}"
+  COMMAND KeyboardCleanShaderCompiler "${GENERATED_SHADER_HEADER}"
+  DEPENDS KeyboardCleanShaderCompiler liquid_glass_shader.hpp
+  COMMENT "Precompiling Liquid Glass HLSL 5.0 shaders to bytecode header"
+  VERBATIM
+)
+add_custom_target(KeyboardCleanShaders DEPENDS "${GENERATED_SHADER_HEADER}")
+
+add_executable(KeyboardClean WIN32
+  app.cpp
+  autostart.cpp
+  settings.cpp
+  input_worker.cpp
+  cursor_lock.cpp
+  diagnostics.cpp
+  glass_renderer.cpp
+  glass_uia.cpp
+  KeyboardClean.rc
+)
+add_dependencies(KeyboardClean KeyboardCleanShaders)
+target_include_directories(KeyboardClean PRIVATE "${GENERATED_SHADER_DIR}")
+target_link_libraries(KeyboardClean PRIVATE
+  user32 shell32 gdi32 comctl32 wtsapi32 advapi32 ole32 oleaut32 uuid
+  dwmapi d2d1 dwrite d3d11 d3dcompiler dxgi dcomp dxguid runtimeobject coremessaging windowscodecs uiautomationcore
+)
 include(CTest)
 if(BUILD_TESTING)
-  add_executable(KeyboardCleanTests session_tests.cpp)
+  add_executable(KeyboardCleanTests session_tests.cpp autostart.cpp settings.cpp)
+  add_dependencies(KeyboardCleanTests KeyboardCleanShaders)
+  target_include_directories(KeyboardCleanTests PRIVATE "${GENERATED_SHADER_DIR}")
+  target_link_libraries(KeyboardCleanTests PRIVATE advapi32 shell32 user32 d3d11)
   add_test(NAME CleaningSession COMMAND KeyboardCleanTests)
   add_executable(KeyboardCleanDesktopTest desktop_test.cpp)
-  target_link_libraries(KeyboardCleanDesktopTest PRIVATE user32)
+  target_link_libraries(KeyboardCleanDesktopTest PRIVATE user32 ole32 oleaut32 uuid uiautomationcore)
 endif()
