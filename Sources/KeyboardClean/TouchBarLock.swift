@@ -31,13 +31,13 @@ final class TouchBarLock {
         guard hasDisplay() else { return .noDisplay }
         guard beforePresent() else { return .unavailable }
 
-        let indicator = NSCustomTouchBarItem(identifier: .init("local.keyboardclean.touchbar.lock"))
+        let indicator = NSCustomTouchBarItem(identifier: .init("com.dearamy.KeyboardClean.touchbar.lock"))
         let label = NSTextField(labelWithString: "Touch Bar Locked")
         label.isSelectable = false
         indicator.view = label
 
         // The original Touch Bar has a software Escape key on the left.
-        let escapeSpace = NSCustomTouchBarItem(identifier: .init("local.keyboardclean.touchbar.escape-space"))
+        let escapeSpace = NSCustomTouchBarItem(identifier: .init("com.dearamy.KeyboardClean.touchbar.escape-space"))
         let emptyView = NSView(frame: NSRect(x: 0, y: 0, width: 48, height: 30))
         emptyView.widthAnchor.constraint(equalToConstant: 48).isActive = true
         escapeSpace.view = emptyView
