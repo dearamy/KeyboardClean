@@ -2,7 +2,7 @@
 
 <img src="assets/icon/AppIcon.png" alt="KeyboardClean App Icon" width="104" height="104" />
 
-# KeyboardClean
+# KeyboardClean · 擦键盘
 
 **Pause your keyboard, trackpad, mouse, and Touch Bar while you wipe them clean.**  
 Native macOS Liquid Glass & frameless Windows 11 glass utility — lightweight, safe, and 100% offline.

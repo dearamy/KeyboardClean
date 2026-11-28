@@ -2,7 +2,7 @@
 
 ## Project Structure
 
-KeyboardClean is a Swift Package Manager executable for macOS. App code lives in `Sources/KeyboardClean/`. `KeyboardCleanApp.swift` and `CleaningView.swift` handle the AppKit menu bar and SwiftUI window. `SessionController.swift` coordinates the session lifecycle, `CleaningSession.swift` defines timing and unlock rules, and `InputBlocker.swift`, `InputAccess.swift`, and `HotKeyManager.swift` handle system input and permissions. XCTest files live in `Tests/KeyboardCleanTests/`. The app uses system symbols for icons, and the root `Info.plist` supplies bundle metadata.
+KeyboardClean (Chinese name: 擦键盘) is a Swift Package Manager executable for macOS. App code lives in `Sources/KeyboardClean/`. `KeyboardCleanApp.swift` and `CleaningView.swift` handle the AppKit menu bar and SwiftUI window. `SessionController.swift` coordinates the session lifecycle, `CleaningSession.swift` defines timing and unlock rules, and `InputBlocker.swift`, `InputAccess.swift`, and `HotKeyManager.swift` handle system input and permissions. XCTest files live in `Tests/KeyboardCleanTests/`. The app uses system symbols for icons, and the root `Info.plist` supplies bundle metadata.
 
 ## Build and Run
 
