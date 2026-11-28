@@ -335,24 +335,23 @@ struct ScreenCareControlView: View {
                 }
             }
         } label: {
-            HStack(spacing: 5) {
-                Text(currentDisplayLabel)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                Image(systemName: "chevron.up.chevron.down")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.secondary)
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(Color.primary.opacity(isDark ? 0.09 : 0.06))
-            )
+            Text(currentDisplayLabel)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
         }
         .menuStyle(.borderlessButton)
         .fixedSize()
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color.primary.opacity(isDark ? 0.09 : 0.06))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(Color.primary.opacity(isDark ? 0.14 : 0.10), lineWidth: 0.75)
+        )
     }
 
     private var currentDisplayLabel: String {
