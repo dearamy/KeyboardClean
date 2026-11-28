@@ -1,0 +1,27 @@
+KeyboardClean Screen Care is a free, standalone, strictly sandboxed macOS 14+ utility for screen cleaning and display inspection. No account, no login, no in-app purchases, and no external helper are required.
+
+SANDBOX & PRIVACY SUMMARY:
+- Entitlements: App Sandbox (com.apple.security.app-sandbox = true) is the only enabled sandbox capability. Distribution signing adds only the standard profile-authorized application-identifier and team-identifier keys (zero temporary exceptions, zero network entitlements, zero private APIs, zero Accessibility/Input Monitoring requests, and zero external binaries).
+- Foreground Key Guard uses public NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) strictly within the app's own foreground window to quietly ignore ordinary typing so accidental key presses during cleaning do not produce macOS alert beeps. Escape and Cmd+. act as immediate in-app exit keys, while system/app Command shortcuts (such as Cmd+Q and Cmd+Tab) are never blocked.
+- Overlay windows set hidesOnDeactivate = true so switching to another app never leaves an overlay covering the newly active app (and with "End When Switching Apps" enabled by default, switching apps ends the session immediately without stealing focus back).
+- All public lifecycle signals are used (NSApplication.didResignActiveNotification, NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification, NSWorkspace.sessionDidResignActiveNotification, and NSApplication.didChangeScreenParametersNotification). Disconnecting an actively cleaned display immediately ends the session.
+- Data Not Collected: runs 100% offline; preferences stay strictly in local UserDefaults.
+
+STEP-BY-STEP REVIEW WALKTHROUGH:
+1. Launch KeyboardClean Screen Care from Applications (or click its menu bar icon). No sign-in or permissions prompt is required.
+2. On the main panel, select a Cleaning & Inspection Surface (Pure Black, Pure White, Neutral Gray, or Wipe Grid), choose Displays (All Displays or a specific connected monitor), and pick a Cleaning Timer (30s, 1m, 2m, 5m, or Manual).
+3. Click "Start Screen Cleaning". Full-screen inspection overlays appear across the selected display(s) with a floating bottom control pill.
+4. While the overlay is active:
+   - Click the color/grid dots in the floating pill to switch live between Pure Black, Pure White, Neutral Gray, Wipe Grid, and Red/Green/Blue subpixel inspection surfaces.
+   - Type ordinary letters or Space to verify Foreground Key Guard absorbs keystrokes sent to this app without error beeps and increments the ignored-key badge.
+   - Click the eye icon to hide the floating control pill for edge-to-edge wiping, then click anywhere on the screen to bring the pill back.
+5. Verify all exit paths:
+   - Press Esc (or Cmd+.) to exit immediately.
+   - Start again and click "End Cleaning (Esc)" to exit.
+   - Start again and switch to another app (e.g., Cmd+Tab) to verify automatic exit when "End When Switching Apps" is enabled.
+   - Start with the 30s timer and verify automatic exit at 0:00 (and session counter increments in the footer).
+6. Open Settings (gear icon) to test toggling Foreground Key Guard, End When Switching Apps, Launch at Login (SMAppService.mainApp), Language switching (Auto / English / 简体中文), and Support / Privacy Policy links.
+
+Privacy Policy: https://dearamy.github.io/KeyboardClean/privacy.html
+Support: https://dearamy.github.io/KeyboardClean/support.html
+Contact: dearamy0215@gmail.com

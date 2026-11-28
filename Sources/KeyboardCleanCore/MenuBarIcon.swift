@@ -2,10 +2,10 @@ import AppKit
 import CoreGraphics
 
 /// Vector-drawn macOS menu bar template icons matching KeyboardClean's sculpted K keycap brand.
-enum MenuBarIcon {
-    static let canvasSize = NSSize(width: 18, height: 18)
+public enum MenuBarIcon {
+    public static let canvasSize = NSSize(width: 18, height: 18)
 
-    static func makeImage(locked: Bool, accessibilityDescription: String? = nil) -> NSImage {
+    public static func makeImage(locked: Bool, accessibilityDescription: String? = nil) -> NSImage {
         let image = NSImage(size: canvasSize, flipped: true) { rect in
             guard let context = NSGraphicsContext.current?.cgContext else { return false }
             draw(in: context, rect: rect, locked: locked)
@@ -16,7 +16,7 @@ enum MenuBarIcon {
         return image
     }
 
-    static func draw(in context: CGContext, rect: CGRect, locked: Bool) {
+    public static func draw(in context: CGContext, rect: CGRect, locked: Bool) {
         let scaleX = rect.width / canvasSize.width
         let scaleY = rect.height / canvasSize.height
         guard scaleX > 0, scaleY > 0 else { return }

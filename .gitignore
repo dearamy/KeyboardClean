@@ -1,10 +1,15 @@
 /.build/
 /.swiftpm/
+/AppStore/.build/
+/AppStore/.swiftpm/
 /dist/
 /DerivedData/
 .DS_Store
 xcuserdata/
 *.xcuserstate
+*.provisionprofile
+*.p8
+*.p12
 .env
 .env.*
 /.keyboardclean-signing-identity

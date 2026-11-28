@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Privacy Policy — KeyboardClean Screen Care</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f5f7fb;
+      --card: rgba(255, 255, 255, 0.85);
+      --border: rgba(15, 23, 42, 0.10);
+      --text: #0f172a;
+      --muted: #475569;
+      --accent: #007aff;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0b1020;
+        --card: rgba(22, 28, 46, 0.80);
+        --border: rgba(255, 255, 255, 0.12);
+        --text: #f1f5f9;
+        --muted: #94a3b8;
+        --accent: #0a84ff;
+      }
+    }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.7;
+    }
+    .wrap { max-width: 780px; margin: 0 auto; padding: 44px 22px 64px; }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 20px;
+      padding: 26px 28px;
+      margin-bottom: 20px;
+    }
+    h1 { margin-top: 0; font-size: 1.85rem; }
+    h2 { margin-top: 22px; font-size: 1.15rem; }
+    .muted { color: var(--muted); }
+    a { color: var(--accent); text-decoration: none; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <p><a href="index.html">← Back to KeyboardClean Screen Care</a></p>
+
+    <div class="card">
+      <h1>Privacy Policy</h1>
+      <p class="muted">Effective date: November 28, 2026 · Applies to KeyboardClean Screen Care (Mac App Store) and KeyboardClean (Direct)</p>
+
+      <h2>Summary: Data Not Collected</h2>
+      <p>
+        KeyboardClean Screen Care does <strong>not</strong> collect, store, transmit, sell, or share any personal data, usage analytics, crash reports, advertising identifiers, or keystroke contents.
+      </p>
+
+      <h2>100% Offline Local Storage &amp; Retention</h2>
+      <p>
+        Both editions run completely offline with no network permissions and no third-party SDKs. Your preferences (selected surface or lock mode, cleaning duration, language, foreground key-guard / app-switch toggles, completed cleaning session count, and last-cleaned timestamp) are stored strictly on your Mac in standard macOS <code>UserDefaults</code>. Because macOS keeps preference files outside the <code>.app</code> bundle when an app is moved to the Trash, local preferences remain on your Mac until you delete them:
+      </p>
+      <ul>
+        <li><strong>KeyboardClean Screen Care (Mac App Store)</strong>: delete the sandbox container at <code>~/Library/Containers/com.dearamy.KeyboardClean.mas</code>.</li>
+        <li><strong>KeyboardClean (Direct GitHub Edition)</strong>: delete the preferences file at <code>~/Library/Preferences/com.dearamy.KeyboardClean.plist</code> (or run <code>defaults delete com.dearamy.KeyboardClean</code>).</li>
+      </ul>
+
+      <h2>Input Handling by Edition</h2>
+      <p>
+        <strong>KeyboardClean Screen Care (Mac App Store)</strong>: Runs strictly inside macOS App Sandbox. When Foreground Key Guard is enabled during an active cleaning session, it uses macOS local event monitoring solely in memory to ignore accidental typing directed at its own foreground window. It does not request Accessibility or Input Monitoring permissions and never observes input sent to other apps. Keystroke values are never logged, saved to disk, or transmitted anywhere.
+      </p>
+      <p>
+        <strong>KeyboardClean (Direct GitHub Edition)</strong>: Separately distributed outside the Mac App Store. When explicitly granted macOS Accessibility / Input Monitoring access by the user, it temporarily intercepts system input events strictly in memory during an active cleaning session to block stray keystrokes or pointer input and detect the hold-to-unlock gesture. Keystroke contents are never logged, saved to disk, or transmitted anywhere.
+      </p>
+
+      <h2>Contact</h2>
+      <p>
+        If you have any privacy questions, please open an issue at
+        <a href="https://github.com/dearamy/KeyboardClean/issues">github.com/dearamy/KeyboardClean/issues</a>
+        or email <a href="mailto:dearamy0215@gmail.com">dearamy0215@gmail.com</a>.
+      </p>
+    </div>
+
+    <div class="card" lang="zh-Hans">
+      <h1>隐私政策（简体中文）</h1>
+      <p class="muted">生效日期：2026 年 11 月 28 日 · 适用于「擦键盘 · 屏幕清洁」（Mac App Store 版）及 KeyboardClean 桌面版</p>
+
+      <h2>核心承诺：不收集任何数据</h2>
+      <p>
+        「擦键盘 · 屏幕清洁」<strong>不收集、不存储、不传输、不出售也不共享</strong>任何个人身份信息、使用统计、崩溃日志、广告标识符或按键内容。
+      </p>
+
+      <h2>纯本地离线存储、保留与删除</h2>
+      <p>
+        两个版本均纯离线运行，不请求网络访问权限，不集成任何第三方统计或广告 SDK。您的偏好设置（默认清洁遮罩或锁定项、倒计时长、界面语言、前台防误触/切应用自动结束开关、本地完成清洁次数与最近一次清洁时间）仅保存在您本机 macOS 的 <code>UserDefaults</code> 中，不会离开设备。由于在 macOS 上直接将 <code>.app</code> 移入废纸篓不会自动删除应用包之外的偏好文件，如需彻底清除本地记录，请按版本手动删除对应位置：
+      </p>
+      <ul>
+        <li><strong>擦键盘 · 屏幕清洁（Mac App Store 版）</strong>：删除沙盒容器目录 <code>~/Library/Containers/com.dearamy.KeyboardClean.mas</code>。</li>
+        <li><strong>KeyboardClean（GitHub 独立发行版）</strong>：删除偏好文件 <code>~/Library/Preferences/com.dearamy.KeyboardClean.plist</code>（或运行 <code>defaults delete com.dearamy.KeyboardClean</code>）。</li>
+      </ul>
+
+      <h2>不同版本的输入处理范围</h2>
+      <p>
+        <strong>擦键盘 · 屏幕清洁（Mac App Store 版）</strong>：严格运行在 macOS App Sandbox 内。开启「前台本地防误触」时，仅在内存中通过本地事件监听忽略发送到本应用前台窗口的普通按键以防提示音，不申请辅助功能或输入监控权限，也无法读取其他应用的输入。按键内容绝不记录、不落盘、不上传。
+      </p>
+      <p>
+        <strong>KeyboardClean（GitHub 独立发行版）</strong>：独立于 Mac App Store 分发。在用户主动授予 macOS 辅助功能 / 输入监控权限后，仅在清洁锁定期间于内存中临时拦截系统输入并识别长按解锁手势，绝不记录、落盘或上传任何按键内容。
+      </p>
+
+      <h2>联系方式</h2>
+      <p>
+        如有任何隐私相关疑问，请通过
+        <a href="https://github.com/dearamy/KeyboardClean/issues">GitHub Issues</a>
+        或发送邮件至 <a href="mailto:dearamy0215@gmail.com">dearamy0215@gmail.com</a> 联系开发者。
+      </p>
+    </div>
+  </div>
+</body>
+</html>

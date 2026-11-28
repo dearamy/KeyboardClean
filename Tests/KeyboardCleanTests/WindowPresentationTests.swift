@@ -1,6 +1,7 @@
 import AppKit
 import XCTest
 @testable import KeyboardClean
+@testable import KeyboardCleanCore
 
 @MainActor
 final class WindowPresentationTests: XCTestCase {

@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Support — KeyboardClean Screen Care</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f5f7fb;
+      --card: rgba(255, 255, 255, 0.85);
+      --border: rgba(15, 23, 42, 0.10);
+      --text: #0f172a;
+      --muted: #475569;
+      --accent: #007aff;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0b1020;
+        --card: rgba(22, 28, 46, 0.80);
+        --border: rgba(255, 255, 255, 0.12);
+        --text: #f1f5f9;
+        --muted: #94a3b8;
+        --accent: #0a84ff;
+      }
+    }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.7;
+    }
+    .wrap { max-width: 780px; margin: 0 auto; padding: 44px 22px 64px; }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 20px;
+      padding: 26px 28px;
+      margin-bottom: 20px;
+    }
+    h1 { margin-top: 0; font-size: 1.85rem; }
+    h2 { margin-top: 22px; font-size: 1.15rem; }
+    .muted { color: var(--muted); }
+    a { color: var(--accent); text-decoration: none; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <p><a href="index.html">← Back to KeyboardClean Screen Care</a></p>
+
+    <div class="card">
+      <h1>Support &amp; FAQ</h1>
+      <p class="muted">Help for KeyboardClean Screen Care (macOS 14+)</p>
+
+      <h2>How do I exit Screen Cleaning mode?</h2>
+      <p>
+        You can exit immediately at any time by pressing <strong>Esc</strong> (or <strong>⌘.</strong>), clicking <strong>End Cleaning</strong> in the floating control bar, or waiting for the countdown timer to finish. When <strong>End When Switching Apps</strong> is enabled in Settings (on by default), switching to another application (e.g., <strong>⌘Tab</strong>) also ends the session automatically; even when disabled, the cleaning overlay hides automatically whenever another app is active so your windows are never blocked. If you hid the control bar while wiping, click anywhere on any cleaned screen to show it again.
+      </p>
+
+      <h2>What does Foreground Key Guard do?</h2>
+      <p>
+        While KeyboardClean Screen Care is active in the foreground, Foreground Key Guard quietly ignores ordinary typing keys sent to the app so accidental key presses won’t cause macOS alert sounds. Because this is a strictly sandboxed Mac App Store utility, it does not intercept macOS system shortcuts (such as ⌘Tab, ⌘Q, Touch ID, or media keys) or input sent to other applications.
+      </p>
+
+      <h2>Need system-wide keyboard &amp; trackpad locking?</h2>
+      <p>
+        If you need full system-wide keyboard, trackpad, mouse, and Touch Bar locking outside App Sandbox, the open-source Apple-notarized Direct edition is freely available on
+        <a href="https://github.com/dearamy/KeyboardClean/releases/latest">GitHub Releases</a>.
+      </p>
+
+      <h2>Contact Support</h2>
+      <p>
+        Email: <a href="mailto:dearamy0215@gmail.com">dearamy0215@gmail.com</a><br />
+        Issue Tracker: <a href="https://github.com/dearamy/KeyboardClean/issues">github.com/dearamy/KeyboardClean/issues</a>
+      </p>
+    </div>
+
+    <div class="card" lang="zh-Hans">
+      <h1>帮助与常见问题（简体中文）</h1>
+
+      <h2>如何退出屏幕清洁遮罩？</h2>
+      <p>
+        随时按下 <strong>Esc</strong>（或 <strong>⌘.</strong>）、点击底部悬浮控制栏中的「<strong>结束清洁</strong>」，或等待倒计时结束即可立即退出。在设置中开启「<strong>切换应用时自动结束</strong>」（默认开启）时，使用 <strong>⌘Tab</strong> 切换到其他应用也会自动结束本次清洁；即使关闭该选项，切到其他应用时清洁遮罩也会自动隐藏，绝不遮挡您正在使用的窗口。若隐藏了控制栏，点击任意清洁屏幕即可重新唤出。
+      </p>
+
+      <h2>「前台本地防误触」的作用范围是什么？</h2>
+      <p>
+        在清洁界面位于前台时，应用会静默忽略发送到本应用的普通按键以防止误触发出系统提示音。作为严格遵守 App Sandbox 规范的 Mac App Store 应用，本应用不会拦截系统快捷键（如 ⌘Tab、⌘Q、触控 ID 或媒体键），也不会拦截其他应用的输入。
+      </p>
+
+      <h2>联系技术支持</h2>
+      <p>
+        邮箱：<a href="mailto:dearamy0215@gmail.com">dearamy0215@gmail.com</a><br />
+        问题反馈：<a href="https://github.com/dearamy/KeyboardClean/issues">github.com/dearamy/KeyboardClean/issues</a>
+      </p>
+    </div>
+  </div>
+</body>
+</html>

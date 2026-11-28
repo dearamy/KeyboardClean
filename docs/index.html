@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>KeyboardClean Screen Care — macOS Screen Cleaning & Inspection</title>
+  <meta name="description" content="Multi-display screen cleaning & inspection utility for macOS with Pure Black, Pure White, Neutral Gray, Wipe Grid, RGB pixel check, cleaning timer, and foreground key guard." />
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f5f7fb;
+      --card: rgba(255, 255, 255, 0.82);
+      --border: rgba(15, 23, 42, 0.10);
+      --text: #0f172a;
+      --muted: #475569;
+      --accent: #007aff;
+      --accent-soft: rgba(0, 122, 255, 0.10);
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0b1020;
+        --card: rgba(22, 28, 46, 0.78);
+        --border: rgba(255, 255, 255, 0.12);
+        --text: #f1f5f9;
+        --muted: #94a3b8;
+        --accent: #0a84ff;
+        --accent-soft: rgba(10, 132, 255, 0.18);
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.65;
+    }
+    .wrap { max-width: 820px; margin: 0 auto; padding: 48px 22px 64px; }
+    header { text-align: center; margin-bottom: 36px; }
+    h1 { font-size: 2rem; margin: 0 0 10px; letter-spacing: -0.02em; }
+    .tagline { color: var(--muted); max-width: 620px; margin: 0 auto 20px; font-size: 1.05rem; }
+    nav { display: flex; justify-content: center; flex-wrap: wrap; gap: 10px; }
+    nav a {
+      text-decoration: none;
+      color: var(--accent);
+      background: var(--accent-soft);
+      padding: 7px 14px;
+      border-radius: 999px;
+      font-size: 0.92rem;
+      font-weight: 600;
+    }
+    section {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 20px;
+      padding: 24px 26px;
+      margin-bottom: 18px;
+    }
+    h2 { margin: 0 0 12px; font-size: 1.25rem; }
+    ul { margin: 0; padding-left: 20px; }
+    li { margin-bottom: 8px; }
+    .muted { color: var(--muted); font-size: 0.94rem; }
+    footer { text-align: center; color: var(--muted); font-size: 0.88rem; margin-top: 28px; }
+    footer a { color: var(--accent); text-decoration: none; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <h1>KeyboardClean Screen Care</h1>
+      <p class="tagline">
+        Multi-display screen cleaning &amp; inspection utility for macOS — 100% offline, strictly sandboxed, and completely free.<br />
+        macOS 多显示器屏幕清洁与查灰工具 —— 纯本地离线、严格沙盒、完全免费。
+      </p>
+      <nav>
+        <a href="support.html">Support / 帮助与支持</a>
+        <a href="privacy.html">Privacy Policy / 隐私政策</a>
+        <a href="https://github.com/dearamy/KeyboardClean">GitHub Source (MIT)</a>
+      </nav>
+    </header>
+
+    <section>
+      <h2>What’s Included / 核心功能</h2>
+      <ul>
+        <li><strong>Multi-Display Inspection Surfaces / 多屏清洁与检查遮罩</strong>: Switch instantly between Pure Black (dust &amp; fingerprints), Pure White (smudges &amp; dark specks), Neutral Gray (streaks &amp; uniformity), Wipe Grid, and Red/Green/Blue subpixel checks across one or all displays.</li>
+        <li><strong>Continuous Cleaning Timer / 清洁倒计时 HUD</strong>: 30s, 1m, 2m, 5m, or Manual mode with a smooth countdown ring and one-click Hide Controls so you can wipe edge to edge.</li>
+        <li><strong>Foreground Key Guard / 前台本地防误触</strong>: While Screen Care is active in the foreground, ordinary keystrokes sent to this app are quietly ignored to prevent error beeps. Press <strong>Esc</strong> or click <strong>End Cleaning</strong> anytime to exit; when <strong>End When Switching Apps</strong> is enabled in Settings (on by default), switching apps also ends the session automatically (and overlays always hide when inactive).</li>
+        <li><strong>100% Offline &amp; Private / 纯离线零收集</strong>: Runs strictly inside macOS App Sandbox with zero network requests, zero analytics, and zero data collection.</li>
+      </ul>
+    </section>
+
+    <section>
+      <h2>Editions / 版本说明</h2>
+      <p class="muted">
+        <strong>Mac App Store — KeyboardClean Screen Care</strong>: Strictly sandboxed macOS 14+ utility focused on multi-display screen cleaning, pixel/dust inspection, cleaning timer, and foreground in-app keystroke guard (does not intercept system shortcuts or other apps).
+      </p>
+      <p class="muted">
+        <strong>GitHub Releases — KeyboardClean (Direct)</strong>: Separate open-source, Apple-notarized Universal DMG for macOS 13+ (plus Windows 11) with full system-wide keyboard, trackpad, mouse, and Touch Bar locking via macOS Accessibility permissions.
+      </p>
+    </section>
+
+    <footer>
+      <p>
+        MIT Licensed · <a href="privacy.html">Privacy Policy</a> · <a href="support.html">Support</a> ·
+        <a href="https://github.com/dearamy/KeyboardClean">github.com/dearamy/KeyboardClean</a>
+      </p>
+    </footer>
+  </div>
+</body>
+</html>

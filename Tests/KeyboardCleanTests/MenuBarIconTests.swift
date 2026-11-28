@@ -1,6 +1,7 @@
 import AppKit
 import XCTest
 @testable import KeyboardClean
+@testable import KeyboardCleanCore
 
 final class MenuBarIconTests: XCTestCase {
     func testIdleAndLockedIconsAreTemplateSized18Pt() {
