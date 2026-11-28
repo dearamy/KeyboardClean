@@ -97,9 +97,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
 
     private func updateStatusIcon(locked: Bool) {
         let label = locked ? "KeyboardClean — Cleaning Mode Active" : "KeyboardClean"
-        let image = NSImage(systemSymbolName: locked ? "lock.fill" : "keyboard",
-                            accessibilityDescription: label)
-        image?.isTemplate = true
+        let image = MenuBarIcon.makeImage(locked: locked, accessibilityDescription: label)
         statusItem?.button?.image = image
         statusItem?.button?.toolTip = label
         statusItem?.button?.setAccessibilityLabel(label)
