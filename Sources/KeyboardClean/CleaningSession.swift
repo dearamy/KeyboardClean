@@ -275,7 +275,7 @@ struct CleaningSession {
 
     let targets: LockTargets
     let shortcut: CleaningShortcut
-    private let deadline: TimeInterval
+    let deadline: TimeInterval
     private var completed: EndReason?
     private var holdStartedAt: TimeInterval?
     private var pressedKeys: Set<CGKeyCode> = []
@@ -351,8 +351,17 @@ struct CleaningSession {
         }
     }
 
+    func remainingTime(at now: TimeInterval) -> TimeInterval {
+        max(0, deadline - now)
+    }
+
+    func remainingFraction(at now: TimeInterval) -> Double {
+        guard targets.duration > 0 else { return 0 }
+        return min(1, max(0, remainingTime(at: now) / targets.duration))
+    }
+
     func secondsRemaining(at now: TimeInterval) -> Int {
-        Int(ceil(max(0, deadline - now)))
+        Int(ceil(remainingTime(at: now)))
     }
 
     func holdProgress(at now: TimeInterval) -> Double {

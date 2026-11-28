@@ -9,7 +9,7 @@ final class SessionController: ObservableObject {
     enum Display: Equatable {
         case ready
         case preparing
-        case locked(targets: LockTargets, shortcut: CleaningShortcut, seconds: Int, holdProgress: Double)
+        case locked(targets: LockTargets, shortcut: CleaningShortcut, seconds: Int, deadline: TimeInterval, holdProgress: Double)
     }
 
     enum Notice: Equatable {
@@ -524,6 +524,7 @@ final class SessionController: ObservableObject {
                     targets: session.targets,
                     shortcut: session.shortcut,
                     seconds: session.secondsRemaining(at: time),
+                    deadline: session.deadline,
                     holdProgress: session.holdProgress(at: time)
                 ))
             }
@@ -626,6 +627,7 @@ final class SessionController: ObservableObject {
             targets: sessionTargets,
             shortcut: sessionShortcut,
             seconds: session.secondsRemaining(at: lockTime),
+            deadline: session.deadline,
             holdProgress: session.holdProgress(at: lockTime)
         ))
     }

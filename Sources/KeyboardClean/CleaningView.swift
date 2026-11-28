@@ -3,7 +3,8 @@ import Carbon.HIToolbox
 import SwiftUI
 
 struct CleaningView: View {
-    static let size = MacGlassLayout.nominalSize
+    static let size = CGSize(width: 520, height: 480)
+    static let cornerRadius: CGFloat = 28
 
     @MainActor private static let bundledAppIcon: NSImage? = Bundle.main
         .url(forResource: "AppIcon", withExtension: "icns")
@@ -14,303 +15,208 @@ struct CleaningView: View {
 
     @ObservedObject var controller: SessionController
     @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.displayScale) private var displayScale
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
-    private enum ControlID: Hashable {
-        case back, settings, close
-        case summaryCard, primaryCta
-        case permissionFinder, permissionCheck
-        case kbSwitch, ptrSwitch, autoStartSwitch
-        case shortcutWell, shortcutChange, shortcutReset, loginSettings
-    }
-
-    @State private var hovered: ControlID?
-    @State private var pressed: ControlID?
-    @State private var isMetalAvailable = true
-    @State private var renderedDigits: (key: TranslucentCrystalDigitsCache.Key, image: NSImage)?
+    @State private var summaryHovered = false
 
     private var isDark: Bool { colorScheme == .dark }
-    private var isOpaque: Bool { reduceTransparency || colorSchemeContrast == .increased }
-    private var needsSolidControls: Bool { isOpaque || !isMetalAvailable }
-    private var palette: MacGlassPalette {
-        MacGlassPalette(
-            isDark: isDark,
-            reduceTransparency: reduceTransparency,
-            increaseContrast: colorSchemeContrast == .increased
-        )
-    }
-
-    private var currentMode: MacGlassLayout.Mode {
-        switch controller.display {
-        case .ready:
-            if controller.isShowingSettings && controller.canStart {
-                return .readySettings(showsLoginApproval: controller.needsLoginItemsApproval)
-            }
-            return .readyMain(showsPermissionControls: controller.notice?.showsPermissionControls == true)
-        case .preparing:
-            return .preparing
-        case let .locked(targets, _, _, _):
-            return .locked(allowsPointerUnlock: targets.allowsPointerUnlock)
-        }
-    }
-
-    private var layout: MacGlassLayout {
-        MacGlassLayout.compute(size: Self.size, mode: currentMode)
-    }
 
     private var isLocked: Bool {
         if case .locked = controller.display { return true }
         return false
     }
 
-    var body: some View {
-        let L = layout
-        let P = palette
+    private var isShowingSettings: Bool {
+        controller.display == .ready && controller.isShowingSettings && controller.canStart
+    }
 
-        ZStack(alignment: .topLeading) {
-            // Pass 1: Real-Time Metal Per-Pixel Optical Liquid Glass & Perturbation Engine
-            LiquidGlassBackdropView(
-                uniforms: buildUniforms(layout: L),
-                animate: isLocked && !reduceMotion,
-                reduceTransparency: isOpaque,
-                onMetalAvailabilityChange: { available in
-                    if isMetalAvailable != available {
-                        isMetalAvailable = available
-                    }
-                }
-            )
-            .frame(width: Self.size.width, height: Self.size.height)
-
-            if !isMetalAvailable {
-                nonMetalChromeLayer(layout: L, palette: P)
-                    .allowsHitTesting(false)
-            }
-
-            // Pass 2: Crisp Foreground Typography, Official AppIcon, Icons, Droplet Knobs & Translucent Crystal Numerals
-            headerLayer(layout: L, palette: P)
-
-            switch controller.display {
-            case .ready:
-                if controller.isShowingSettings && controller.canStart {
-                    settingsLayer(layout: L, palette: P)
-                } else if controller.notice?.showsPermissionControls == true {
-                    permissionLayer(layout: L, palette: P)
-                } else {
-                    readyMainLayer(layout: L, palette: P)
-                }
-            case .preparing:
-                preparingLayer(layout: L, palette: P)
-            case let .locked(targets, shortcut, seconds, holdProgress):
-                lockedLayer(
-                    layout: L,
-                    palette: P,
-                    targets: targets,
-                    shortcut: shortcut,
-                    seconds: seconds,
-                    holdProgress: holdProgress
-                )
-            }
+    private var showsCloseButton: Bool {
+        if case let .locked(targets, _, _, _, _) = controller.display {
+            return targets.allowsPointerUnlock
         }
-        .frame(width: Self.size.width, height: Self.size.height, alignment: .topLeading)
-        .background(ShortcutRecorderMonitor(controller: controller))
-        .task(id: digitsCacheKey(layout: L)) {
-            guard let key = digitsCacheKey(layout: L) else {
-                renderedDigits = nil
-                return
-            }
-            if let hit = TranslucentCrystalDigitsCache.shared.cachedImage(for: key) {
-                renderedDigits = (key, hit)
-                return
-            }
-            let rendered = await TranslucentCrystalDigitsCache.shared.renderAsync(
-                text: key.text,
-                boxSize: L.countdownTextRect.size,
-                targetFontSize: L.dialTargetFontSize,
-                scale: displayScale,
-                isDark: isDark,
-                opaque: needsSolidControls
-            )
-            if !Task.isCancelled {
-                if let rendered {
-                    renderedDigits = (key, rendered)
-                } else {
-                    renderedDigits = nil
-                }
-            }
+        return true
+    }
+
+    private var viewTransitionID: String {
+        switch controller.display {
+        case .ready:
+            if isShowingSettings { return "settings" }
+            if controller.notice?.showsPermissionControls == true { return "permission" }
+            return "ready"
+        case .preparing:
+            return "preparing"
+        case .locked:
+            return "locked"
         }
     }
 
-    private func digitsCacheKey(layout L: MacGlassLayout) -> TranslucentCrystalDigitsCache.Key? {
-        guard case let .locked(_, _, seconds, _) = controller.display else { return nil }
-        let text = String(format: "%d:%02d", seconds / 60, seconds % 60)
-        return TranslucentCrystalDigitsCache.shared.makeKey(
-            text: text,
-            boxSize: L.countdownTextRect.size,
-            targetFontSize: L.dialTargetFontSize,
-            scale: displayScale,
-            isDark: isDark,
-            opaque: needsSolidControls
-        )
+    var body: some View {
+        VStack(spacing: 0) {
+            headerBar
+                .padding(.top, 18)
+                .padding(.horizontal, 22)
+
+            Group {
+                switch controller.display {
+                case .ready:
+                    if isShowingSettings {
+                        settingsContent
+                    } else if controller.notice?.showsPermissionControls == true {
+                        permissionContent
+                    } else {
+                        readyMainContent
+                    }
+                case .preparing:
+                    preparingContent
+                case let .locked(targets, shortcut, seconds, deadline, holdProgress):
+                    lockedContent(
+                        targets: targets,
+                        shortcut: shortcut,
+                        seconds: seconds,
+                        deadline: deadline,
+                        holdProgress: holdProgress
+                    )
+                }
+            }
+            .padding(.top, 16)
+            .padding(.horizontal, 22)
+            .padding(.bottom, 18)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        }
+        .frame(width: Self.size.width, height: Self.size.height)
+        .animation(reduceMotion ? nil : .smooth(duration: 0.24), value: viewTransitionID)
+        .background(ShortcutRecorderMonitor(controller: controller))
     }
 
     // MARK: - Header
 
-    @ViewBuilder
-    private func headerLayer(layout L: MacGlassLayout, palette P: MacGlassPalette) -> some View {
-        let isSettings = controller.display == .ready && controller.isShowingSettings && controller.canStart
-        let title: String = {
-            if isSettings { return "Settings" }
-            switch controller.display {
-            case .ready: return "KeyboardClean"
-            case .preparing: return "Starting Cleaning"
-            case .locked: return "Cleaning in Progress"
-            }
-        }()
-
-        if !L.backButtonRect.isEmpty {
-            glassControl(id: .back, rect: L.backButtonRect, action: controller.closeSettings) {
-                Image(systemName: "arrow.left")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(P.textPrimary)
-                    .opticalTextShadow(P)
-            }
-            .accessibilityLabel("Back")
-        }
-
-        if !L.iconBadgeRect.isEmpty {
-            headerIconView(palette: P)
-                .frame(width: L.iconBadgeRect.width, height: L.iconBadgeRect.height)
-                .position(x: L.iconBadgeRect.midX, y: L.iconBadgeRect.midY)
-                .accessibilityHidden(true)
-        }
-
-        Text(title)
-            .font(.system(size: 20, weight: .semibold, design: .rounded))
-            .foregroundStyle(P.textPrimary)
-            .lineLimit(1)
-            .truncationMode(.tail)
-            .opticalTextShadow(P)
-            .frame(width: L.titleRect.width, height: L.titleRect.height, alignment: .leading)
-            .position(x: L.titleRect.midX, y: L.titleRect.midY)
-            .accessibilityAddTraits(.isHeader)
-
-        if !L.settingsButtonRect.isEmpty {
-            glassControl(id: .settings, rect: L.settingsButtonRect, disabled: !controller.canStart,
-                         action: controller.openSettings) {
-                Image(systemName: "gearshape")
-                    .font(.system(size: 15, weight: .medium))
-                    .foregroundStyle(P.textPrimary)
-                    .opticalTextShadow(P)
-            }
-            .accessibilityLabel("Settings")
-        }
-
-        if !L.closeButtonRect.isEmpty {
-            glassControl(id: .close, rect: L.closeButtonRect, action: controller.endFromWindow) {
-                Image(systemName: "xmark")
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundStyle(P.textPrimary)
-                    .opticalTextShadow(P)
-            }
-            .accessibilityLabel("Close to Menu Bar")
+    private var headerTitle: String {
+        if isShowingSettings { return "Settings" }
+        switch controller.display {
+        case .ready: return "KeyboardClean"
+        case .preparing: return "Starting Cleaning"
+        case .locked: return "Cleaning in Progress"
         }
     }
 
+    private var headerBar: some View {
+        HStack(spacing: 10) {
+            if isShowingSettings {
+                GlassCircleIconButton(
+                    systemName: "chevron.left",
+                    accessibilityLabel: "Back",
+                    action: controller.closeSettings
+                )
+            } else {
+                headerAppIcon
+            }
+
+            Text(headerTitle)
+                .font(.system(size: 17, weight: .semibold, design: .rounded))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .accessibilityAddTraits(.isHeader)
+
+            Spacer(minLength: 8)
+
+            headerTrailingControls
+        }
+        .frame(height: 32)
+    }
+
     @ViewBuilder
-    private func headerIconView(palette P: MacGlassPalette) -> some View {
+    private var headerTrailingControls: some View {
+        let showSettings = controller.display == .ready
+            && !isShowingSettings
+            && controller.notice?.showsPermissionControls != true
+
+#if compiler(>=6.2)
+        if #available(macOS 26.0, *) {
+            GlassEffectContainer(spacing: 8) {
+                HStack(spacing: 8) {
+                    if showSettings {
+                        GlassCircleIconButton(
+                            systemName: "gearshape",
+                            accessibilityLabel: "Settings",
+                            disabled: !controller.canStart,
+                            action: controller.openSettings
+                        )
+                    }
+                    if showsCloseButton {
+                        GlassCircleIconButton(
+                            systemName: "xmark",
+                            accessibilityLabel: "Close to Menu Bar",
+                            action: controller.endFromWindow
+                        )
+                    }
+                }
+            }
+        } else {
+            HStack(spacing: 8) {
+                if showSettings {
+                    GlassCircleIconButton(
+                        systemName: "gearshape",
+                        accessibilityLabel: "Settings",
+                        disabled: !controller.canStart,
+                        action: controller.openSettings
+                    )
+                }
+                if showsCloseButton {
+                    GlassCircleIconButton(
+                        systemName: "xmark",
+                        accessibilityLabel: "Close to Menu Bar",
+                        action: controller.endFromWindow
+                    )
+                }
+            }
+        }
+#else
+        HStack(spacing: 8) {
+            if showSettings {
+                GlassCircleIconButton(
+                    systemName: "gearshape",
+                    accessibilityLabel: "Settings",
+                    disabled: !controller.canStart,
+                    action: controller.openSettings
+                )
+            }
+            if showsCloseButton {
+                GlassCircleIconButton(
+                    systemName: "xmark",
+                    accessibilityLabel: "Close to Menu Bar",
+                    action: controller.endFromWindow
+                )
+            }
+        }
+#endif
+    }
+
+    @ViewBuilder
+    private var headerAppIcon: some View {
         let iconImg = isLocked ? Self.bundledLockedIcon : Self.bundledAppIcon
         if let iconImg {
             Image(nsImage: iconImg)
                 .resizable()
                 .interpolation(.high)
                 .aspectRatio(contentMode: .fit)
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .frame(width: 30, height: 30)
+                .clipShape(RoundedRectangle(cornerRadius: 7.5, style: .continuous))
+                .accessibilityHidden(true)
         } else {
             Image(systemName: isLocked ? "lock.fill" : "keyboard")
-                .font(.system(size: 20, weight: .semibold))
-                .foregroundStyle(P.accentIcon)
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(Color.accentColor)
+                .frame(width: 30, height: 30)
+                .accessibilityHidden(true)
         }
     }
 
     // MARK: - Ready Main View
 
-    @ViewBuilder
-    private func readyMainLayer(layout L: MacGlassLayout, palette P: MacGlassPalette) -> some View {
+    private var readyMainContent: some View {
         let durLabel = controller.targets.includesPointer ? "Auto-unlock 01:00" : "Auto-unlock 10:00"
-        let travel: CGFloat = (pressed == .summaryCard) ? 1.2 : 0.0
-
-        // Hero Thick-Glass Lock Summary Card (click to open Settings)
-        glassControl(id: .summaryCard, rect: L.lockSummaryRect, disabled: !controller.canStart,
-                     action: controller.openSettings) {
-            VStack(alignment: .leading, spacing: 0) {
-                HStack(alignment: .center, spacing: 10) {
-                    if controller.targets.includesKeyboard {
-                        Image(systemName: "keyboard")
-                            .font(.system(size: 17, weight: .medium))
-                            .foregroundStyle(P.accentIcon)
-                            .opticalTextShadow(P)
-                    }
-                    if controller.targets.includesPointer {
-                        Image(systemName: "computermouse")
-                            .font(.system(size: 17, weight: .medium))
-                            .foregroundStyle(P.accentIcon)
-                            .opticalTextShadow(P)
-                    }
-                    Spacer(minLength: 8)
-                    Text(durLabel)
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(P.textPrimary)
-                        .opticalTextShadow(P)
-                        .frame(width: 134, height: 22)
-                }
-                .padding(.top, 22)
-
-                Text(controller.targets.title)
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(P.textPrimary)
-                    .opticalTextShadow(P)
-                    .padding(.top, 16)
-
-                Text(controller.targets.help)
-                    .font(.system(size: 13, weight: .regular))
-                    .foregroundStyle(P.textSecondary)
-                    .opticalTextShadow(P)
-                    .lineLimit(2)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.top, 10)
-
-                Spacer(minLength: 6)
-
-                Rectangle()
-                    .fill(isDark ? Color.white.opacity(0.14) : Color(red: 0.05, green: 0.24, blue: 0.43, opacity: 0.16))
-                    .frame(height: 1)
-
-                Text("Click to customize what gets locked, shortcut, or startup ›")
-                    .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(P.textSecondary)
-                    .opticalTextShadow(P)
-                    .padding(.top, 10)
-                    .padding(.bottom, 16)
-            }
-            .padding(.horizontal, 26)
-            .frame(width: L.lockSummaryRect.width, height: L.lockSummaryRect.height, alignment: .topLeading)
-            .offset(y: travel)
-        }
-        .accessibilityLabel("Lock Contents: \(controller.targets.title)")
-
-        // Translucent Jelly-Crystal Primary CTA ("Start Cleaning")
-        primaryJellyButton(
-            title: "Start Cleaning",
-            rect: L.primaryActionRect,
-            enabled: controller.canStart,
-            palette: P,
-            action: controller.startCleaning
-        )
-
-        // Status / Guidance / Notice next to CTA
         let statusLine: String = {
             if let notice = controller.notice { return notice.message }
             if let tb = controller.touchBarNotice { return tb }
@@ -320,891 +226,521 @@ struct CleaningView: View {
         }()
         let isWarn = (controller.notice != nil || controller.touchBarNotice != nil || !controller.shortcutAvailable)
 
-        Text(statusLine)
-            .font(.system(size: 12.5, weight: .regular))
-            .foregroundStyle(isWarn ? P.warningAccent : P.textSecondary)
-            .opticalTextShadow(P)
-            .lineLimit(3)
-            .frame(width: L.statusStripRect.width, height: L.statusStripRect.height, alignment: .leading)
-            .position(x: L.statusStripRect.midX, y: L.statusStripRect.midY)
-
-        // Footer Row: Shortcut Glass Keycaps (left) + Touch ID note (right)
-        HStack(spacing: 10) {
-            Text("Shortcut")
-                .font(.system(size: 12.5, weight: .medium))
-                .foregroundStyle(P.textSecondary)
-                .opticalTextShadow(P)
-            glassKeycapRow(parts: shortcutParts(for: controller.shortcut), palette: P, glowing: false)
-                .accessibilityLabel(controller.shortcut.spokenLabel)
+        return VStack(alignment: .leading, spacing: 0) {
             Spacer(minLength: 10)
-            if controller.targets.includesKeyboard {
-                HStack(spacing: 5) {
-                    Image(systemName: "touchid")
-                        .font(.system(size: 12, weight: .medium))
-                    Text("Touch ID can still lock your Mac")
-                        .font(.system(size: 11.5, weight: .regular))
+
+            Button(action: controller.openSettings) {
+                VStack(alignment: .leading, spacing: 14) {
+                    HStack(alignment: .center, spacing: 10) {
+                        HStack(spacing: 8) {
+                            if controller.targets.includesKeyboard {
+                                Image(systemName: "keyboard")
+                                    .font(.system(size: 16, weight: .medium))
+                                    .foregroundStyle(Color.accentColor)
+                            }
+                            if controller.targets.includesPointer {
+                                Image(systemName: "computermouse")
+                                    .font(.system(size: 16, weight: .medium))
+                                    .foregroundStyle(Color.accentColor)
+                            }
+                        }
+
+                        Spacer(minLength: 8)
+
+                        Text(durLabel)
+                            .font(.system(size: 11.5, weight: .medium, design: .rounded).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(
+                                Capsule()
+                                    .fill(Color.primary.opacity(isDark ? 0.08 : 0.06))
+                            )
+                    }
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(controller.targets.title)
+                            .font(.system(size: 16.5, weight: .semibold, design: .rounded))
+                            .foregroundStyle(.primary)
+
+                        Text(controller.targets.help)
+                            .font(.system(size: 13, weight: .regular))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    Divider()
+                        .opacity(isDark ? 0.25 : 0.35)
+
+                    HStack(spacing: 4) {
+                        Text("Customize what gets locked, shortcut, or startup")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                        Spacer(minLength: 4)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.tertiary)
+                    }
                 }
-                .foregroundStyle(P.textSecondary)
-                .opticalTextShadow(P)
+                .padding(.horizontal, 20)
+                .padding(.vertical, 18)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .modifier(TranslucentCardModifier(cornerRadius: 20, hovered: summaryHovered))
+            }
+            .buttonStyle(.plain)
+            .disabled(!controller.canStart)
+            .onHover { inside in
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
+                    summaryHovered = inside && controller.canStart
+                }
+            }
+            .accessibilityLabel("Lock Contents: \(controller.targets.title)")
+
+            HStack(alignment: .center, spacing: 16) {
+                GlassPillButton(
+                    title: "Start Cleaning",
+                    prominent: true,
+                    disabled: !controller.canStart,
+                    action: controller.startCleaning
+                )
+
+                Text(statusLine)
+                    .font(.system(size: 12.5, weight: .regular))
+                    .foregroundStyle(isWarn ? Color.orange : Color.secondary)
+                    .lineLimit(3)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(.top, 20)
+
+            Spacer(minLength: 16)
+
+            HStack(spacing: 8) {
+                Text("Shortcut")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.secondary)
+                GlassKeycapRow(parts: shortcutParts(for: controller.shortcut), glowing: false)
+                    .accessibilityLabel(controller.shortcut.spokenLabel)
+                Spacer(minLength: 8)
+                if controller.targets.includesKeyboard {
+                    HStack(spacing: 4) {
+                        Image(systemName: "touchid")
+                            .font(.system(size: 11.5, weight: .medium))
+                        Text("Touch ID can still lock your Mac")
+                            .font(.system(size: 11.5, weight: .regular))
+                    }
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                }
             }
         }
-        .frame(width: L.footerRect.width, height: L.footerRect.height, alignment: .leading)
-        .position(x: L.footerRect.midX, y: L.footerRect.midY)
     }
 
     // MARK: - Permission Onboarding View
 
-    @ViewBuilder
-    private func permissionLayer(layout L: MacGlassLayout, palette P: MacGlassPalette) -> some View {
+    private var permissionContent: some View {
         let isTap = (controller.notice == .tapUnavailable)
 
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 8) {
-                Image(systemName: "hand.raised.circle")
-                    .font(.system(size: 18, weight: .semibold))
-                    .foregroundStyle(P.accentIcon)
-                Text(isTap ? "Input Monitoring Needed" : "Accessibility Access Needed")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(P.textPrimary)
-            }
-            .opticalTextShadow(P)
+        return VStack(alignment: .leading, spacing: 0) {
+            Spacer(minLength: 10)
 
-            if let msg = controller.notice?.message {
-                Text(msg)
-                    .font(.system(size: 13.5, weight: .regular))
-                    .foregroundStyle(P.textSecondary)
-                    .opticalTextShadow(P)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            if let check = controller.permissionCheck {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(check.summary)
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(P.textPrimary)
-                    Text("Checked at \(check.checkedAt.formatted(.dateTime.hour().minute().second()))")
-                        .font(.system(size: 12, weight: .regular))
-                        .foregroundStyle(P.textSecondary)
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 8) {
+                    Image(systemName: "hand.raised.circle.fill")
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundStyle(Color.accentColor)
+                    Text(isTap ? "Input Monitoring Needed" : "Accessibility Access Needed")
+                        .font(.system(size: 16, weight: .semibold, design: .rounded))
+                        .foregroundStyle(.primary)
                 }
-                .opticalTextShadow(P)
+
+                if let msg = controller.notice?.message {
+                    Text(msg)
+                        .font(.system(size: 13, weight: .regular))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                if let check = controller.permissionCheck {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(check.summary)
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(.primary)
+                        Text("Checked at \(check.checkedAt.formatted(.dateTime.hour().minute().second()))")
+                            .font(.system(size: 11.5, weight: .regular))
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.top, 2)
+                }
             }
-        }
-        .padding(24)
-        .frame(width: L.permissionCardRect.width, height: L.permissionCardRect.height, alignment: .topLeading)
-        .position(x: L.permissionCardRect.midX, y: L.permissionCardRect.midY)
+            .padding(20)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .modifier(TranslucentCardModifier(cornerRadius: 20, hovered: false))
 
-        primaryJellyButton(
-            title: isTap ? "Open Input Monitoring" : "Open Privacy & Security",
-            rect: L.primaryActionRect,
-            enabled: true,
-            palette: P,
-            action: isTap ? InputAccess.openInputMonitoringSettings : InputAccess.openAccessibilitySettings
-        )
+            GlassPillButton(
+                title: isTap ? "Open Input Monitoring" : "Open Privacy & Security",
+                prominent: true,
+                action: isTap ? InputAccess.openInputMonitoringSettings : InputAccess.openAccessibilitySettings
+            )
+            .padding(.top, 20)
 
-        glassControl(id: .permissionFinder, rect: L.permissionFinderPillRect, action: InputAccess.revealApp) {
-            Text("Show App in Finder")
-                .font(.system(size: 12.5, weight: .medium))
-                .foregroundStyle(P.textPrimary)
-                .opticalTextShadow(P)
-        }
+            Spacer(minLength: 16)
 
-        glassControl(id: .permissionCheck, rect: L.permissionCheckPillRect, action: controller.checkPermissionAgain) {
-            Text("Check Again")
-                .font(.system(size: 12.5, weight: .medium))
-                .foregroundStyle(P.textPrimary)
-                .opticalTextShadow(P)
+            HStack(spacing: 10) {
+                GlassPillButton(
+                    title: "Show App in Finder",
+                    prominent: false,
+                    compact: true,
+                    action: InputAccess.revealApp
+                )
+                Spacer(minLength: 8)
+                GlassPillButton(
+                    title: "Check Again",
+                    prominent: false,
+                    compact: true,
+                    action: controller.checkPermissionAgain
+                )
+            }
         }
     }
 
     // MARK: - Settings View
 
-    @ViewBuilder
-    private func settingsLayer(layout L: MacGlassLayout, palette P: MacGlassPalette) -> some View {
-        let innerPad: CGFloat = 18
-
-        // Card 1: What to Lock
-        VStack(alignment: .leading, spacing: 0) {
-            Text("What to Lock")
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(P.textPrimary)
-                .opticalTextShadow(P)
-                .frame(height: 22, alignment: .leading)
-                .padding(.top, 12)
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text(controller.hasTouchBarDisplay ? "Keyboard (includes Touch Bar)" : "Keyboard")
-                    .font(.system(size: 13.5, weight: .medium))
-                    .foregroundStyle(P.textPrimary)
-                Text("Blocks typing, modifiers, and media keys")
-                    .font(.system(size: 12, weight: .regular))
-                    .foregroundStyle(P.textSecondary)
-            }
-            .opticalTextShadow(P)
-            .frame(maxWidth: L.lockCardRect.width - innerPad * 2 - 64, minHeight: 44, maxHeight: 44, alignment: .leading)
-            .padding(.top, 6)
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Trackpad & Mouse")
-                    .font(.system(size: 13.5, weight: .medium))
-                    .foregroundStyle(P.textPrimary)
-                Text("Blocks pointer clicks, movement, scrolling, and gestures")
-                    .font(.system(size: 12, weight: .regular))
-                    .foregroundStyle(P.textSecondary)
-            }
-            .opticalTextShadow(P)
-            .frame(maxWidth: L.lockCardRect.width - innerPad * 2 - 64, minHeight: 44, maxHeight: 44, alignment: .leading)
-
-            Text(controller.lockGuardNotice ? "At least one item must stay selected." : controller.targets.help)
-                .font(.system(size: 11.5, weight: .regular))
-                .foregroundStyle(controller.lockGuardNotice ? P.warningAccent : P.textSecondary)
-                .opticalTextShadow(P)
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .padding(.top, 6)
-        }
-        .padding(.horizontal, innerPad)
-        .frame(width: L.lockCardRect.width, height: L.lockCardRect.height, alignment: .topLeading)
-        .position(x: L.lockCardRect.midX, y: L.lockCardRect.midY)
-
-        crystalToggleHitTarget(
-            id: .kbSwitch,
-            rect: L.lockKeyboardSwitchRect,
-            isOn: controller.targets.keyboard,
-            label: "Lock Keyboard",
-            action: { controller.setLockKeyboard(!controller.targets.keyboard) }
+    private var settingsContent: some View {
+        let kbBinding = Binding<Bool>(
+            get: { controller.targets.keyboard },
+            set: { controller.setLockKeyboard($0) }
+        )
+        let ptrBinding = Binding<Bool>(
+            get: { controller.targets.pointer },
+            set: { controller.setLockPointer($0) }
+        )
+        let autoStartBinding = Binding<Bool>(
+            get: { controller.isLaunchAtLoginEnabled },
+            set: { controller.setLaunchAtLogin($0) }
         )
 
-        crystalToggleHitTarget(
-            id: .ptrSwitch,
-            rect: L.lockPointerSwitchRect,
-            isOn: controller.targets.pointer,
-            label: "Lock Trackpad and Mouse",
-            action: { controller.setLockPointer(!controller.targets.pointer) }
-        )
-
-        // Card 2: Lock & Unlock Shortcut
-        VStack(alignment: .leading, spacing: 0) {
-            Text("Lock & Unlock Shortcut (hold 2s to unlock)")
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(P.textPrimary)
-                .opticalTextShadow(P)
-                .frame(height: 22, alignment: .leading)
-                .padding(.top, 12)
-
-            Spacer(minLength: 46)
-
-            let scNote: String = {
-                if let fb = controller.shortcutFeedback { return fb }
-                if controller.isRecordingShortcut {
-                    return "Press ⌘ + another modifier + letter, number, or Space (Esc to cancel)."
-                }
-                if !controller.shortcutAvailable {
-                    return "Current shortcut is in use by another app."
-                }
-                return "Press & release to lock · Hold 2 seconds to unlock."
-            }()
-            let scWarn = controller.shortcutFeedbackIsError || !controller.shortcutAvailable
-
-            Text(scNote)
-                .font(.system(size: 11.5, weight: .regular))
-                .foregroundStyle(scWarn ? P.warningAccent : P.textSecondary)
-                .opticalTextShadow(P)
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .padding(.bottom, 10)
-        }
-        .padding(.horizontal, innerPad)
-        .frame(width: L.shortcutCardRect.width, height: L.shortcutCardRect.height, alignment: .topLeading)
-        .position(x: L.shortcutCardRect.midX, y: L.shortcutCardRect.midY)
-
-        // Shortcut Keycap Well
-        glassControl(id: .shortcutWell, rect: L.shortcutWellRect) {
+        let scNote: String = {
+            if let fb = controller.shortcutFeedback { return fb }
             if controller.isRecordingShortcut {
-                controller.cancelShortcutRecording()
-            } else {
-                controller.beginShortcutRecording()
+                return "Press ⌘ + another modifier + letter, number, or Space (Esc to cancel)."
             }
-        } content: {
-            HStack(spacing: 6) {
-                if controller.isRecordingShortcut {
-                    let mods = modifierParts(for: controller.recordingModifiers)
-                    if mods.isEmpty {
-                        Text("Press shortcut…")
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(P.textSecondary)
-                            .opticalTextShadow(P)
-                    } else {
-                        glassKeycapRow(parts: mods, palette: P, glowing: true)
-                        Text("+ …")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(P.accentIcon)
-                            .opticalTextShadow(P)
-                    }
-                } else {
-                    glassKeycapRow(parts: shortcutParts(for: controller.shortcut), palette: P, glowing: false)
-                }
-                Spacer(minLength: 0)
+            if !controller.shortcutAvailable {
+                return "Current shortcut is in use by another app."
             }
-            .padding(.horizontal, 12)
-            .frame(width: L.shortcutWellRect.width, height: L.shortcutWellRect.height, alignment: .leading)
-        }
-        .accessibilityLabel(controller.shortcut.spokenLabel)
-
-        glassControl(id: .shortcutChange, rect: L.shortcutRecordRect) {
-            if controller.isRecordingShortcut {
-                controller.cancelShortcutRecording()
-            } else {
-                controller.beginShortcutRecording()
-            }
-        } content: {
-            Text(controller.isRecordingShortcut ? "Cancel" : "Change")
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(P.textPrimary)
-                .opticalTextShadow(P)
-        }
-
-        let canReset = controller.canResetShortcut && !controller.isRecordingShortcut
-        glassControl(id: .shortcutReset, rect: L.shortcutResetRect, disabled: !canReset,
-                     action: controller.resetShortcutToDefault) {
-            Text("Reset")
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(canReset ? P.textPrimary : P.textMuted)
-                .opticalTextShadow(P)
-        }
-
-        // Card 3: Launch at Login
-        VStack(alignment: .leading, spacing: 3) {
-            Text("Launch at Login")
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(P.textPrimary)
-                .opticalTextShadow(P)
-
-            let loginSub: String = {
-                if let fb = controller.loginFeedback { return fb }
-                if controller.needsLoginItemsApproval {
-                    return "Waiting for approval in System Settings › Login Items."
-                }
-                return "Keep the shortcut available automatically after signing in"
-            }()
-            let loginWarn = (controller.loginFeedback != nil || controller.needsLoginItemsApproval)
-
-            Text(loginSub)
-                .font(.system(size: 12, weight: .regular))
-                .foregroundStyle(loginWarn ? P.warningAccent : P.textSecondary)
-                .opticalTextShadow(P)
-                .lineLimit(1)
-                .truncationMode(.tail)
-        }
-        .padding(.horizontal, innerPad)
-        .padding(.top, controller.needsLoginItemsApproval ? 12 : 16)
-        .frame(width: L.autoStartCardRect.width - 74, height: L.autoStartCardRect.height, alignment: .topLeading)
-        .position(x: L.autoStartCardRect.minX + (L.autoStartCardRect.width - 74) * 0.5, y: L.autoStartCardRect.midY)
-
-        crystalToggleHitTarget(
-            id: .autoStartSwitch,
-            rect: L.autoStartSwitchRect,
-            isOn: controller.isLaunchAtLoginEnabled,
-            label: "Launch at Login",
-            action: { controller.setLaunchAtLogin(!controller.isLaunchAtLoginEnabled) }
-        )
-
-        if !L.loginSettingsPillRect.isEmpty {
-            glassControl(id: .loginSettings, rect: L.loginSettingsPillRect, action: controller.openLoginItemsSettings) {
-                Text("Open Login Items Settings")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(P.textPrimary)
-                    .opticalTextShadow(P)
-            }
-        }
-    }
-
-    // MARK: - Preparing & Locked Liquid-Filled Crystal Sphere Views
-
-    @ViewBuilder
-    private func preparingLayer(layout L: MacGlassLayout, palette P: MacGlassPalette) -> some View {
-        Text("Release Keys")
-            .font(.system(size: 32, weight: .semibold, design: .rounded))
-            .foregroundStyle(P.textPrimary)
-            .opticalTextShadow(P)
-            .frame(width: L.countdownTextRect.width, height: L.countdownTextRect.height)
-            .position(x: L.countdownTextRect.midX, y: L.countdownTextRect.midY)
-
-        Text(controller.targets.includesPointer
-             ? "Release \(controller.shortcut.label) and any held pointer buttons to start cleaning."
-             : "Release \(controller.shortcut.label) to start cleaning.")
-            .font(.system(size: 12.5, weight: .medium))
-            .foregroundStyle(P.textSecondary)
-            .opticalTextShadow(P)
-            .multilineTextAlignment(.center)
-            .frame(width: L.holdSectionRect.width, height: L.holdSectionRect.height)
-            .position(x: L.holdSectionRect.midX, y: L.holdSectionRect.midY)
-
-        primaryJellyButton(
-            title: "Cancel",
-            rect: L.lockedActionRect,
-            enabled: true,
-            palette: P,
-            action: controller.endFromWindow
-        )
-    }
-
-    @ViewBuilder
-    private func lockedLayer(layout L: MacGlassLayout, palette P: MacGlassPalette,
-                             targets: LockTargets, shortcut: CleaningShortcut,
-                             seconds: Int, holdProgress: Double) -> some View {
-        let ratio = min(1.0, max(0.0, Double(seconds) / max(1.0, targets.duration)))
-
-        // Rising translucent crystal micro-bubbles inside liquid volume
-        if !isOpaque && !reduceMotion && ratio > 0.06 {
-            TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
-                let t = timeline.date.timeIntervalSinceReferenceDate
-                liquidMicroBubblesCanvas(layout: L, q: ratio, time: t)
-            }
-            .frame(width: Self.size.width, height: Self.size.height)
-            .allowsHitTesting(false)
-        }
-
-        // Giant 116pt Translucent Molded-Crystal Countdown Numerals (rendered asynchronously off body!)
-        let digitsText = String(format: "%d:%02d", seconds / 60, seconds % 60)
-        let currentKey = digitsCacheKey(layout: L)
-        let activeDigitsImg: NSImage? = {
-            guard let currentKey else { return nil }
-            if let hit = TranslucentCrystalDigitsCache.shared.cachedImage(for: currentKey) {
-                return hit
-            }
-            if let renderedDigits, renderedDigits.key == currentKey {
-                return renderedDigits.image
-            }
-            return nil
+            return "Press & release to lock · Hold 2 seconds to unlock."
         }()
-        Group {
-            if let img = activeDigitsImg {
-                Image(nsImage: img)
-                    .resizable()
-                    .interpolation(.high)
-                    .frame(width: L.countdownTextRect.width + 36, height: L.countdownTextRect.height + 36)
-            } else {
-                Text(digitsText)
-                    .font(.system(size: L.dialTargetFontSize, weight: .semibold, design: .rounded).monospacedDigit())
-                    .foregroundStyle(P.textPrimary.opacity(needsSolidControls ? 1.0 : 0.45))
-            }
-        }
-        .position(x: L.countdownTextRect.midX, y: L.countdownTextRect.midY)
-        .allowsHitTesting(false)
-        .accessibilityLabel("\(seconds) seconds remaining")
+        let scWarn = controller.shortcutFeedbackIsError || !controller.shortcutAvailable
+        let canReset = controller.canResetShortcut && !controller.isRecordingShortcut
 
-        // Independent Touch Bar lock failure warning (visible in BOTH keyboard-only AND full-lock modes!)
-        if let tbWarning = controller.touchBarNotice {
-            HStack(spacing: 5) {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .font(.system(size: 11, weight: .semibold))
-                Text(tbWarning)
-                    .font(.system(size: 11.5, weight: .medium))
+        let loginSub: String = {
+            if let fb = controller.loginFeedback { return fb }
+            if controller.needsLoginItemsApproval {
+                return "Waiting for approval in System Settings › Login Items."
+            }
+            return "Keep the shortcut available automatically after signing in"
+        }()
+        let loginWarn = (controller.loginFeedback != nil || controller.needsLoginItemsApproval)
+
+        return VStack(spacing: 11) {
+            // Card 1: What to Lock
+            VStack(alignment: .leading, spacing: 10) {
+                Text("What to Lock")
+                    .font(.system(size: 13.5, weight: .semibold, design: .rounded))
+                    .foregroundStyle(.primary)
+
+                HStack(alignment: .center, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 1.5) {
+                        Text(controller.hasTouchBarDisplay ? "Keyboard (includes Touch Bar)" : "Keyboard")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(.primary)
+                        Text("Blocks typing, modifiers, and media keys")
+                            .font(.system(size: 11.5, weight: .regular))
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 8)
+                    Toggle("Lock Keyboard", isOn: kbBinding)
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                }
+
+                HStack(alignment: .center, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 1.5) {
+                        Text("Trackpad & Mouse")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(.primary)
+                        Text("Blocks pointer clicks, movement, scrolling, and gestures")
+                            .font(.system(size: 11.5, weight: .regular))
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 8)
+                    Toggle("Lock Trackpad and Mouse", isOn: ptrBinding)
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                }
+
+                Text(controller.lockGuardNotice ? "At least one item must stay selected." : controller.targets.help)
+                    .font(.system(size: 11.5, weight: .regular))
+                    .foregroundStyle(controller.lockGuardNotice ? Color.orange : Color.secondary)
                     .lineLimit(1)
                     .truncationMode(.tail)
             }
-            .foregroundStyle(P.warningAccent)
-            .opticalTextShadow(P)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 4)
-            .background(
-                Capsule()
-                    .fill(isDark ? Color.black.opacity(0.45) : Color.white.opacity(0.75))
-            )
-            .overlay(
-                Capsule()
-                    .strokeBorder(P.warningAccent.opacity(0.55), lineWidth: 1)
-            )
-            .position(x: L.dialCenter.x, y: L.headerRect.maxY + 10)
-        }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 13)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .modifier(TranslucentCardModifier(cornerRadius: 16, hovered: false))
 
-        // Hold-to-unlock label + shortcut keycaps
-        let isHolding = holdProgress > 0.005
-        if isHolding {
-            Text("Keep holding \(shortcut.label)…")
-                .font(.system(size: 12.5, weight: .semibold))
-                .foregroundStyle(P.textPrimary)
-                .opticalTextShadow(P)
-                .frame(width: L.holdLabelRect.width, height: L.holdLabelRect.height)
-                .position(x: L.holdLabelRect.midX, y: L.holdLabelRect.midY)
-        } else {
-            HStack(spacing: 8) {
-                Text("Hold 2s to unlock")
-                    .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(P.textPrimary)
-                    .opticalTextShadow(P)
-                Spacer(minLength: 8)
-                glassKeycapRow(parts: shortcutParts(for: shortcut), palette: P, glowing: false)
-                    .accessibilityLabel(shortcut.spokenLabel)
+            // Card 2: Lock & Unlock Shortcut
+            VStack(alignment: .leading, spacing: 9) {
+                Text("Lock & Unlock Shortcut")
+                    .font(.system(size: 13.5, weight: .semibold, design: .rounded))
+                    .foregroundStyle(.primary)
+
+                HStack(spacing: 8) {
+                    Button {
+                        if controller.isRecordingShortcut {
+                            controller.cancelShortcutRecording()
+                        } else {
+                            controller.beginShortcutRecording()
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            if controller.isRecordingShortcut {
+                                let mods = modifierParts(for: controller.recordingModifiers)
+                                if mods.isEmpty {
+                                    Text("Press shortcut…")
+                                        .font(.system(size: 12.5, weight: .medium))
+                                        .foregroundStyle(.secondary)
+                                } else {
+                                    GlassKeycapRow(parts: mods, glowing: true)
+                                    Text("+ …")
+                                        .font(.system(size: 12.5, weight: .semibold))
+                                        .foregroundStyle(Color.accentColor)
+                                }
+                            } else {
+                                GlassKeycapRow(parts: shortcutParts(for: controller.shortcut), glowing: false)
+                            }
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 10)
+                        .frame(height: 32)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(controller.isRecordingShortcut
+                                      ? Color.accentColor.opacity(isDark ? 0.16 : 0.10)
+                                      : Color.primary.opacity(isDark ? 0.06 : 0.045))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(
+                                    controller.isRecordingShortcut
+                                        ? Color.accentColor.opacity(0.65)
+                                        : Color.primary.opacity(isDark ? 0.12 : 0.10),
+                                    lineWidth: 1
+                                )
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(controller.shortcut.spokenLabel)
+
+                    GlassPillButton(
+                        title: controller.isRecordingShortcut ? "Cancel" : "Change",
+                        prominent: false,
+                        compact: true
+                    ) {
+                        if controller.isRecordingShortcut {
+                            controller.cancelShortcutRecording()
+                        } else {
+                            controller.beginShortcutRecording()
+                        }
+                    }
+
+                    GlassPillButton(
+                        title: "Reset",
+                        prominent: false,
+                        compact: true,
+                        disabled: !canReset,
+                        action: controller.resetShortcutToDefault
+                    )
+                }
+
+                Text(scNote)
+                    .font(.system(size: 11.5, weight: .regular))
+                    .foregroundStyle(scWarn ? Color.orange : Color.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
             }
-            .frame(width: L.holdLabelRect.width, height: L.holdLabelRect.height)
-            .position(x: L.holdLabelRect.midX, y: L.holdLabelRect.midY)
-        }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 13)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .modifier(TranslucentCardModifier(cornerRadius: 16, hovered: false))
 
-        // Convex floating crystal droplet bead on the leading edge of hold progress groove
-        if !isOpaque && holdProgress > 0.005 && !L.holdBarRect.isEmpty {
-            let minFillX = L.holdBarRect.minX + L.holdBarRect.height
-            let maxFillX = L.holdBarRect.maxX - 1
-            let beadX = minFillX + (maxFillX - minFillX) * CGFloat(min(1, max(0, holdProgress)))
-            let beadR = max(5.5, L.holdBarRect.height * 0.72)
-            crystalWaterDropKnob(radius: beadR, onDark: isDark, luminous: true)
-                .position(x: beadX, y: L.holdBarRect.midY)
-                .allowsHitTesting(false)
-        }
+            // Card 3: Launch at Login
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .center, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Launch at Login")
+                            .font(.system(size: 13.5, weight: .semibold, design: .rounded))
+                            .foregroundStyle(.primary)
+                        Text(loginSub)
+                            .font(.system(size: 11.5, weight: .regular))
+                            .foregroundStyle(loginWarn ? Color.orange : Color.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                    Spacer(minLength: 8)
+                    Toggle("Launch at Login", isOn: autoStartBinding)
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                }
 
-        // Bottom Action ("End Cleaning") when pointer stays unlocked, else centered status caption
-        if !L.lockedActionRect.isEmpty {
-            primaryJellyButton(
-                title: "End Cleaning",
-                rect: L.lockedActionRect,
-                enabled: true,
-                palette: P,
+                if controller.needsLoginItemsApproval {
+                    GlassPillButton(
+                        title: "Open Login Items Settings",
+                        prominent: false,
+                        compact: true,
+                        action: controller.openLoginItemsSettings
+                    )
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 13)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .modifier(TranslucentCardModifier(cornerRadius: 16, hovered: false))
+        }
+    }
+
+    // MARK: - Preparing View
+
+    private var preparingContent: some View {
+        VStack(spacing: 0) {
+            Spacer(minLength: 8)
+
+            FluidCountdownOrb(
+                mode: .preparing,
+                reduceMotion: reduceMotion,
+                reduceTransparency: reduceTransparency
+            )
+
+            Text(controller.targets.includesPointer
+                 ? "Release \(controller.shortcut.label) and any held pointer buttons to start cleaning."
+                 : "Release \(controller.shortcut.label) to start cleaning.")
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .padding(.top, 20)
+
+            Spacer(minLength: 14)
+
+            GlassPillButton(
+                title: "Cancel",
+                prominent: false,
                 action: controller.endFromWindow
             )
-        } else if !L.lockedFooterRect.isEmpty {
-            let caption: String = targets.includesKeyboard
-                ? "Keyboard, trackpad & mouse paused · Touch ID can still lock your Mac"
-                : "Trackpad & mouse paused · Keyboard stays active"
-            Text(caption)
-                .font(.system(size: 12, weight: .regular))
-                .foregroundStyle(P.textSecondary)
-                .opticalTextShadow(P)
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .frame(width: L.lockedFooterRect.width, height: L.lockedFooterRect.height)
-                .position(x: L.lockedFooterRect.midX, y: L.lockedFooterRect.midY)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    // MARK: - Non-Metal Fallback Chrome (only rendered when Metal pipeline is unavailable)
+    // MARK: - Locked Countdown View
 
-    @ViewBuilder
-    private func nonMetalChromeLayer(layout L: MacGlassLayout, palette P: MacGlassPalette) -> some View {
-        let cardFill = isDark ? Color.white.opacity(0.08) : Color(red: 0.06, green: 0.22, blue: 0.38, opacity: 0.07)
-        let cardStroke = isDark ? Color.white.opacity(0.24) : Color(red: 0.08, green: 0.28, blue: 0.48, opacity: 0.24)
-        let pillFill = isDark ? Color.white.opacity(0.11) : Color.white.opacity(0.75)
-
-        ForEach(Array([L.backButtonRect, L.settingsButtonRect, L.closeButtonRect].enumerated()), id: \.offset) { _, rect in
-            if !rect.isEmpty {
-                Circle()
-                    .fill(pillFill)
-                    .overlay(Circle().strokeBorder(cardStroke, lineWidth: 1))
-                    .frame(width: rect.width, height: rect.height)
-                    .position(x: rect.midX, y: rect.midY)
-            }
-        }
-
-        switch controller.display {
-        case .ready:
-            if controller.isShowingSettings && controller.canStart {
-                ForEach(Array([L.lockCardRect, L.shortcutCardRect, L.autoStartCardRect].enumerated()), id: \.offset) { _, rect in
-                    if !rect.isEmpty {
-                        RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            .fill(cardFill)
-                            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(cardStroke, lineWidth: 1))
-                            .frame(width: rect.width, height: rect.height)
-                            .position(x: rect.midX, y: rect.midY)
-                    }
-                }
-                ForEach(Array([L.shortcutWellRect, L.shortcutRecordRect, L.shortcutResetRect, L.loginSettingsPillRect].enumerated()), id: \.offset) { _, rect in
-                    if !rect.isEmpty {
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(pillFill)
-                            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(cardStroke, lineWidth: 1))
-                            .frame(width: rect.width, height: rect.height)
-                            .position(x: rect.midX, y: rect.midY)
-                    }
-                }
-                let swItems: [(CGRect, Bool)] = [
-                    (L.lockKeyboardSwitchRect, controller.targets.keyboard),
-                    (L.lockPointerSwitchRect, controller.targets.pointer),
-                    (L.autoStartSwitchRect, controller.isLaunchAtLoginEnabled)
-                ]
-                ForEach(Array(swItems.enumerated()), id: \.offset) { _, item in
-                    if !item.0.isEmpty {
-                        Capsule()
-                            .fill(item.1 ? Color(red: 0.08, green: 0.56, blue: 0.88) : cardFill)
-                            .overlay(Capsule().strokeBorder(cardStroke, lineWidth: 1))
-                            .frame(width: item.0.width, height: item.0.height)
-                            .position(x: item.0.midX, y: item.0.midY)
-                    }
-                }
-            } else if controller.notice?.showsPermissionControls == true {
-                RoundedRectangle(cornerRadius: 26, style: .continuous)
-                    .fill(cardFill)
-                    .overlay(RoundedRectangle(cornerRadius: 26, style: .continuous).strokeBorder(cardStroke, lineWidth: 1))
-                    .frame(width: L.permissionCardRect.width, height: L.permissionCardRect.height)
-                    .position(x: L.permissionCardRect.midX, y: L.permissionCardRect.midY)
-                ForEach(Array([L.permissionFinderPillRect, L.permissionCheckPillRect].enumerated()), id: \.offset) { _, rect in
-                    if !rect.isEmpty {
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(pillFill)
-                            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(cardStroke, lineWidth: 1))
-                            .frame(width: rect.width, height: rect.height)
-                            .position(x: rect.midX, y: rect.midY)
-                    }
-                }
-            } else {
-                RoundedRectangle(cornerRadius: 26, style: .continuous)
-                    .fill(cardFill)
-                    .overlay(RoundedRectangle(cornerRadius: 26, style: .continuous).strokeBorder(cardStroke, lineWidth: 1))
-                    .frame(width: L.lockSummaryRect.width, height: L.lockSummaryRect.height)
-                    .position(x: L.lockSummaryRect.midX, y: L.lockSummaryRect.midY)
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .fill(pillFill)
-                    .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(cardStroke, lineWidth: 1))
-                    .frame(width: L.durationPillRect.width, height: L.durationPillRect.height)
-                    .position(x: L.durationPillRect.midX, y: L.durationPillRect.midY)
-            }
-        case .preparing:
-            Circle()
-                .fill(cardFill)
-                .overlay(Circle().strokeBorder(cardStroke, lineWidth: 2))
-                .frame(width: L.dialOuterRadius * 2, height: L.dialOuterRadius * 2)
-                .position(x: L.dialCenter.x, y: L.dialCenter.y)
-        case let .locked(targets, _, seconds, holdProgress):
-            let q = min(1.0, max(0.0, Double(seconds) / max(1.0, targets.duration)))
-            let fillFrac = CGFloat(sphericalCapHeightFraction(q))
-            let urgent = seconds <= 10
-            ZStack {
-                Circle()
-                    .fill(cardFill)
-                Circle()
-                    .fill(urgent ? Color(red: 0.90, green: 0.36, blue: 0.16, opacity: 0.45)
-                                 : Color(red: 0.10, green: 0.54, blue: 0.90, opacity: 0.40))
-                    .mask(
-                        VStack(spacing: 0) {
-                            Color.clear.frame(height: L.dialInnerRadius * 2 * (1.0 - fillFrac))
-                            Color.white
-                        }
-                    )
-                    .frame(width: L.dialInnerRadius * 2, height: L.dialInnerRadius * 2)
-                Circle()
-                    .strokeBorder(cardStroke, lineWidth: 2)
-            }
-            .frame(width: L.dialOuterRadius * 2, height: L.dialOuterRadius * 2)
-            .position(x: L.dialCenter.x, y: L.dialCenter.y)
-
-            if !L.holdBarRect.isEmpty {
-                ZStack(alignment: .leading) {
-                    Capsule().fill(cardFill)
-                    Capsule()
-                        .fill(Color(red: 0.12, green: 0.62, blue: 0.96))
-                        .frame(width: max(0, L.holdBarRect.width * CGFloat(min(1, max(0, holdProgress)))))
-                }
-                .overlay(Capsule().strokeBorder(cardStroke, lineWidth: 1))
-                .frame(width: L.holdBarRect.width, height: L.holdBarRect.height)
-                .position(x: L.holdBarRect.midX, y: L.holdBarRect.midY)
-            }
-        }
-    }
-
-    // MARK: - Reusable Crystal Components
-
-    private func liquidMicroBubblesCanvas(layout L: MacGlassLayout, q: Double, time: TimeInterval) -> some View {
-        let cx = L.dialCenter.x
-        let cy = L.dialCenter.y
-        let r = L.dialInnerRadius
-        let z = sphericalCapHeightFraction(q)
-        let y0 = cy + r - 2.0 * r * CGFloat(z)
-        let liqH = max(0, (cy + r) - y0)
-
-        return Canvas { ctx, _ in
-            guard liqH > 14 else { return }
-            let seeds: [(CGFloat, CGFloat, CGFloat, CGFloat)] = [
-                (-0.56, 0.14, 2.3, 0.23), (-0.34, 0.62, 1.8, 0.31), (-0.12, 0.38, 2.7, 0.19),
-                ( 0.16, 0.80, 1.9, 0.27), ( 0.42, 0.26, 2.4, 0.22), ( 0.58, 0.55, 1.6, 0.35),
-                (-0.46, 0.85, 1.5, 0.29), ( 0.04, 0.10, 2.1, 0.25), ( 0.28, 0.48, 1.7, 0.33),
-                (-0.22, 0.72, 2.2, 0.21)
-            ]
-            for (idx, s) in seeds.enumerated() {
-                let rawPhase = Double(s.1) + time * Double(s.3) * 0.40
-                let cyc = rawPhase - floor(rawPhase)
-                let by = (cy + r - 6) - CGFloat(cyc) * max(4, liqH - 12)
-                let bx = cx + s.0 * r * 0.82 + sin(CGFloat(time) * 1.4 + CGFloat(idx) * 1.7) * 2.5
-                let dx = bx - cx
-                let dy = by - cy
-                if dx * dx + dy * dy > (r - 8) * (r - 8) || by < y0 + 5 { continue }
-                let fade = min(1.0, min(cyc * 5.0, (1.0 - cyc) * 4.0))
-                let br = s.2
-                ctx.fill(
-                    Path(ellipseIn: CGRect(x: bx - br, y: by - br, width: br * 2, height: br * 2)),
-                    with: .color(.white.opacity(0.32 * fade))
-                )
-                let hr = max(0.6, br * 0.34)
-                ctx.fill(
-                    Path(ellipseIn: CGRect(x: bx - br * 0.28 - hr, y: by - br * 0.28 - hr, width: hr * 2, height: hr * 2)),
-                    with: .color(.white.opacity(0.90 * fade))
-                )
-            }
-        }
-    }
-
-    private func primaryJellyButton(title: String, rect: CGRect, enabled: Bool,
-                                    palette P: MacGlassPalette, action: @escaping () -> Void) -> some View {
-        let travel: CGFloat = (enabled && pressed == .primaryCta) ? 1.3 : 0.0
-        return glassControl(id: .primaryCta, rect: rect, disabled: !enabled, action: action) {
-            ZStack {
-                if needsSolidControls {
-                    Capsule()
-                        .fill(enabled
-                              ? Color(red: 0.030, green: 0.195, blue: 0.505)
-                              : (isDark ? Color(white: 0.22) : Color(white: 0.85)))
-                        .overlay(Capsule().strokeBorder(Color.white.opacity(0.35), lineWidth: 1))
-                }
-                Text(title)
-                    .font(.system(size: 15.5, weight: .semibold))
-                    .foregroundStyle(enabled ? Color.white : P.textMuted)
-                    .shadow(color: Color(red: 0.02, green: 0.09, blue: 0.22, opacity: enabled ? 0.45 : 0.0),
-                            radius: 2, x: 0, y: 1)
-            }
-            .offset(y: travel)
-        }
-    }
-
-    private func crystalToggleHitTarget(id: ControlID, rect: CGRect, isOn: Bool,
-                                        label: String, action: @escaping () -> Void) -> some View {
-        let knobR = (rect.height - 6) * 0.5
-        let minX = knobR + 3
-        let maxX = rect.width - knobR - 3
-        let knobX = isOn ? maxX : minX
-
-        return glassControl(id: id, rect: rect, action: action) {
-            ZStack(alignment: .leading) {
-                Color.clear
-                crystalWaterDropKnob(radius: knobR, onDark: isDark, luminous: isOn)
-                    .position(x: knobX, y: rect.height * 0.5)
-                    .animation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.82), value: isOn)
-            }
-            .frame(width: rect.width, height: rect.height)
-        }
-        .accessibilityLabel(label)
-        .accessibilityValue(isOn ? "On" : "Off")
-    }
-
-    private func crystalWaterDropKnob(radius r: CGFloat, onDark: Bool, luminous: Bool) -> some View {
-        ZStack {
-            Circle()
-                .fill(Color.black.opacity(onDark ? 0.44 : 0.22))
-                .frame(width: r * 2, height: r * 2)
-                .blur(radius: 2.2)
-                .offset(x: 1.2, y: 2.2)
-
-            Circle()
-                .fill(
-                    RadialGradient(
-                        colors: [
-                            Color.white.opacity(luminous ? 0.96 : (onDark ? 0.82 : 0.92)),
-                            Color(red: 0.80, green: 0.97, blue: 1.0).opacity(luminous ? 0.62 : 0.48),
-                            Color(red: 0.46, green: 0.88, blue: 1.0).opacity(luminous ? 0.42 : 0.30)
-                        ],
-                        center: UnitPoint(x: 0.34, y: 0.28),
-                        startRadius: 0.5,
-                        endRadius: r * 1.15
-                    )
-                )
-                .frame(width: r * 2, height: r * 2)
-
-            Circle()
-                .strokeBorder(
-                    LinearGradient(
-                        colors: [.white.opacity(0.95), Color(red: 0.56, green: 0.95, blue: 1.0).opacity(0.75)],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    ),
-                    lineWidth: 1.15
-                )
-                .frame(width: r * 2, height: r * 2)
-
-            Ellipse()
-                .fill(Color.white.opacity(0.90))
-                .frame(width: r * 0.66, height: r * 0.38)
-                .offset(x: -r * 0.24, y: -r * 0.32)
-        }
-    }
-
-    private func glassKeycapRow(parts: [String], palette P: MacGlassPalette, glowing: Bool) -> some View {
-        HStack(spacing: 5) {
-            ForEach(Array(parts.enumerated()), id: \.offset) { _, part in
-                Text(part)
-                    .font(.system(size: 11.5, weight: .semibold, design: .rounded))
-                    .foregroundStyle(P.textPrimary)
-                    .opticalTextShadow(P)
-                    .padding(.horizontal, part.count > 1 ? 8 : 7)
-                    .frame(minWidth: 24, minHeight: 22)
-                    .background(
-                        RoundedRectangle(cornerRadius: 6.5, style: .continuous)
-                            .fill(isDark ? Color.white.opacity(glowing ? 0.16 : 0.08)
-                                         : Color.white.opacity(glowing ? 0.45 : 0.28))
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 6.5, style: .continuous)
-                            .strokeBorder(
-                                LinearGradient(
-                                    colors: [
-                                        .white.opacity(isDark ? 0.52 : 0.86),
-                                        (glowing ? P.accentIcon : Color.white).opacity(isDark ? 0.26 : 0.36)
-                                    ],
-                                    startPoint: .topLeading,
-                                    endPoint: .bottomTrailing
-                                ),
-                                lineWidth: 1
-                            )
-                    )
-            }
-        }
-    }
-
-    private func glassControl<Content: View>(
-        id: ControlID,
-        rect: CGRect,
-        disabled: Bool = false,
-        action: @escaping () -> Void,
-        @ViewBuilder content: () -> Content
+    private func lockedContent(
+        targets: LockTargets,
+        shortcut: CleaningShortcut,
+        seconds: Int,
+        deadline: TimeInterval,
+        holdProgress: Double
     ) -> some View {
-        Button(action: action) {
-            content()
-                .frame(width: rect.width, height: rect.height)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(LiquidGlassPressStyle { isPressed in
-            if isPressed && !disabled {
-                pressed = id
-            } else if pressed == id {
-                pressed = nil
+        let isHolding = holdProgress > 0.005
+        let subtitle: String = {
+            switch (targets.includesKeyboard, targets.includesPointer) {
+            case (true, true): return "Keyboard & Pointer"
+            case (true, false): return "Keyboard Locked"
+            case (false, true): return "Pointer Locked"
+            case (false, false): return "Locked"
             }
-        })
-        .disabled(disabled)
-        .onHover { inside in
-            if inside && !disabled {
-                hovered = id
-            } else if hovered == id {
-                hovered = nil
+        }()
+
+        return VStack(spacing: 0) {
+            if let tbWarning = controller.touchBarNotice {
+                HStack(spacing: 5) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 11, weight: .semibold))
+                    Text(tbWarning)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+                .foregroundStyle(Color.orange)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(Capsule().fill(Color.orange.opacity(isDark ? 0.16 : 0.12)))
+                .padding(.bottom, 8)
             }
-        }
-        .frame(width: rect.width, height: rect.height)
-        .position(x: rect.midX, y: rect.midY)
-    }
 
-    // MARK: - Build Metal Uniforms Matching Current UI Layout & Interaction States
+            Spacer(minLength: 4)
 
-    private func buildUniforms(layout L: MacGlassLayout) -> LiquidGlassUniforms {
-        var u = LiquidGlassUniforms()
-        u.windowMetrics = SIMD4(Float(L.size.width), Float(L.size.height), 2.0, 0.0)
-        u.slabRect = LiquidGlassUniforms.rectVec(L.slabRect)
-        u.slabParams = SIMD4(Float(L.slabRadius), Float(L.slabThickness), isDark ? 1.0 : 0.0, 0.0)
+            FluidCountdownOrb(
+                mode: .locked(
+                    seconds: seconds,
+                    deadline: deadline,
+                    duration: targets.duration,
+                    subtitle: subtitle
+                ),
+                reduceMotion: reduceMotion,
+                reduceTransparency: reduceTransparency
+            )
+            .accessibilityLabel("\(seconds) seconds remaining")
 
-        func setRound(_ rect: CGRect, id: ControlID) -> SIMD4<Float> {
-            guard rect.width > 2 && rect.height > 2 else { return .zero }
-            let bits = (hovered == id ? 1 : 0) | (pressed == id ? 2 : 0)
-            return SIMD4(Float(rect.midX), Float(rect.midY), Float(min(rect.width, rect.height) * 0.5), Float(bits))
-        }
-        u.roundBtns = (
-            setRound(L.backButtonRect, id: .back),
-            setRound(L.settingsButtonRect, id: .settings),
-            setRound(L.closeButtonRect, id: .close)
-        )
+            Spacer(minLength: 14)
 
-        func metaVec(radius: Float, id: ControlID?, accent: Bool = false) -> SIMD4<Float> {
-            let h: Float = (id != nil && hovered == id) ? 1.0 : 0.0
-            let p: Float = (id != nil && pressed == id) ? 1.0 : 0.0
-            return SIMD4(radius, h, p, accent ? 1.0 : 0.0)
-        }
+            // Hold-to-unlock prompt + smooth progress track
+            VStack(spacing: 8) {
+                Group {
+                    if isHolding {
+                        Text("Keep holding \(shortcut.label)…")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(.primary)
+                    } else {
+                        HStack(spacing: 8) {
+                            Text("Hold 2s to unlock")
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(.secondary)
+                            GlassKeycapRow(parts: shortcutParts(for: shortcut), glowing: false)
+                                .accessibilityLabel(shortcut.spokenLabel)
+                        }
+                    }
+                }
+                .frame(height: 22)
 
-        switch controller.display {
-        case .ready:
-            if controller.isShowingSettings && controller.canStart {
-                u.glassCards = (
-                    LiquidGlassUniforms.rectVec(L.lockCardRect),
-                    LiquidGlassUniforms.rectVec(L.shortcutCardRect),
-                    LiquidGlassUniforms.rectVec(L.autoStartCardRect),
-                    .zero
+                HoldProgressBar(progress: holdProgress, isDark: isDark, reduceMotion: reduceMotion)
+                    .frame(width: 220, height: 5)
+            }
+
+            if targets.allowsPointerUnlock {
+                GlassPillButton(
+                    title: "End Cleaning",
+                    prominent: false,
+                    action: controller.endFromWindow
                 )
-                u.glassCardMeta = (
-                    metaVec(radius: 16, id: nil),
-                    metaVec(radius: 16, id: nil),
-                    metaVec(radius: 16, id: nil),
-                    .zero
-                )
-                let rec = controller.isRecordingShortcut
-                let canReset = controller.canResetShortcut && !rec
-                u.extraPills = (
-                    LiquidGlassUniforms.rectVec(L.shortcutWellRect),
-                    LiquidGlassUniforms.rectVec(L.shortcutRecordRect),
-                    LiquidGlassUniforms.rectVec(L.shortcutResetRect),
-                    LiquidGlassUniforms.rectVec(L.loginSettingsPillRect),
-                    .zero,
-                    .zero
-                )
-                u.extraPillMeta = (
-                    SIMD4(10, (hovered == .shortcutWell || rec) ? 1 : 0, pressed == .shortcutWell ? 1 : 0, rec ? 1 : 0),
-                    SIMD4(10, (hovered == .shortcutChange || rec) ? 1 : 0, pressed == .shortcutChange ? 1 : 0, rec ? 1 : 0),
-                    SIMD4(10, (canReset && hovered == .shortcutReset) ? 1 : 0, (canReset && pressed == .shortcutReset) ? 1 : 0, 0),
-                    metaVec(radius: 8, id: .loginSettings),
-                    .zero,
-                    .zero
-                )
-                u.switches = (
-                    LiquidGlassUniforms.rectVec(L.lockKeyboardSwitchRect),
-                    LiquidGlassUniforms.rectVec(L.lockPointerSwitchRect),
-                    LiquidGlassUniforms.rectVec(L.autoStartSwitchRect)
-                )
-                u.switchMeta = (
-                    SIMD4(controller.targets.keyboard ? 1 : 0, controller.targets.keyboard ? 1 : 0, hovered == .kbSwitch ? 1 : 0, 0),
-                    SIMD4(controller.targets.pointer ? 1 : 0, controller.targets.pointer ? 1 : 0, hovered == .ptrSwitch ? 1 : 0, 0),
-                    SIMD4(controller.isLaunchAtLoginEnabled ? 1 : 0, controller.isLaunchAtLoginEnabled ? 1 : 0, hovered == .autoStartSwitch ? 1 : 0, 0)
-                )
-            } else if controller.notice?.showsPermissionControls == true {
-                u.glassCards = (LiquidGlassUniforms.rectVec(L.permissionCardRect), .zero, .zero, .zero)
-                u.glassCardMeta = (metaVec(radius: 26, id: nil, accent: true), .zero, .zero, .zero)
-                u.extraPills = (
-                    LiquidGlassUniforms.rectVec(L.permissionFinderPillRect),
-                    LiquidGlassUniforms.rectVec(L.permissionCheckPillRect),
-                    .zero, .zero, .zero, .zero
-                )
-                u.extraPillMeta = (
-                    metaVec(radius: 10, id: .permissionFinder),
-                    metaVec(radius: 10, id: .permissionCheck),
-                    .zero, .zero, .zero, .zero
-                )
-                u.ctaRect = LiquidGlassUniforms.rectVec(L.primaryActionRect)
-                u.ctaState = SIMD4(1, hovered == .primaryCta ? 1 : 0, pressed == .primaryCta ? 1 : 0, reduceMotion ? 1 : 0)
+                .padding(.top, 16)
             } else {
-                let cardTravel: CGFloat = (pressed == .summaryCard) ? 1.2 : 0.0
-                let durRect = L.durationPillRect.offsetBy(dx: 0, dy: cardTravel)
-                u.glassCards = (LiquidGlassUniforms.rectVec(L.lockSummaryRect), .zero, .zero, .zero)
-                u.glassCardMeta = (metaVec(radius: 26, id: .summaryCard, accent: true), .zero, .zero, .zero)
-                u.extraPills = (LiquidGlassUniforms.rectVec(durRect), .zero, .zero, .zero, .zero, .zero)
-                u.extraPillMeta = (metaVec(radius: 11, id: nil), .zero, .zero, .zero, .zero, .zero)
-                u.ctaRect = LiquidGlassUniforms.rectVec(L.primaryActionRect)
-                u.ctaState = SIMD4(
-                    controller.canStart ? 1 : 0,
-                    hovered == .primaryCta ? 1 : 0,
-                    pressed == .primaryCta ? 1 : 0,
-                    reduceMotion ? 1 : 0
-                )
+                let caption: String = targets.includesKeyboard
+                    ? "Keyboard, trackpad & mouse paused · Touch ID can still lock your Mac"
+                    : "Trackpad & mouse paused · Keyboard stays active"
+                Text(caption)
+                    .font(.system(size: 11.5, weight: .regular))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .padding(.top, 16)
             }
-
-        case .preparing:
-            let y0 = L.dialCenter.y - L.dialInnerRadius
-            u.orbGeom = SIMD4(Float(L.dialCenter.x), Float(L.dialCenter.y), Float(L.dialOuterRadius), Float(L.dialInnerRadius))
-            u.orbState = SIMD4(Float(y0), 1.0, 0.0, 0.0)
-            u.ctaRect = LiquidGlassUniforms.rectVec(L.lockedActionRect)
-            u.ctaState = SIMD4(1, hovered == .primaryCta ? 1 : 0, pressed == .primaryCta ? 1 : 0, reduceMotion ? 1 : 0)
-
-        case let .locked(targets, _, seconds, holdProgress):
-            let q = min(1.0, max(0.0, Double(seconds) / max(1.0, targets.duration)))
-            let z = sphericalCapHeightFraction(q)
-            let y0 = L.dialCenter.y + L.dialInnerRadius - 2.0 * L.dialInnerRadius * CGFloat(z)
-            let urgencyTarget: Float = (seconds <= 10) ? 1.0 : 0.0
-            u.orbGeom = SIMD4(Float(L.dialCenter.x), Float(L.dialCenter.y), Float(L.dialOuterRadius), Float(L.dialInnerRadius))
-            u.orbState = SIMD4(Float(y0), Float(q), urgencyTarget, Float(min(1.0, max(0.0, holdProgress))))
-            u.holdRect = LiquidGlassUniforms.rectVec(L.holdBarRect)
-            u.ctaRect = LiquidGlassUniforms.rectVec(L.lockedActionRect)
-            u.ctaState = SIMD4(1, hovered == .primaryCta ? 1 : 0, pressed == .primaryCta ? 1 : 0, reduceMotion ? 1 : 0)
         }
-
-        return u
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private func shortcutParts(for shortcut: CleaningShortcut) -> [String] {
@@ -1223,22 +759,498 @@ struct CleaningView: View {
     }
 }
 
-private struct LiquidGlassPressStyle: ButtonStyle {
-    let onPressedChange: (Bool) -> Void
+// MARK: - Fluid Native Liquid Glass Countdown Orb
 
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .onChange(of: configuration.isPressed) { isPressed in
-                onPressedChange(isPressed)
+private struct FluidCountdownOrb: View {
+    enum Mode {
+        case preparing
+        case locked(seconds: Int, deadline: TimeInterval, duration: TimeInterval, subtitle: String)
+    }
+
+    let mode: Mode
+    let reduceMotion: Bool
+    let reduceTransparency: Bool
+
+    @Environment(\.colorScheme) private var colorScheme
+    private var isDark: Bool { colorScheme == .dark }
+    private let diameter: CGFloat = 224
+
+    var body: some View {
+        TimelineView(.animation(paused: reduceMotion)) { timeline in
+            let t = timeline.date.timeIntervalSinceReferenceDate
+            orbBody(at: t)
+        }
+        .frame(width: diameter, height: diameter)
+    }
+
+    @ViewBuilder
+    private func orbBody(at time: TimeInterval) -> some View {
+        switch mode {
+        case .preparing:
+            let pulse = reduceMotion ? 0.5 : (0.5 + 0.5 * sin(time * 2.4))
+            ZStack {
+                orbGlassSurface(urgency: 0, time: time, breathing: 0.14 + 0.08 * pulse)
+
+                Circle()
+                    .stroke(Color.primary.opacity(isDark ? 0.10 : 0.08), lineWidth: 4.5)
+                    .padding(7)
+
+                Circle()
+                    .stroke(
+                        AngularGradient(
+                            colors: [
+                                Color.cyan.opacity(0.65),
+                                Color.blue.opacity(0.35),
+                                Color.cyan.opacity(0.65)
+                            ],
+                            center: .center
+                        ),
+                        lineWidth: 4.5
+                    )
+                    .padding(7)
+                    .opacity(0.45 + 0.35 * pulse)
+
+                VStack(spacing: 4) {
+                    Text("Release Keys")
+                        .font(.system(size: 22, weight: .semibold, design: .rounded))
+                        .foregroundStyle(.primary)
+                    Text("Preparing lock…")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.secondary)
+                }
             }
+
+        case let .locked(seconds, deadline, duration, subtitle):
+            let liveRemaining = reduceMotion
+                ? Double(seconds)
+                : max(0, deadline - ProcessInfo.processInfo.systemUptime)
+            let fraction = min(1.0, max(0.0, liveRemaining / max(1.0, duration)))
+            // Smooth urgency ramp between 10.5s and 9.0s (no jarring instant color flash)
+            let urgency = min(1.0, max(0.0, (10.5 - liveRemaining) / 1.5))
+            let digitsText = String(format: "%d:%02d", seconds / 60, seconds % 60)
+
+            let primaryAccent = blendColor(
+                from: (0.14, 0.78, 0.98),
+                to: (1.00, 0.62, 0.18),
+                t: urgency
+            )
+            let secondaryAccent = blendColor(
+                from: (0.16, 0.48, 0.98),
+                to: (0.96, 0.30, 0.36),
+                t: urgency
+            )
+
+            ZStack {
+                orbGlassSurface(urgency: urgency, time: time, breathing: 0.16)
+
+                // Recessed hairline track
+                Circle()
+                    .stroke(Color.primary.opacity(isDark ? 0.11 : 0.08), lineWidth: 5)
+                    .padding(7)
+
+                // Soft luminous halo behind active progress arc
+                Circle()
+                    .trim(from: 0, to: fraction)
+                    .stroke(
+                        LinearGradient(
+                            colors: [primaryAccent, secondaryAccent],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                        style: StrokeStyle(lineWidth: 9, lineCap: .round)
+                    )
+                    .rotationEffect(.degrees(-90))
+                    .padding(7)
+                    .blur(radius: 7)
+                    .opacity(isDark ? 0.38 : 0.24)
+
+                // Crisp continuous 60/120Hz progress ring
+                Circle()
+                    .trim(from: 0, to: fraction)
+                    .stroke(
+                        LinearGradient(
+                            colors: [primaryAccent, secondaryAccent],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                        style: StrokeStyle(lineWidth: 5, lineCap: .round)
+                    )
+                    .rotationEffect(.degrees(-90))
+                    .padding(7)
+
+                // Smooth leading-edge luminous droplet bead
+                if fraction > 0.008 && fraction < 0.998 {
+                    let ringRadius = (diameter - 14) * 0.5
+                    let angle = (fraction * 2.0 * .pi) - (.pi * 0.5)
+                    Circle()
+                        .fill(Color.white)
+                        .frame(width: 6.5, height: 6.5)
+                        .shadow(color: primaryAccent.opacity(0.85), radius: 5)
+                        .offset(
+                            x: cos(angle) * ringRadius,
+                            y: sin(angle) * ringRadius
+                        )
+                }
+
+                // Rock-steady monospaced rolling countdown digits (never flickers or shifts!)
+                VStack(spacing: 4) {
+                    countdownLabel(digitsText: digitsText, seconds: seconds)
+
+                    Text(subtitle)
+                        .font(.system(size: 11.5, weight: .medium, design: .rounded))
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func countdownLabel(digitsText: String, seconds: Int) -> some View {
+        let base = Text(digitsText)
+            .font(.system(size: 56, weight: .light, design: .rounded).monospacedDigit())
+            .foregroundStyle(.primary)
+            .lineLimit(1)
+            .minimumScaleFactor(0.75)
+
+        if #available(macOS 14.0, *) {
+            base
+                .contentTransition(.numericText(countsDown: true))
+                .animation(reduceMotion ? nil : .smooth(duration: 0.28), value: seconds)
+        } else {
+            base
+        }
+    }
+
+    @ViewBuilder
+    private func orbGlassSurface(urgency: Double, time: TimeInterval, breathing: Double) -> some View {
+        let driftAngle = reduceMotion ? 0.0 : time * 0.42
+        let glow1 = blendColor(from: (0.20, 0.82, 1.00), to: (1.00, 0.68, 0.24), t: urgency)
+        let glow2 = blendColor(from: (0.26, 0.46, 1.00), to: (0.98, 0.34, 0.40), t: urgency)
+
+        let ambientLayer = ZStack {
+            Circle()
+                .fill(glow1.opacity(breathing * (isDark ? 1.15 : 0.85)))
+                .frame(width: diameter * 0.72, height: diameter * 0.72)
+                .offset(
+                    x: cos(driftAngle) * 26,
+                    y: sin(driftAngle) * 24 - 10
+                )
+                .blur(radius: 38)
+
+            Circle()
+                .fill(glow2.opacity(breathing * (isDark ? 0.95 : 0.65)))
+                .frame(width: diameter * 0.64, height: diameter * 0.64)
+                .offset(
+                    x: -cos(driftAngle * 0.85) * 24,
+                    y: -sin(driftAngle * 0.85) * 22 + 16
+                )
+                .blur(radius: 42)
+        }
+        .clipShape(Circle())
+
+#if compiler(>=6.2)
+        if #available(macOS 26.0, *), !reduceTransparency {
+            ambientLayer
+                .frame(width: diameter, height: diameter)
+                .glassEffect(.clear, in: .circle)
+        } else {
+            fallbackOrbSurface(ambientLayer: ambientLayer)
+        }
+#else
+        fallbackOrbSurface(ambientLayer: ambientLayer)
+#endif
+    }
+
+    @ViewBuilder
+    private func fallbackOrbSurface<Content: View>(ambientLayer: Content) -> some View {
+        ZStack {
+            Circle()
+                .fill(reduceTransparency
+                      ? AnyShapeStyle(Color(nsColor: .controlBackgroundColor))
+                      : AnyShapeStyle(.ultraThinMaterial))
+            ambientLayer
+            Circle()
+                .strokeBorder(
+                    LinearGradient(
+                        colors: [
+                            Color.white.opacity(isDark ? 0.32 : 0.75),
+                            Color.white.opacity(isDark ? 0.08 : 0.20)
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: 1
+                )
+        }
+    }
+
+    private func blendColor(
+        from a: (Double, Double, Double),
+        to b: (Double, Double, Double),
+        t: Double
+    ) -> Color {
+        let clamped = min(1, max(0, t))
+        return Color(
+            red: a.0 + (b.0 - a.0) * clamped,
+            green: a.1 + (b.1 - a.1) * clamped,
+            blue: a.2 + (b.2 - a.2) * clamped
+        )
     }
 }
 
-private extension View {
-    func opticalTextShadow(_ palette: MacGlassPalette) -> some View {
-        self.shadow(color: palette.textBackplateShadow, radius: palette.isDark ? 3.0 : 2.2, x: 0, y: palette.isDark ? 1.0 : 0.5)
+// MARK: - Reusable Native Liquid Glass Controls
+
+private struct HoldProgressBar: View {
+    let progress: Double
+    let isDark: Bool
+    let reduceMotion: Bool
+
+    var body: some View {
+        GeometryReader { geo in
+            let clamped = min(1, max(0, progress))
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(Color.primary.opacity(isDark ? 0.12 : 0.09))
+
+                if clamped > 0.002 {
+                    Capsule()
+                        .fill(
+                            LinearGradient(
+                                colors: [Color.mint, Color.cyan],
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            )
+                        )
+                        .frame(width: max(geo.size.height, geo.size.width * clamped))
+                        .animation(reduceMotion ? nil : .linear(duration: 0.06), value: clamped)
+                }
+            }
+        }
     }
 }
+
+private struct TranslucentCardModifier: ViewModifier {
+    let cornerRadius: CGFloat
+    let hovered: Bool
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    func body(content: Content) -> some View {
+        let isDark = colorScheme == .dark
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+
+        if reduceTransparency {
+            content
+                .background(shape.fill(Color(nsColor: .controlBackgroundColor)))
+                .overlay(shape.strokeBorder(Color.primary.opacity(0.16), lineWidth: 1))
+        } else {
+            let fillOpacity: Double = isDark
+                ? (hovered ? 0.11 : 0.065)
+                : (hovered ? 0.38 : 0.24)
+            content
+                .background(shape.fill(Color.white.opacity(fillOpacity)))
+                .overlay(
+                    shape.strokeBorder(
+                        LinearGradient(
+                            colors: [
+                                Color.white.opacity(isDark ? (hovered ? 0.28 : 0.20) : (hovered ? 0.78 : 0.62)),
+                                Color.white.opacity(isDark ? 0.05 : 0.18)
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                        lineWidth: 0.75
+                    )
+                )
+        }
+    }
+}
+
+private struct GlassCircleIconButton: View {
+    let systemName: String
+    let accessibilityLabel: String
+    var disabled: Bool = false
+    let action: () -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @State private var hovered = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: systemName)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(disabled ? AnyShapeStyle(.tertiary) : AnyShapeStyle(.primary))
+                .frame(width: 30, height: 30)
+                .contentShape(Circle())
+                .modifier(InteractiveGlassCircleModifier(hovered: hovered && !disabled))
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .onHover { hovered = $0 }
+        .accessibilityLabel(accessibilityLabel)
+    }
+}
+
+private struct InteractiveGlassCircleModifier: ViewModifier {
+    let hovered: Bool
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    func body(content: Content) -> some View {
+#if compiler(>=6.2)
+        if #available(macOS 26.0, *), !reduceTransparency {
+            content
+                .glassEffect(.regular.interactive(), in: .circle)
+        } else {
+            fallbackBody(content)
+        }
+#else
+        fallbackBody(content)
+#endif
+    }
+
+    @ViewBuilder
+    private func fallbackBody(_ content: Content) -> some View {
+        let isDark = colorScheme == .dark
+        content
+            .background(
+                Circle()
+                    .fill(reduceTransparency
+                          ? Color(nsColor: .controlBackgroundColor)
+                          : Color.primary.opacity(hovered ? (isDark ? 0.16 : 0.12) : (isDark ? 0.08 : 0.06)))
+            )
+            .overlay(
+                Circle()
+                    .strokeBorder(Color.primary.opacity(isDark ? 0.16 : 0.12), lineWidth: 0.75)
+            )
+    }
+}
+
+private struct GlassPillButton: View {
+    let title: String
+    let prominent: Bool
+    var compact: Bool = false
+    var disabled: Bool = false
+    let action: () -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @State private var hovered = false
+
+    var body: some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: compact ? 12.5 : 14, weight: .semibold, design: .rounded))
+                .foregroundStyle(labelStyle)
+                .padding(.horizontal, compact ? 13 : 22)
+                .frame(height: compact ? 30 : 42)
+                .contentShape(Capsule())
+                .modifier(InteractiveGlassPillModifier(
+                    prominent: prominent,
+                    hovered: hovered && !disabled,
+                    disabled: disabled
+                ))
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .onHover { hovered = $0 }
+    }
+
+    private var labelStyle: AnyShapeStyle {
+        if disabled { return AnyShapeStyle(.tertiary) }
+        if prominent { return AnyShapeStyle(Color.white) }
+        return AnyShapeStyle(.primary)
+    }
+}
+
+private struct InteractiveGlassPillModifier: ViewModifier {
+    let prominent: Bool
+    let hovered: Bool
+    let disabled: Bool
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    func body(content: Content) -> some View {
+#if compiler(>=6.2)
+        if #available(macOS 26.0, *), !reduceTransparency {
+            if prominent && !disabled {
+                content
+                    .glassEffect(.regular.tint(Color.accentColor).interactive(), in: .capsule)
+            } else {
+                content
+                    .glassEffect(.regular.interactive(), in: .capsule)
+            }
+        } else {
+            fallbackBody(content)
+        }
+#else
+        fallbackBody(content)
+#endif
+    }
+
+    @ViewBuilder
+    private func fallbackBody(_ content: Content) -> some View {
+        let isDark = colorScheme == .dark
+        let fill: Color = {
+            if prominent && !disabled {
+                return hovered ? Color.accentColor.opacity(0.92) : Color.accentColor
+            }
+            if reduceTransparency {
+                return Color(nsColor: .controlBackgroundColor)
+            }
+            return Color.primary.opacity(hovered ? (isDark ? 0.16 : 0.12) : (isDark ? 0.09 : 0.06))
+        }()
+        content
+            .background(Capsule().fill(fill))
+            .overlay(
+                Capsule()
+                    .strokeBorder(
+                        prominent ? Color.white.opacity(0.28) : Color.primary.opacity(isDark ? 0.16 : 0.12),
+                        lineWidth: 0.75
+                    )
+            )
+    }
+}
+
+private struct GlassKeycapRow: View {
+    let parts: [String]
+    let glowing: Bool
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        let isDark = colorScheme == .dark
+        HStack(spacing: 4) {
+            ForEach(Array(parts.enumerated()), id: \.offset) { _, part in
+                Text(part)
+                    .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                    .foregroundStyle(glowing ? Color.accentColor : Color.primary)
+                    .padding(.horizontal, part.count > 1 ? 7 : 6)
+                    .frame(minWidth: 22, minHeight: 20)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(glowing
+                                  ? Color.accentColor.opacity(isDark ? 0.22 : 0.14)
+                                  : Color.primary.opacity(isDark ? 0.10 : 0.065))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .strokeBorder(
+                                glowing
+                                    ? Color.accentColor.opacity(0.45)
+                                    : Color.primary.opacity(isDark ? 0.16 : 0.12),
+                                lineWidth: 0.75
+                            )
+                    )
+            }
+        }
+    }
+}
+
+// MARK: - Local Shortcut Recorder Monitor
 
 private struct ShortcutRecorderMonitor: NSViewRepresentable {
     @ObservedObject var controller: SessionController

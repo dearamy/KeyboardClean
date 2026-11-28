@@ -211,51 +211,21 @@ final class CleaningSessionTests: XCTestCase {
         XCTAssertTrue(filter.isFinished(at: 164.3))
     }
 
-    func testSphericalCapVolumeAndMacGlassLayout() {
-        XCTAssertEqual(sphericalCapHeightFraction(0.0), 0.0, accuracy: 1e-6)
-        XCTAssertEqual(sphericalCapHeightFraction(0.5), 0.5, accuracy: 1e-6)
-        XCTAssertEqual(sphericalCapHeightFraction(1.0), 1.0, accuracy: 1e-6)
-        for step in 1..<20 {
-            let q = Double(step) / 20.0
-            let z = sphericalCapHeightFraction(q)
-            let reconstructed = z * z * (3.0 - 2.0 * z)
-            XCTAssertEqual(reconstructed, q, accuracy: 1e-5)
-        }
+    func testContinuousRemainingTimeAndFraction() {
+        let session = CleaningSession(startedAt: 100, targets: .both)
+        XCTAssertEqual(session.deadline, 160, accuracy: 1e-6)
+        XCTAssertEqual(session.remainingTime(at: 100), 60, accuracy: 1e-6)
+        XCTAssertEqual(session.remainingFraction(at: 100), 1.0, accuracy: 1e-6)
 
-        // Exact 16-byte aligned MSL uniform stride (38 x float4 = 608 bytes)
-        XCTAssertEqual(MemoryLayout<LiquidGlassUniforms>.stride, 608)
-        XCTAssertEqual(MemoryLayout<LiquidGlassUniforms>.alignment, 16)
+        XCTAssertEqual(session.remainingTime(at: 100.5), 59.5, accuracy: 1e-6)
+        XCTAssertEqual(session.remainingFraction(at: 100.5), 59.5 / 60.0, accuracy: 1e-6)
+        XCTAssertEqual(session.secondsRemaining(at: 100.5), 60)
 
-        let bounds = CGRect(origin: .zero, size: MacGlassLayout.nominalSize)
+        XCTAssertEqual(session.remainingTime(at: 130), 30, accuracy: 1e-6)
+        XCTAssertEqual(session.remainingFraction(at: 130), 0.5, accuracy: 1e-6)
 
-        let ready = MacGlassLayout.compute(mode: .readyMain(showsPermissionControls: false))
-        XCTAssertTrue(bounds.contains(ready.slabRect))
-        XCTAssertFalse(ready.lockSummaryRect.isEmpty)
-        XCTAssertFalse(ready.primaryActionRect.isEmpty)
-        XCTAssertFalse(ready.settingsButtonRect.isEmpty)
-        XCTAssertFalse(ready.closeButtonRect.isEmpty)
-        XCTAssertFalse(ready.lockSummaryRect.intersects(ready.primaryActionRect))
-        XCTAssertFalse(ready.settingsButtonRect.intersects(ready.closeButtonRect))
-
-        let settings = MacGlassLayout.compute(mode: .readySettings(showsLoginApproval: true))
-        XCTAssertFalse(settings.backButtonRect.isEmpty)
-        XCTAssertFalse(settings.lockCardRect.intersects(settings.shortcutCardRect))
-        XCTAssertFalse(settings.shortcutCardRect.intersects(settings.autoStartCardRect))
-        XCTAssertFalse(settings.lockKeyboardSwitchRect.intersects(settings.lockPointerSwitchRect))
-        XCTAssertFalse(settings.loginSettingsPillRect.isEmpty)
-
-        let lockedKb = MacGlassLayout.compute(mode: .locked(allowsPointerUnlock: true))
-        XCTAssertEqual(lockedKb.dialOuterRadius * 2.0, 336.0, accuracy: 0.5)
-        XCTAssertFalse(lockedKb.lockedActionRect.isEmpty)
-        XCTAssertFalse(lockedKb.closeButtonRect.isEmpty)
-        XCTAssertFalse(lockedKb.dialAreaRect.intersects(lockedKb.lockedActionRect))
-        XCTAssertFalse(lockedKb.holdSectionRect.intersects(lockedKb.lockedActionRect))
-
-        let lockedPtr = MacGlassLayout.compute(mode: .locked(allowsPointerUnlock: false))
-        XCTAssertEqual(lockedPtr.dialOuterRadius * 2.0, 336.0, accuracy: 0.5)
-        XCTAssertTrue(lockedPtr.lockedActionRect.isEmpty)
-        XCTAssertTrue(lockedPtr.closeButtonRect.isEmpty)
-        XCTAssertFalse(lockedPtr.dialAreaRect.intersects(lockedPtr.holdSectionRect))
+        XCTAssertEqual(session.remainingTime(at: 165), 0, accuracy: 1e-6)
+        XCTAssertEqual(session.remainingFraction(at: 165), 0, accuracy: 1e-6)
     }
 
     private func shortcutDown(repeated: Bool = false) -> KeyboardInput {
