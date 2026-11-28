@@ -1,103 +1,198 @@
+<div align="center">
+
+<img src="assets/icon/AppIcon.png" alt="KeyboardClean App Icon" width="104" height="104" />
+
 # KeyboardClean
 
-KeyboardClean pauses input while you wipe your keyboard, trackpad, and mouse. It runs from the macOS menu bar or the Windows system tray.
+**Pause your keyboard, trackpad, mouse, and Touch Bar while you wipe them clean.**  
+Native macOS Liquid Glass & frameless Windows 11 glass utility — lightweight, safe, and 100% offline.
+
+[![Latest Release](https://img.shields.io/github/v/release/dearamy/KeyboardClean?style=flat-square&color=0A84FF&label=Release)](https://github.com/dearamy/KeyboardClean/releases/latest)
+[![macOS](https://img.shields.io/badge/macOS-13%2B%20Universal-000000?style=flat-square&logo=apple&logoColor=white)](https://github.com/dearamy/KeyboardClean/releases/latest)
+[![Apple Notarized](https://img.shields.io/badge/Apple-Notarized-34C759?style=flat-square&logo=apple&logoColor=white)](https://github.com/dearamy/KeyboardClean/releases/latest)
+[![Windows](https://img.shields.io/badge/Windows-11%20x64-0078D4?style=flat-square&logo=windows&logoColor=white)](https://github.com/dearamy/KeyboardClean/releases/latest)
+[![License: MIT](https://img.shields.io/github/license/dearamy/KeyboardClean?style=flat-square&color=5856D6)](LICENSE)
+
+[Download](#download) · [Screenshots](#screenshots) · [Features](#features) · [macOS](#macos) · [Windows](#windows) · [Build from Source](#build-from-source)
+
+<br />
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/macos-ready-dark.png" />
+  <source media="(prefers-color-scheme: light)" srcset="assets/screenshots/macos-ready-light.png" />
+  <img src="assets/screenshots/macos-ready-dark.png" alt="KeyboardClean on macOS" width="680" />
+</picture>
+
+</div>
+
+---
 
 ## Download
 
-Download the latest release from [GitHub Releases](https://github.com/dearamy/KeyboardClean/releases/latest):
+Grab the latest prebuilt release from **[GitHub Releases](https://github.com/dearamy/KeyboardClean/releases/latest)**:
 
-- **macOS (Apple Silicon & Intel, macOS 13+)**: `KeyboardClean-<version>-macOS.dmg` — signed with Developer ID and notarized by Apple. Open the `.dmg`, drag **KeyboardClean** to **Applications**, and launch it.
-- **Windows (Windows 11 x64)**: `KeyboardClean-<version>-Windows-x64.zip` — extract and run `KeyboardClean.exe`.
+| Platform | Compatibility | Download | Distribution |
+| :--- | :--- | :--- | :--- |
+| **macOS** | macOS 13+ (Apple Silicon & Intel Universal) | `KeyboardClean-<version>-macOS.dmg` | Signed with **Developer ID** & **Apple Notarized** |
+| **Windows** | Windows 11 (x64) | `KeyboardClean-<version>-Windows-x64.zip` | Portable ZIP — extract and run `KeyboardClean.exe` |
+
+- **macOS install**: Open the `.dmg`, drag **KeyboardClean** into **Applications**, and launch it from the Applications folder.
+- **Checksums**: Every release includes a unified `SHA256SUMS.txt` file for verifying both macOS and Windows packages.
+
+---
+
+## Screenshots
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="assets/screenshots/macos-ready-dark.png" alt="KeyboardClean main window in Dark Mode" width="100%" />
+      <br />
+      <sub><strong>Main Window (Dark Mode)</strong> — One-click start, active lock summary, and global shortcut keycaps</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="assets/screenshots/macos-locked-dark.png" alt="KeyboardClean active cleaning countdown orb" width="100%" />
+      <br />
+      <sub><strong>Cleaning in Progress</strong> — Floating HUD with continuous 60/120Hz countdown ring and 2s hold-to-unlock</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="assets/screenshots/macos-settings-dark.png" alt="KeyboardClean settings view" width="100%" />
+      <br />
+      <sub><strong>Settings</strong> — Independent Keyboard / Pointer toggles, custom shortcut recorder, and Launch at Login</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="assets/screenshots/macos-ready-light.png" alt="KeyboardClean main window in Light Mode" width="100%" />
+      <br />
+      <sub><strong>Adaptive Light Mode</strong> — Native Liquid Glass automatically adapts to macOS Light and Dark appearances</sub>
+    </td>
+  </tr>
+</table>
+
+---
+
+## Features
+
+- **Native macOS Liquid Glass** — Built with `NSGlassEffectView` and SwiftUI Liquid Glass on macOS 26+, with native system vibrancy on macOS 13–15. On Windows 11, renders a frameless optical liquid-glass overlay.
+- **Smart Window Layering** — Behaves like a normal desktop window while idle; promotes to a floating HUD only while cleaning is active so the countdown stays visible.
+- **Smooth Continuous Countdown** — 60/120Hz glowing progress ring with monospaced rolling digits that never jump or flicker, paired with a 2-second hold-to-unlock progress bar.
+- **Selective Input Locking** — Toggle **Keyboard** (including the **Touch Bar** on supported Macs) and **Trackpad & Mouse** independently. Auto-unlocks after **60 seconds** when the pointer is locked, or **10 minutes** when only the keyboard is locked.
+- **Custom Global Shortcut** — Record your preferred lock/unlock shortcut (defaults: `⌃⌥⌘K` on macOS, `Ctrl+Alt+Shift+K` on Windows) and optionally enable **Launch at Login**.
+- **Safe & 100% Offline** — Zero network requests and zero telemetry. Automatically restores input on timeout, sleep, screen lock, user switching, or unexpected focus loss.
+
+---
 
 ## macOS
 
-### Clean your keyboard
+### Quick Start
 
-KeyboardClean uses native macOS Liquid Glass (`NSGlassEffectView` and SwiftUI Liquid Glass on macOS 26+, with native vibrancy on macOS 13–15). While idle, it behaves like a normal desktop window; during a cleaning session, it promotes to a floating HUD with a smooth continuous countdown ring and monospaced rolling digits.
+1. **Grant input control access**: Launch KeyboardClean and approve the macOS input control prompt. If no prompt appears, click **Open Privacy & Security** (listed as **Accessibility** or **Device Control and Data Access** depending on macOS version), enable KeyboardClean, and click **Check Again**. If an old build entry is rejected, remove it and add the app revealed by **Show App in Finder**. If locking still cannot start, verify **Input Monitoring** and reopen KeyboardClean.
+2. **Customize in Settings** (gear icon or **Settings…** in the menu bar):
+   - **What to Lock**: Independently toggle **Keyboard** (also locks the Touch Bar on supported Macs) and **Trackpad & Mouse** (at least one must stay enabled).
+   - **Lock & Unlock Shortcut**: Record any combination of **⌘** + at least one other modifier + a letter, number, or Space (default **`⌃⌥⌘K`**), or click **Reset**.
+   - **Launch at Login**: Enable or manage startup directly via macOS Login Items.
+3. **Start cleaning**: Press and release your lock shortcut or click **Start Cleaning**. Wait for **Cleaning in Progress** before wiping.
+4. **Unlock**: Hold your lock shortcut for **2 seconds** or let the countdown finish. When only **Keyboard** is locked, the pointer remains active, you can click **End Cleaning**, and the lock auto-ends after 10 minutes. When **Trackpad & Mouse** is locked, cleaning auto-ends after 60 seconds (when both are locked, KeyboardClean comes to the front to freeze the cursor and restores input if it loses focus).
 
-1. Open KeyboardClean and approve the macOS input control request. If no system prompt appears, click **Open Privacy & Security**. The setting name depends on your macOS version, such as **Accessibility** or **Device Control and Data Access**. Click **Check Again** to verify access. If macOS rejects an enabled entry from an older build, remove that entry and add the app shown by **Show App in Finder**. If the app still can’t start the lock, check **Input Monitoring** and reopen KeyboardClean.
-2. Open **Settings** (gear icon or **Settings…** in the menu bar) to customize:
-   - **What to Lock**: **Keyboard** (also locks the Touch Bar on supported Macs) and **Trackpad & Mouse** (at least one must stay enabled).
-   - **Lock & Unlock Shortcut**: record any shortcut using **⌘** + at least one other modifier + a letter, number, or Space (default **Control–Option–Command–K**), or reset to default.
-   - **Launch at Login**: register or manage startup via macOS Login Items.
-3. Press and release your lock shortcut or click **Start Cleaning**. Wait for **Cleaning in Progress** before wiping.
-4. Hold your lock shortcut for two seconds or let the timer end the session. When only **Keyboard** is locked, the pointer stays active, auto-unlocks after 10 minutes, and you can also click **End Cleaning**. When **Trackpad & Mouse** is locked, cleaning auto-unlocks after 60 seconds (when both Keyboard and Trackpad & Mouse are locked, KeyboardClean comes to the front to freeze the cursor and restores input if it loses focus).
+Use **Quit KeyboardClean** from the menu bar icon to exit. Sleep, screen lock, and fast user switching always end an active cleaning session automatically.
 
-On Macs with a supported Touch Bar, locking **Keyboard** replaces its controls with **Touch Bar Locked** for the duration of the session. Wait for that label on the Touch Bar before wiping it. This uses an undocumented macOS interface, so availability can vary by macOS version.
+> [!NOTE]
+> **Hardware & System Notes (macOS)**
+> - **Touch Bar**: Locking **Keyboard** on Touch Bar Macs replaces its strip with **Touch Bar Locked** until unlocked. Wait for that label before wiping. Because this uses an undocumented macOS API, availability can vary across macOS versions.
+> - **Hardware keys & Secure Input**: Avoid pressing **Touch ID** or the power button (macOS can still lock or sleep). Caps Lock may still toggle state, and active **Secure Keyboard Entry** (e.g., focused password fields) can prevent locking from starting.
+> - **Direct-hardware apps**: Apps that read hardware key state directly (such as single-modifier voice dictation shortcuts) may still detect pressed modifiers while cleaning.
+> - **Privacy**: KeyboardClean runs completely offline. Temporary key state stays strictly in memory to recognize the unlock hold and drain stray key-up events.
 
-Use **Quit KeyboardClean** in the menu bar to stop it. During a cleaning session, sleep, screen lock, and user switching end the lock.
+---
 
-Avoid pressing Touch ID or the power button. macOS can still lock the screen or sleep when they are pressed. Caps Lock may still change state. macOS-reserved shortcuts and gestures can vary by Mac and system version. Secure Keyboard Entry can prevent a cleaning session from starting.
+## Windows
 
-Apps that read hardware key state directly can still detect a pressed key. If a voice input app reacts to a single modifier while cleaning, change or turn off that app’s voice shortcut.
+Open `KeyboardClean.exe` from the desktop you want to clean. KeyboardClean shows a frameless optical liquid-glass overlay with a **Start Cleaning** button and a liquid-filled countdown sphere while locked.
 
-KeyboardClean runs offline. It keeps temporary key state in memory to recognize the unlock shortcut and discard remaining events from keys pressed during cleaning.
+- **Lock & Unlock**: Click **Start Cleaning** or press and release **`Ctrl+Alt+Shift+K`** to start immediately; hold the same shortcut for **2 seconds** to unlock early.
+- **System Tray**: Closing the window hides KeyboardClean to the system tray so your global shortcut stays ready. Click the tray icon anytime or use **Exit** in the tray menu to quit.
+- **Settings** (gear icon, clicking the lock summary card, or **Settings…** in the tray menu):
+  - **What to Lock**: Toggle **Keyboard** and **Mouse & Trackpad** independently (`60s` auto-unlock with pointer locked; `10m` keyboard-only with non-focus-stealing **End Cleaning**; pointer-only freezes the cursor without dimming the screen).
+  - **Lock & Unlock Shortcut**: Click **Change** to record **Ctrl** + another modifier + a letter, number, or Space, or **Reset** to restore `Ctrl+Alt+Shift+K`.
+  - **Launch at Login**: Registers silent background startup (`--background`) under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
 
-### Build from source (macOS)
+Windows system shortcuts such as **Ctrl+Alt+Delete** and secure screens remain available.
 
-Use macOS 13 or later and Xcode or Command Line Tools with Swift 6.
+<details>
+<summary><strong>Windows Diagnostics, Integration Tests & Experimental KMDF Driver</strong></summary>
+
+- **Cleaning Logs**: Use **View Last Cleaning Log** in the main window or tray menu after a session. Each session writes a local JSONL log (schema 2) under `%LOCALAPPDATA%\KeyboardClean\Logs` recording lock targets, state transitions, visible top-level windows, foreground app changes, suppressed input counts by category, and raw HID media/system-control report counts. Window titles and individual key values are never recorded. Retention is 7 days / 10 MB total.
+- **Desktop Integration Test**: Close KeyboardClean and run `.build\windows\Release\KeyboardCleanDesktopTest.exe dist\KeyboardClean.exe` in a logged-in Windows desktop session (~75s including a full 60-second timer, using an isolated test registry key and disposable probe window).
+- **Experimental KMDF Driver**: A separate build script for the experimental KMDF standard-keyboard filter lives at [`windows/driver/build.ps1`](windows/driver/build.ps1). Pass a matching extracted 26100 Windows Driver Kit root via `-WdkRoot` and select `-Architecture x64` or `-Architecture arm64`. The app currently uses Win32 hooks; driver production release requires HID media filtering, an authenticated desktop-service channel, driver signing/packaging, and physical keyboard validation.
+
+</details>
+
+---
+
+## Build from Source
+
+### macOS
+
+Requires **macOS 13+** and Xcode or Command Line Tools providing **Swift 6**.
 
 ```sh
+# Run unit tests
+swift test
+
+# Build release bundle -> dist/KeyboardClean.app
 ./build.sh
 open dist/KeyboardClean.app
 ```
 
-Keep the app at a consistent location after granting permissions. To preserve access across local builds, set `KEYBOARDCLEAN_SIGN_IDENTITY` to the fingerprint of a local Apple Development identity, or save that fingerprint as one line in `.keyboardclean-signing-identity`. Without an identity, the build uses ad-hoc signing and a rebuild can require granting access again.
+Keep the app at a consistent path after granting permissions. To preserve Accessibility / Input Monitoring permissions across local rebuilds, set `KEYBOARDCLEAN_SIGN_IDENTITY` to a signing certificate fingerprint or store it on a single line in `.keyboardclean-signing-identity` (gitignored).
 
-### Release & Notarization (macOS)
+#### Signed & Notarized Universal Release DMG
 
-To produce a Universal Binary (`arm64` + `x86_64`) signed with **Developer ID Application** (Hardened Runtime + secure timestamp), notarized with Apple, stapled, and packaged as a `.dmg`:
+To build a Universal Binary (`arm64` + `x86_64`), sign with **Developer ID Application** (Hardened Runtime + secure timestamp), notarize with Apple, staple, and package `dist/KeyboardClean-<version>-macOS.dmg`:
 
 ```sh
-# One-time setup: store notarization credentials in your Keychain
+# One-time setup: store notarization credentials in Keychain
 xcrun notarytool store-credentials "KeyboardClean-Notary" \
-  --apple-id "<your-apple-id>" \
-  --team-id "<your-team-id>" \
-  --password "<app-specific-password>"
+  --key "/path/to/AuthKey_<KEY_ID>.p8" \
+  --key-id "<KEY_ID>" \
+  --issuer "<ISSUER_UUID>"
 
-# Build, test, sign, notarize, staple, and create dist/KeyboardClean-<version>-macOS.dmg
+# Build, test, sign, notarize, staple, and create DMG + SHA-256
 KEYBOARDCLEAN_NOTARY_PROFILE="KeyboardClean-Notary" ./scripts/release-macos.sh
 ```
 
-Pushing a version tag such as `v0.3.0` also triggers `.github/workflows/release.yml` to build and attach release assets to GitHub Releases.
+Pushing a version tag (e.g., `v0.3.0`) triggers [`.github/workflows/release.yml`](.github/workflows/release.yml) to build and publish release artifacts to GitHub Releases.
 
-## Windows
+### Windows
 
-Build on Windows 11 x64 with CMake 3.24 or newer and Visual Studio C++ desktop tools. From the repository root, run:
+Requires **Windows 11 x64**, **CMake 3.24+**, and **Visual Studio C++** desktop tools:
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\windows\build.ps1
 ```
 
-Open `dist\KeyboardClean.exe` from the desktop you want to clean. KeyboardClean presents a frameless optical liquid-glass overlay with a single **Start Cleaning** action and a liquid-filled countdown sphere during cleaning. Click **Start Cleaning** or press and release your lock shortcut (default **Ctrl+Alt+Shift+K**) to start cleaning immediately; hold the same shortcut for two seconds to unlock early. Closing the overlay hides KeyboardClean to the system tray in the background — click the tray icon or press your lock shortcut anytime. Use **Exit** in the tray menu to stop KeyboardClean completely.
+This builds `dist\KeyboardClean.exe` and runs the CTest suite for session logic, settings, auto-start, and layout.
 
-Open **Settings** (gear icon in the header, clicking the lock summary card, or **Settings...** in the tray menu) to configure:
+---
 
-- **What to Lock**: toggle **Keyboard** and **Mouse & Trackpad** independently (at least one must stay enabled). When **Mouse & Trackpad** is locked, cleaning auto-unlocks after 60 seconds; when only **Keyboard** is locked, the pointer remains active, **End Cleaning** can be clicked without stealing focus, and cleaning auto-unlocks after 10 minutes. Locking only **Mouse & Trackpad** freezes the pointer without dimming the screen so you can keep typing.
-- **Lock & Unlock Shortcut**: click **Change** to record a custom shortcut (requires **Ctrl** + at least one other modifier + a letter, number, or Space) or **Reset** to restore **Ctrl+Alt+Shift+K**.
-- **Launch at Login**: registers silent background startup (`--background`) under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
+<details>
+<summary><strong>Manual Verification Checklist (macOS)</strong></summary>
 
-Windows system shortcuts such as **Ctrl+Alt+Delete** and secure screens remain available. Input methods that read hardware state and system touchpad gestures can behave differently from ordinary application input.
+Run `swift test` for hold-gesture logic, custom shortcut validation, settings persistence, countdown timing, release draining, window presentation, and pointer event filtering, then verify manually:
 
-Use **View Last Cleaning Log** in the main window or tray menu after a session. Each session writes a local JSONL file (schema 2) under `%LOCALAPPDATA%\KeyboardClean\Logs` with lock targets, lock state changes, visible top-level windows, foreground app changes, and counts of suppressed input by category. The log also counts raw HID media and system-control reports delivered during the lock. Logs omit window titles and individual key values. Retention is seven days and 10 MB total.
+- With Accessibility enabled, start cleaning with both **Keyboard** and **Trackpad & Mouse** enabled. Confirm typing, trackpad taps, clicks, drags, scrolling, pinch/swipe gestures, and an external mouse do not reach other apps. Test both the 2-second hold shortcut and the 60-second timeout, then verify normal input resumes cleanly.
+- In **Settings**, test locking only **Keyboard** (confirming pointer and **End Cleaning** stay usable), locking only **Trackpad & Mouse** (confirming typing reaches the foreground editor while pointer input is blocked), and recording a custom shortcut.
+- On a Touch Bar Mac, confirm **Touch Bar Locked** appears when **Keyboard** is locked and restores after unlocking, timeout, screen lock, or quit.
+- Test releasing early, holding the full 2 seconds, and pressing a stray key mid-hold. Repeat a session to ensure no leaked characters or accidental re-triggers occur.
 
-The build runs the session, settings, auto-start, and layout unit tests through CTest. For desktop integration checks, close KeyboardClean and run `.build\windows\Release\KeyboardCleanDesktopTest.exe dist\KeyboardClean.exe` in the logged-in Windows desktop. The test uses an isolated test registry key and disposable probe window and takes roughly 75 seconds, including one full 60-second cleaning timer.
+</details>
 
-The experimental KMDF standard-keyboard filter has a separate build script at `windows\driver\build.ps1`. Pass the matching extracted 26100 Windows Driver Kit root with `-WdkRoot` and select `-Architecture x64` or `-Architecture arm64`. The script produces an unsigned build artifact for driver development. The application currently uses Win32 hooks. The driver release requires HID media filtering, an authenticated desktop-service connection, signing and installation packaging, and physical keyboard validation.
-
-## Verify
-
-Run `swift test` on macOS for the hold gesture, custom shortcut validation, settings persistence, countdown, release logic, window layering, and pointer event filtering.
-
-- With Accessibility enabled, start cleaning with both **Keyboard** and **Trackpad & Mouse** enabled. Verify that typing, trackpad taps, clicks, drags, scrolling, and pinch or swipe gestures do not reach the editor. Check an external mouse as well. Test both the hold shortcut and the 60-second timeout, then verify that normal input resumes.
-- In **Settings**, test locking only **Keyboard** (verifying mouse/trackpad and **End Cleaning** stay usable), locking only **Trackpad & Mouse** (verifying normal typing still reaches the foreground editor while clicks/scrolling/gestures are blocked), and recording a custom shortcut.
-- On a Mac with a Touch Bar, verify that **Touch Bar Locked** appears when **Keyboard** is enabled and restores after unlocking, timeout, screen lock, or quit.
-- Try unlocking early, holding for a full two seconds, and pressing a stray key during the hold. Repeat the session and check that no characters leak or restart the lock on release.
+---
 
 ## Credits & License
 
-The design references [OpenKeyboardCleanTool](https://github.com/max1874/open-keyboard-clean-tool) for session event interception, [macOS KeyboardBlocker](https://github.com/huseyinaslim/macos-keyboardblocker) for the menu bar workflow, and [KCleaner](https://github.com/engagetal/KCleaner) for a timed lock and hold-to-unlock gesture.
-
-The Touch Bar lock follows the system-modal approach described by [BetterTouchTool](https://docs.folivora.ai/docs/actions/action-definitions/#keyboard-clean-mode-lock-keyboard--trackpad-for-cleaning) and demonstrated in [DisableBar](https://github.com/Ri4dH/disablebar).
+- Session event interception, menu bar workflow, and timed hold-to-unlock design reference [OpenKeyboardCleanTool](https://github.com/max1874/open-keyboard-clean-tool), [macOS KeyboardBlocker](https://github.com/huseyinaslim/macos-keyboardblocker), and [KCleaner](https://github.com/engagetal/KCleaner).
+- System-modal Touch Bar locking follows the approach described by [BetterTouchTool](https://docs.folivora.ai/docs/actions/action-definitions/#keyboard-clean-mode-lock-keyboard--trackpad-for-cleaning) and demonstrated in [DisableBar](https://github.com/Ri4dH/disablebar).
 
 Released under the [MIT License](LICENSE).
