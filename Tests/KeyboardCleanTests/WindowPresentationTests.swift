@@ -18,7 +18,7 @@ final class WindowPresentationTests: XCTestCase {
     func testPreparingAndLockedDisplaysUseFloatingCleaningHUD() {
         let preparing = WindowPresentation.forDisplay(.preparing)
         let locked = WindowPresentation.forDisplay(.locked(
-            targets: LockTargets(keyboard: true, pointer: true),
+            targets: .keyboardOnly,
             shortcut: .defaultLock,
             seconds: 60,
             deadline: 160,

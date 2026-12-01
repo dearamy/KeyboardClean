@@ -82,7 +82,9 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         .store(in: &subscriptions)
 
         controller.$display
-            .map(WindowPresentation.forDisplay)
+            .map { [controller] display in
+                WindowPresentation.forDisplay(display, preparingTargets: controller.activeTargets)
+            }
             .removeDuplicates()
             .sink { [weak self] presentation in
                 self?.applyWindowPresentation(presentation)
@@ -142,7 +144,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         panel.isRestorable = false
         panel.isMovableByWindowBackground = true
         panel.hidesOnDeactivate = false
-        let initialPresentation = WindowPresentation.forDisplay(controller.display)
+        let initialPresentation = WindowPresentation.forDisplay(controller.display, preparingTargets: controller.activeTargets)
         panel.allowsMainWindow = initialPresentation.canBecomeMain
         initialPresentation.apply(to: panel)
         panel.onEscape = { [weak self] in
@@ -185,9 +187,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
 
     private func showPanel(confirmingSession token: UInt64? = nil) {
         let panel = ensurePanel()
-        let presentation: WindowPresentation = (token != nil)
-            ? .cleaningHUD
-            : WindowPresentation.forDisplay(controller.display)
+        let presentation = WindowPresentation.forDisplay(controller.display, preparingTargets: controller.activeTargets)
         panel.allowsMainWindow = presentation.canBecomeMain
         presentation.apply(to: panel)
 
@@ -312,11 +312,26 @@ struct WindowPresentation: Equatable {
         activatesOnShow: false
     )
 
-    static func forDisplay(_ display: SessionController.Display) -> WindowPresentation {
+    // Freezing the cursor requires foreground access. A nonactivating panel gives
+    // that access away when entering preparation, so full locks must keep a key window.
+    static let fullLockHUD = WindowPresentation(
+        isFloating: true,
+        level: .floating,
+        collectionBehavior: [.canJoinAllSpaces, .fullScreenAuxiliary],
+        isNonActivating: false,
+        canBecomeMain: true,
+        activatesOnShow: true
+    )
+
+    static func forDisplay(_ display: SessionController.Display,
+                           preparingTargets: LockTargets? = nil) -> WindowPresentation {
+        let targets: LockTargets?
         switch display {
         case .ready: return .normal
-        case .preparing, .locked: return .cleaningHUD
+        case .preparing: targets = preparingTargets
+        case .locked(let lockedTargets, _, _, _, _): targets = lockedTargets
         }
+        return targets?.includesKeyboard == true && targets?.includesPointer == true ? .fullLockHUD : .cleaningHUD
     }
 
     @MainActor
