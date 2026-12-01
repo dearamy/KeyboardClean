@@ -3,7 +3,8 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Support — KeyboardClean Screen Care</title>
+  <title>Support — KeyboardClean &amp; Screen Care</title>
+  <meta name="description" content="Help for KeyboardClean Direct keyboard and pointer locks, and the sandboxed KeyboardClean Screen Care app. Includes lock-status checks, unlock steps, permissions, and hardware limitations." />
   <style>
     :root {
       color-scheme: light dark;
@@ -41,55 +42,108 @@
     }
     h1 { margin-top: 0; font-size: 1.85rem; }
     h2 { margin-top: 22px; font-size: 1.15rem; }
+    h3 { margin-top: 22px; font-size: 1.05rem; }
+    .card { scroll-margin-top: 20px; overflow-wrap: anywhere; }
+    .card > h2:first-child { margin-top: 0; font-size: 1.3rem; }
+    nav { display: flex; flex-wrap: wrap; gap: 10px; margin: 18px 0 24px; }
+    nav a { padding: 6px 12px; border: 1px solid var(--border); border-radius: 999px; }
+    .note { padding: 12px 16px; border-left: 3px solid var(--accent); }
     .muted { color: var(--muted); }
     a { color: var(--accent); text-decoration: none; }
   </style>
 </head>
 <body>
   <div class="wrap">
-    <p><a href="index.html">← Back to KeyboardClean Screen Care</a></p>
+    <p><a href="index.html">Back to KeyboardClean / 返回产品首页</a></p>
 
-    <div class="card">
-      <h1>Support &amp; FAQ</h1>
+    <h1>Support &amp; FAQ / 帮助与支持</h1>
+    <nav aria-label="Support topics">
+      <a href="#direct">Direct</a>
+      <a href="#direct-zh" lang="zh-Hans">独立桌面版 · 中文</a>
+      <a href="#screen-care">Screen Care</a>
+      <a href="#screen-care-zh" lang="zh-Hans">屏幕清洁版 · 中文</a>
+    </nav>
+
+    <section class="card" id="direct">
+      <h2>KeyboardClean Direct — macOS</h2>
+      <p class="muted">Keyboard, trackpad, mouse, and supported Touch Bar locking · macOS 13+</p>
+      <p class="note"><strong>Source update, December 1, 2026:</strong> The safeguards described below are on <a href="https://github.com/dearamy/KeyboardClean/tree/main">main</a>. The published <strong>v0.3.0</strong> installer does not include them yet. <a href="https://github.com/dearamy/KeyboardClean#build-from-source">Build the current source</a> to use these updates now. In v0.3.0, keep <strong>Keyboard</strong> enabled in Settings before starting with the shortcut.</p>
+
+      <h3>How do I know the keyboard is locked?</h3>
+      <p>Press and release your lock shortcut (default <strong>⌃⌥⌘K</strong>), then wait for <strong>Keyboard Locked</strong> before wiping. In the current macOS source, the global shortcut always includes the keyboard; pointer locking follows your saved selection. The explicit <strong>Lock Pointer Only</strong> button keeps typing available and displays <strong>Keyboard Not Locked</strong>. Do not wipe keys in that mode.</p>
+
+      <h3>How do I unlock?</h3>
+      <p>Hold the same shortcut for <strong>two seconds</strong>. A lock that includes the pointer also ends after <strong>60 seconds</strong>. Keyboard-only locks end after <strong>10 minutes</strong>, and you can use the active pointer to click <strong>End Cleaning</strong>. Sleep, screen lock, and user switching end a session. Combined keyboard and pointer locks also end if the app loses foreground access.</p>
+
+      <h3>Why does cleaning refuse to start or stop unexpectedly?</h3>
+      <p>Check Accessibility / input-control access and Input Monitoring in macOS Privacy &amp; Security, and reopen the same signed app if permissions changed. Leave password fields or apps using Secure Keyboard Entry, release the shortcut and held pointer buttons, and keep the combined-lock window in front. The current source refuses to show <strong>Keyboard Locked</strong> when required input blocking or a required Touch Bar lock cannot be established. If an interruption warning appears, stop wiping: input is available again.</p>
+
+      <h3>Can voice apps, Touch ID, or power keys still respond?</h3>
+      <p>Yes. Apps that read hardware key state directly may detect modifier presses outside the event filter. Close those voice apps before wiping if you need to avoid accidental voice shortcuts or calls. Touch ID and the power button remain system-controlled; Caps Lock may still change state. KeyboardClean cannot promise to block those hardware paths.</p>
+
+      <h3>Looking for Windows help?</h3>
+      <p>Windows uses <strong>Ctrl+Alt+Shift+K</strong> by default. See the <a href="https://github.com/dearamy/KeyboardClean#windows">Windows guide</a> for its tray, shortcut, and diagnostic-log behavior.</p>
+    </section>
+
+    <section class="card" id="direct-zh" lang="zh-Hans">
+      <h2>KeyboardClean 独立桌面版 — macOS</h2>
+      <p class="muted">键盘、触控板、鼠标与受支持的 Touch Bar 锁定 · macOS 13+</p>
+      <p class="note"><strong>2026 年 12 月 1 日源码更新：</strong>以下保护措施已合入 <a href="https://github.com/dearamy/KeyboardClean/tree/main">main</a>，尚未包含在现有 <strong>v0.3.0</strong> 安装包中。可按 <a href="https://github.com/dearamy/KeyboardClean#build-from-source">源码构建说明</a>使用更新；使用 v0.3.0 时，请先确认设置中的 <strong>Keyboard</strong> 已开启。</p>
+
+      <h3>怎样确认键盘已经锁住？</h3>
+      <p>按下并松开锁定快捷键（默认 <strong>⌃⌥⌘K</strong>），等窗口显示 <strong>Keyboard Locked</strong> 后再擦键盘。当前 macOS 源码中的全局快捷键始终包含键盘，是否同时锁鼠标取决于已保存的选择。明确点击 <strong>Lock Pointer Only</strong> 时，键盘保持可用，窗口会显示 <strong>Keyboard Not Locked</strong>；此时请只擦触控板和鼠标。</p>
+
+      <h3>怎样解锁？</h3>
+      <p>按住同一快捷键<strong>两秒</strong>即可解锁。包含指针的锁定会在 <strong>60 秒</strong>后自动结束；仅锁键盘时为 <strong>10 分钟</strong>，也可用仍然可用的鼠标点击 <strong>End Cleaning</strong>。睡眠、锁屏或切换用户会结束清洁；键盘与指针同时锁定时，应用失去前台状态也会解除锁定。</p>
+
+      <h3>为什么无法开始，或清洁过程中突然结束？</h3>
+      <p>请检查 macOS「隐私与安全性」中的辅助功能／输入控制与输入监控权限；更改权限后，重新打开同一路径的已签名应用。离开密码输入框或正在启用安全键盘输入的应用，松开快捷键和按住的鼠标按钮，并让组合锁窗口保持在前台。当前源码在必要的输入拦截或 Touch Bar 锁定失败时会拒绝进入锁定状态。若出现中断提示，请停止擦拭，此时输入已经恢复。</p>
+
+      <h3>为什么语音程序、触控 ID 或电源键可能仍然响应？</h3>
+      <p>部分语音程序直接读取硬件按键状态，可能绕过事件拦截检测到修饰键。为避免误触语音快捷键或误拨电话，清洁前请退出相关程序。触控 ID 和电源键仍由系统管理，Caps Lock 状态也可能变化；应用无法保证屏蔽这些硬件路径。</p>
+    </section>
+
+    <div class="card" id="screen-care">
+      <h2>KeyboardClean Screen Care</h2>
       <p class="muted">Help for KeyboardClean Screen Care (macOS 14+)</p>
 
-      <h2>How do I exit Screen Cleaning mode?</h2>
+      <h3>How do I exit Screen Cleaning mode?</h3>
       <p>
         You can exit immediately at any time by pressing <strong>Esc</strong> (or <strong>⌘.</strong>), clicking <strong>End Cleaning</strong> in the floating control bar, or waiting for the countdown timer to finish. When <strong>End When Switching Apps</strong> is enabled in Settings (on by default), switching to another application (e.g., <strong>⌘Tab</strong>) also ends the session automatically; even when disabled, the cleaning overlay hides automatically whenever another app is active so your windows are never blocked. If you hid the control bar while wiping, click anywhere on any cleaned screen to show it again.
       </p>
 
-      <h2>What does Foreground Key Guard do?</h2>
+      <h3>What does Foreground Key Guard do?</h3>
       <p>
         While KeyboardClean Screen Care is active in the foreground, Foreground Key Guard quietly ignores ordinary typing keys sent to the app so accidental key presses won’t cause macOS alert sounds. Because this is a strictly sandboxed Mac App Store utility, it does not intercept macOS system shortcuts (such as ⌘Tab, ⌘Q, Touch ID, or media keys) or input sent to other applications.
       </p>
 
-      <h2>Need system-wide keyboard &amp; trackpad locking?</h2>
+      <h3>Need system-wide keyboard &amp; trackpad locking?</h3>
       <p>
-        If you need full system-wide keyboard, trackpad, mouse, and Touch Bar locking outside App Sandbox, the open-source Apple-notarized Direct edition is freely available on
+        If you need system-wide keyboard, trackpad, mouse, and supported Touch Bar filtering outside App Sandbox, the open-source Apple-notarized Direct edition is freely available on
         <a href="https://github.com/dearamy/KeyboardClean/releases/latest">GitHub Releases</a>.
       </p>
 
-      <h2>Contact Support</h2>
+      <h3>Contact Support</h3>
       <p>
         Email: <a href="mailto:dearamy0215@gmail.com">dearamy0215@gmail.com</a><br />
         Issue Tracker: <a href="https://github.com/dearamy/KeyboardClean/issues">github.com/dearamy/KeyboardClean/issues</a>
       </p>
     </div>
 
-    <div class="card" lang="zh-Hans">
-      <h1>帮助与常见问题（简体中文）</h1>
+    <div class="card" id="screen-care-zh" lang="zh-Hans">
+      <h2>擦键盘 · 屏幕清洁</h2>
 
-      <h2>如何退出屏幕清洁遮罩？</h2>
+      <h3>如何退出屏幕清洁遮罩？</h3>
       <p>
         随时按下 <strong>Esc</strong>（或 <strong>⌘.</strong>）、点击底部悬浮控制栏中的「<strong>结束清洁</strong>」，或等待倒计时结束即可立即退出。在设置中开启「<strong>切换应用时自动结束</strong>」（默认开启）时，使用 <strong>⌘Tab</strong> 切换到其他应用也会自动结束本次清洁；即使关闭该选项，切到其他应用时清洁遮罩也会自动隐藏，绝不遮挡您正在使用的窗口。若隐藏了控制栏，点击任意清洁屏幕即可重新唤出。
       </p>
 
-      <h2>「前台本地防误触」的作用范围是什么？</h2>
+      <h3>「前台本地防误触」的作用范围是什么？</h3>
       <p>
         在清洁界面位于前台时，应用会静默忽略发送到本应用的普通按键以防止误触发出系统提示音。作为严格遵守 App Sandbox 规范的 Mac App Store 应用，本应用不会拦截系统快捷键（如 ⌘Tab、⌘Q、触控 ID 或媒体键），也不会拦截其他应用的输入。
       </p>
 
-      <h2>联系技术支持</h2>
+      <h3>联系技术支持</h3>
       <p>
         邮箱：<a href="mailto:dearamy0215@gmail.com">dearamy0215@gmail.com</a><br />
         问题反馈：<a href="https://github.com/dearamy/KeyboardClean/issues">github.com/dearamy/KeyboardClean/issues</a>

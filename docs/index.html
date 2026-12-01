@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>KeyboardClean Screen Care — macOS Screen Cleaning & Inspection</title>
-  <meta name="description" content="Multi-display screen cleaning & inspection utility for macOS with Pure Black, Pure White, Neutral Gray, Wipe Grid, RGB pixel check, cleaning timer, and foreground key guard." />
+  <title>KeyboardClean · 擦键盘 — Keyboard Lock &amp; Screen Care</title>
+  <meta name="description" content="Keyboard and pointer cleaning locks for macOS and Windows, plus the sandboxed KeyboardClean Screen Care app for multi-display cleaning and inspection on macOS." />
   <style>
     :root {
       color-scheme: light dark;
@@ -57,6 +57,10 @@
       margin-bottom: 18px;
     }
     h2 { margin: 0 0 12px; font-size: 1.25rem; }
+    p { margin: 0 0 14px; }
+    a { color: var(--accent); }
+    section { scroll-margin-top: 20px; }
+    .notice { background: var(--accent-soft); border-color: var(--accent); }
     ul { margin: 0; padding-left: 20px; }
     li { margin-bottom: 8px; }
     .muted { color: var(--muted); font-size: 0.94rem; }
@@ -65,22 +69,54 @@
   </style>
 </head>
 <body>
-  <div class="wrap">
+  <main class="wrap">
     <header>
-      <h1>KeyboardClean Screen Care</h1>
+      <h1>KeyboardClean · 擦键盘</h1>
       <p class="tagline">
-        Multi-display screen cleaning &amp; inspection utility for macOS — 100% offline, strictly sandboxed, and completely free.<br />
-        macOS 多显示器屏幕清洁与查灰工具 —— 纯本地离线、严格沙盒、完全免费。
+        Pause input while wiping your keyboard, or inspect and clean your displays with Screen Care. Free, open-source tools that run offline.
       </p>
-      <nav>
+      <p class="tagline" lang="zh-Hans">
+        锁定输入，安心擦拭键盘；或用屏幕清洁版检查灰尘、污渍与像素。免费、开源、离线运行。
+      </p>
+      <nav aria-label="Product navigation">
+        <a href="#direct">Keyboard &amp; Pointer / 键盘与指针</a>
+        <a href="#screen-care">Screen Care / 屏幕清洁</a>
         <a href="support.html">Support / 帮助与支持</a>
         <a href="privacy.html">Privacy Policy / 隐私政策</a>
         <a href="https://github.com/dearamy/KeyboardClean">GitHub Source (MIT)</a>
       </nav>
     </header>
 
-    <section>
-      <h2>What’s Included / 核心功能</h2>
+    <section id="direct">
+      <h2>KeyboardClean Direct / 键盘与指针清洁</h2>
+      <p class="muted">macOS 13+ · Windows 11 x64 · GitHub Releases</p>
+      <p>Pause keyboard, trackpad, mouse, and supported Mac Touch Bar input while wiping. Choose what to lock, use a custom shortcut, and unlock by holding the same shortcut for two seconds or letting the timer finish.</p>
+      <p lang="zh-Hans">独立桌面版用于擦拭键盘、触控板和鼠标，支持 Mac Touch Bar。可选择锁定项、自定义快捷键，长按同一快捷键两秒或等待倒计时结束即可解锁。</p>
+      <p><a href="https://github.com/dearamy/KeyboardClean/releases/latest">Download the published release / 下载正式发行版</a> · <a href="support.html#direct">Locking help / 锁定帮助</a></p>
+      <p class="muted">Latest published installer: <strong>v0.3.0</strong>. The macOS source updates below are not included in that installer yet.</p>
+      <p class="muted" lang="zh-Hans">当前正式安装包为 <strong>v0.3.0</strong>；下方 macOS 源码更新尚未打包进该安装包。</p>
+    </section>
+
+    <section id="source-updates" class="notice">
+      <h2>macOS Source Updates / macOS 源码更新</h2>
+      <p class="muted"><time datetime="2026-12-01">December 1, 2026</time> · Available on the <a href="https://github.com/dearamy/KeyboardClean/tree/main">main branch</a></p>
+      <ul>
+        <li><strong>Keyboard included by shortcut / 快捷键始终包含键盘</strong>: The macOS global shortcut includes the keyboard even after a pointer-only button session. Pointer locking follows your selection.</li>
+        <li><strong>Explicit pointer-only mode / 明确区分仅锁指针</strong>: The <strong>Lock Pointer Only</strong> button keeps typing available and prominently displays <strong>Keyboard Not Locked</strong>.</li>
+        <li><strong>Verified startup / 启动前检查拦截</strong>: Required input blocking and the Touch Bar lock are checked before showing <strong>Keyboard Locked</strong>. An interruption ends cleaning and displays a warning.</li>
+        <li><strong>Steady cleaning window / 清洁窗口保持稳定</strong>: Combined keyboard and pointer locks keep foreground access. Rounded glass windows are clipped consistently in both macOS editions.</li>
+      </ul>
+      <p lang="zh-Hans">按下并松开快捷键后，等窗口显示 <strong>Keyboard Locked</strong> 再擦键盘。若显示 <strong>Keyboard Not Locked</strong>，键盘仍可用，请只清洁触控板和鼠标。</p>
+      <p><a href="https://github.com/dearamy/KeyboardClean#build-from-source">Build the current source / 构建当前源码</a> · <a href="support.html#direct-zh">中文使用说明</a></p>
+      <p class="muted">Touch ID, power keys, and voice apps that read hardware key state directly may still respond. Close those voice apps before wiping if you need to avoid their shortcuts.</p>
+      <p class="muted" lang="zh-Hans">触控 ID、电源键，以及直接读取硬件按键状态的语音程序仍可能响应。为避免误触这类语音快捷键，清洁前请退出相关程序。</p>
+    </section>
+
+    <section id="screen-care">
+      <h2>KeyboardClean Screen Care / 擦键盘 · 屏幕清洁</h2>
+      <p class="muted">macOS 14+ · Strictly sandboxed Mac App Store edition / 严格沙盒的屏幕清洁版</p>
+      <p>Multi-display screen cleaning and inspection with a local foreground key guard. This edition does not lock system shortcuts or input sent to other apps.</p>
+      <p lang="zh-Hans">用于多显示器屏幕清洁、查灰与像素检查。前台本地防误触仅处理发送到本应用的按键，不锁定系统快捷键或其他应用的输入。</p>
       <ul>
         <li><strong>Multi-Display Inspection Surfaces / 多屏清洁与检查遮罩</strong>: Switch instantly between Pure Black (dust &amp; fingerprints), Pure White (smudges &amp; dark specks), Neutral Gray (streaks &amp; uniformity), Wipe Grid, and Red/Green/Blue subpixel checks across one or all displays.</li>
         <li><strong>Continuous Cleaning Timer / 清洁倒计时 HUD</strong>: 30s, 1m, 2m, 5m, or Manual mode with a smooth countdown ring and one-click Hide Controls so you can wipe edge to edge.</li>
@@ -95,7 +131,7 @@
         <strong>Mac App Store — KeyboardClean Screen Care</strong>: Strictly sandboxed macOS 14+ utility focused on multi-display screen cleaning, pixel/dust inspection, cleaning timer, and foreground in-app keystroke guard (does not intercept system shortcuts or other apps).
       </p>
       <p class="muted">
-        <strong>GitHub Releases — KeyboardClean (Direct)</strong>: Separate open-source, Apple-notarized Universal DMG for macOS 13+ (plus Windows 11) with full system-wide keyboard, trackpad, mouse, and Touch Bar locking via macOS Accessibility permissions.
+        <strong>GitHub Releases — KeyboardClean (Direct)</strong>: Separate open-source, Apple-notarized Universal DMG for macOS 13+ (plus Windows 11) with system-wide keyboard, trackpad, mouse, and supported Touch Bar filtering, subject to the hardware limitations above.
       </p>
     </section>
 
@@ -105,6 +141,6 @@
         <a href="https://github.com/dearamy/KeyboardClean">github.com/dearamy/KeyboardClean</a>
       </p>
     </footer>
-  </div>
+  </main>
 </body>
 </html>

@@ -13,7 +13,7 @@ Native macOS Liquid Glass & frameless Windows 11 glass utility — lightweight, 
 [![Windows](https://img.shields.io/badge/Windows-11%20x64-0078D4?style=flat-square&logo=windows&logoColor=white)](https://github.com/dearamy/KeyboardClean/releases/latest)
 [![License: MIT](https://img.shields.io/github/license/dearamy/KeyboardClean?style=flat-square&color=5856D6)](LICENSE)
 
-[Download](#download) · [Screenshots](#screenshots) · [Features](#features) · [macOS](#macos) · [Windows](#windows) · [Build from Source](#build-from-source)
+[Product Page](https://dearamy.github.io/KeyboardClean/) · [Support](https://dearamy.github.io/KeyboardClean/support.html) · [Download](#download) · [Screenshots](#screenshots) · [Features](#features) · [macOS](#macos) · [Windows](#windows) · [Build from Source](#build-from-source)
 
 <br />
 
@@ -38,6 +38,18 @@ Grab the latest prebuilt release from **[GitHub Releases](https://github.com/dea
 
 - **macOS install**: Open the `.dmg`, drag **KeyboardClean** into **Applications**, and launch it from the Applications folder.
 - **Checksums**: Every release includes a unified `SHA256SUMS.txt` file for verifying both macOS and Windows packages.
+
+> [!IMPORTANT]
+> **Current source vs. published installer**: The latest published installer is **v0.3.0**. The December 1 macOS keyboard-lock safeguards, full-lock window fix, and glass-corner improvements are available on `main` and are **not yet included in that installer**. [Build the current source](#build-from-source) to use these updates now.
+
+### Editions
+
+| Edition | Purpose | Availability |
+| :--- | :--- | :--- |
+| **KeyboardClean Direct** · macOS 13+ / Windows 11 | Pause keyboard and pointer input while cleaning; includes supported Mac Touch Bars | [GitHub Releases](https://github.com/dearamy/KeyboardClean/releases/latest) and source |
+| **KeyboardClean Screen Care** · macOS 14+ | Multi-display cleaning surfaces, pixel/dust inspection, and a foreground in-app key guard | Standalone sandboxed target for the Mac App Store; [product details](https://dearamy.github.io/KeyboardClean/#screen-care) and [local build](#screen-care-sandboxed-macos-edition) |
+
+Screen Care handles ordinary typing directed at its own foreground window. Use Direct when you need system-wide input filtering, subject to the [hardware and system notes](#macos).
 
 ---
 
@@ -79,7 +91,7 @@ Grab the latest prebuilt release from **[GitHub Releases](https://github.com/dea
 - **Smooth Continuous Countdown** — 60/120Hz glowing progress ring with monospaced rolling digits that never jump or flicker, paired with a 2-second hold-to-unlock progress bar.
 - **Selective Input Locking** — Toggle **Keyboard** (including the **Touch Bar** on supported Macs) and **Trackpad & Mouse** independently. Auto-unlocks after **60 seconds** when the pointer is locked, or **10 minutes** when only the keyboard is locked.
 - **Custom Global Shortcut** — Record your preferred lock/unlock shortcut (defaults: `⌃⌥⌘K` on macOS, `Ctrl+Alt+Shift+K` on Windows) and optionally enable **Launch at Login**.
-- **Safe & 100% Offline** — Zero network requests and zero telemetry. Automatically restores input on timeout, sleep, screen lock, user switching, or unexpected focus loss.
+- **Offline & Automatic Recovery** — Zero network requests and zero telemetry. Restores input on timeout, sleep, screen lock, and user switching; combined keyboard + pointer locks also end if the app loses foreground access.
 
 ---
 
@@ -141,12 +153,29 @@ Requires **macOS 13+** and Xcode or Command Line Tools providing **Swift 6**.
 # Run unit tests
 swift test
 
+# Fast incremental local app (reuses debug test artifacts)
+./build.sh --debug
+
 # Build release bundle -> dist/KeyboardClean.app
 ./build.sh
 open dist/KeyboardClean.app
 ```
 
 Keep the app at a consistent path after granting permissions. To preserve Accessibility / Input Monitoring permissions across local rebuilds, set `KEYBOARDCLEAN_SIGN_IDENTITY` to a signing certificate fingerprint or store it on a single line in `.keyboardclean-signing-identity` (gitignored).
+
+For a quick build without a Keychain signing prompt, use `KEYBOARDCLEAN_SIGN_IDENTITY="-" ./build.sh --debug`. Keep that ad-hoc build separate from the signed app you use for input permissions. Build scripts stop stalled signing calls after a bounded wait; set `KEYBOARDCLEAN_CODESIGN_TIMEOUT` to change that limit. Debug, native release, and Universal builds keep separate compilation caches.
+
+#### Screen Care: sandboxed macOS edition
+
+Requires macOS 14+. This target shares the window and icon utilities but does not link Direct's global input hooks or Touch Bar bridge.
+
+```sh
+swift test --package-path AppStore
+./scripts/build-app-store.sh --debug
+# Output: dist/app-store/KeyboardClean Screen Care.app
+```
+
+Use `./scripts/build-app-store.sh` for a native release build. The script caches compiled icon assets across rebuilds. When changing shared core code, run both the root and AppStore test suites.
 
 #### Signed & Notarized Universal Release DMG
 
