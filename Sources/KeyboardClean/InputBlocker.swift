@@ -30,6 +30,10 @@ final class InputBlocker: InputBlocking {
         .rotate, .beginGesture, .endGesture, .gesture, .magnify, .swipe, .smartMagnify,
         .pressure, .directTouch
     ]
+    // These AppKit kinds can be stripped from a HID tap even with input-control access.
+    // Request them where available; they must not invalidate an otherwise complete HID lock.
+    private static let appKitOnlyGestureMask = mask(for: [NSEvent.EventType.rotate, .smartMagnify, .pressure, .directTouch]
+        .map { UInt32($0.rawValue) })
     private static let corePointerMask = mask(for: pointerTypes.map(\.rawValue))
     private static let pointerMask = corePointerMask | mask(for: gestureTypes.map { UInt32($0.rawValue) })
 
@@ -39,6 +43,10 @@ final class InputBlocker: InputBlocking {
         // Keyboard events are needed even in pointer-only mode for hold-to-unlock.
         let keyboardAndSystem = recordingMask | mask(for: [systemDefinedType])
         return targets.includesPointer ? keyboardAndSystem | pointerMask : keyboardAndSystem
+    }
+
+    static func requiredMask(for targets: LockTargets) -> CGEventMask {
+        eventMask(for: targets) & ~appKitOnlyGestureMask
     }
 
     static func isPointerEvent(rawType: UInt32, subtype: Int16? = nil) -> Bool {
@@ -72,7 +80,7 @@ final class InputBlocker: InputBlocking {
     func start(targets: LockTargets, beforeAttempt: () -> Bool = { true }) -> Bool {
         stop()
         let installed = Self.installCleaningTap(for: targets, beforeAttempt: beforeAttempt) { events, location in
-            self.install(events: events, required: events, at: location)
+            self.install(events: events, required: Self.requiredMask(for: targets), at: location)
         }
         guard installed, beforeAttempt() else {
             stop()

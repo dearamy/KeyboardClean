@@ -102,7 +102,7 @@ Use **Quit KeyboardClean** from the menu bar icon to exit. Sleep, screen lock, a
 > - **Touch Bar**: Locking **Keyboard** on Touch Bar Macs replaces its strip with **Touch Bar Locked** until unlocked. Wait for that label before wiping. Because this uses an undocumented macOS API, availability can vary across macOS versions.
 > - **Hardware keys & Secure Input**: Avoid pressing **Touch ID** or the power button (macOS can still lock or sleep). Caps Lock may still toggle state, and active **Secure Keyboard Entry** (e.g., focused password fields) can prevent locking from starting.
 > - **Direct-hardware apps**: Apps that read hardware key state directly (such as single-modifier voice dictation shortcuts) may still detect pressed modifiers while cleaning.
-> - **Lock verification**: Cleaning requires a HID-level filtering tap with all requested event types. KeyboardClean refuses to start if that tap or a required Touch Bar lock cannot be established. If macOS disables the tap or the cleaning window disappears, cleaning ends and an interruption notice appears; stop wiping when that happens.
+> - **Lock verification**: Cleaning requires a HID-level filtering tap covering keys, modifiers, media controls and the selected pointer's clicks, movement, scrolling and HID gestures. AppKit-only gesture types are requested where macOS supports them. KeyboardClean refuses to start if required coverage or a required Touch Bar lock cannot be established. If macOS disables the tap or the cleaning window disappears, cleaning ends and an interruption notice appears; stop wiping when that happens.
 > - **Privacy**: KeyboardClean runs completely offline. Temporary key state stays strictly in memory to recognize the unlock hold and drain stray key-up events.
 
 ---

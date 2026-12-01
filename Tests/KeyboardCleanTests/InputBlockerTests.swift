@@ -56,31 +56,51 @@ final class InputBlockerTests: XCTestCase {
     func testPartialOrPassiveTapCannotPassCoverageVerification() {
         for targets in [LockTargets.both, .keyboardOnly, .pointerOnly] {
             let events = InputBlocker.eventMask(for: targets)
+            let required = InputBlocker.requiredMask(for: targets)
             var tap = CGEventTapInformation()
             tap.tappingProcess = getpid()
             tap.tapPoint = .cghidEventTap
             tap.options = .defaultTap
             tap.enabled = true
             tap.eventsOfInterest = events
-            XCTAssertTrue(InputBlocker.hasRequiredCoverage(tap, events: events, at: .cghidEventTap))
+            XCTAssertTrue(InputBlocker.hasRequiredCoverage(tap, events: required, at: .cghidEventTap))
 
-            // macOS may silently clear requested bits. Every selected category, including media,
-            // auxiliary mouse buttons and gestures, must be present before claiming a lock.
+            // Keys, media, core pointer events and HID gestures remain mandatory.
+            // AppKit-only gesture kinds may be absent from a HID tap.
             for bitIndex in 0..<CGEventMask.bitWidth {
                 let bit = CGEventMask(1) << bitIndex
                 guard events & bit != 0 else { continue }
                 tap.eventsOfInterest = events & ~bit
-                XCTAssertFalse(InputBlocker.hasRequiredCoverage(tap, events: events, at: .cghidEventTap))
+                XCTAssertEqual(InputBlocker.hasRequiredCoverage(tap, events: required, at: .cghidEventTap), required & bit == 0)
             }
             tap.eventsOfInterest = events
             tap.tapPoint = .cgSessionEventTap
-            XCTAssertFalse(InputBlocker.hasRequiredCoverage(tap, events: events, at: .cghidEventTap))
+            XCTAssertFalse(InputBlocker.hasRequiredCoverage(tap, events: required, at: .cghidEventTap))
             tap.tapPoint = .cghidEventTap
             tap.options = .listenOnly
-            XCTAssertFalse(InputBlocker.hasRequiredCoverage(tap, events: events, at: .cghidEventTap))
+            XCTAssertFalse(InputBlocker.hasRequiredCoverage(tap, events: required, at: .cghidEventTap))
             tap.options = .defaultTap
             tap.enabled = false
-            XCTAssertFalse(InputBlocker.hasRequiredCoverage(tap, events: events, at: .cghidEventTap))
+            XCTAssertFalse(InputBlocker.hasRequiredCoverage(tap, events: required, at: .cghidEventTap))
+        }
+    }
+
+    func testActualMacOS27HIDMaskAllowsAppKitOnlyOmissionsButRequiresSystemControls() {
+        // Captured from a signed, authorized HID tap on macOS 27.2.1. WindowServer
+        // removed rotate (18), smartMagnify (32), pressure (34), and directTouch (37).
+        var tap = CGEventTapInformation()
+        tap.tappingProcess = getpid()
+        tap.tapPoint = .cghidEventTap
+        tap.options = .defaultTap
+        tap.enabled = true
+        tap.eventsOfInterest = 0xee585cfe
+        let required = InputBlocker.requiredMask(for: .both)
+        XCTAssertTrue(InputBlocker.hasRequiredCoverage(tap, events: required, at: .cghidEventTap))
+        for type in [NSEvent.EventType.keyDown, .keyUp, .flagsChanged, .systemDefined,
+                     .mouseMoved, .leftMouseDown, .rightMouseUp, .scrollWheel, .gesture, .magnify, .swipe] {
+            var incomplete = tap
+            incomplete.eventsOfInterest &= ~(CGEventMask(1) << type.rawValue)
+            XCTAssertFalse(InputBlocker.hasRequiredCoverage(incomplete, events: required, at: .cghidEventTap), "\(type)")
         }
     }
 
