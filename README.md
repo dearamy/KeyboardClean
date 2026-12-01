@@ -92,7 +92,7 @@ Grab the latest prebuilt release from **[GitHub Releases](https://github.com/dea
    - **What to Lock**: Independently toggle **Keyboard** (also locks the Touch Bar on supported Macs) and **Trackpad & Mouse** (at least one must stay enabled).
    - **Lock & Unlock Shortcut**: Record any combination of **⌘** + at least one other modifier + a letter, number, or Space (default **`⌃⌥⌘K`**), or click **Reset**.
    - **Launch at Login**: Enable or manage startup directly via macOS Login Items.
-3. **Start cleaning**: Press and release your lock shortcut or click **Start Cleaning**. Wait for **Cleaning in Progress** before wiping.
+3. **Start cleaning**: Press and release your lock shortcut or click **Start Cleaning**. The macOS global shortcut **always locks the keyboard**, even if a previous button session selected only the pointer; it also locks the pointer when selected. Wait for **Keyboard Locked** before wiping keys. To keep typing while cleaning only the pointer, explicitly click **Lock Pointer Only**; its window warns **Keyboard Not Locked**.
 4. **Unlock**: Hold your lock shortcut for **2 seconds** or let the countdown finish. When only **Keyboard** is locked, the pointer remains active, you can click **End Cleaning**, and the lock auto-ends after 10 minutes. When **Trackpad & Mouse** is locked, cleaning auto-ends after 60 seconds (when both are locked, KeyboardClean comes to the front to freeze the cursor and restores input if it loses focus).
 
 Use **Quit KeyboardClean** from the menu bar icon to exit. Sleep, screen lock, and fast user switching always end an active cleaning session automatically.
@@ -102,6 +102,7 @@ Use **Quit KeyboardClean** from the menu bar icon to exit. Sleep, screen lock, a
 > - **Touch Bar**: Locking **Keyboard** on Touch Bar Macs replaces its strip with **Touch Bar Locked** until unlocked. Wait for that label before wiping. Because this uses an undocumented macOS API, availability can vary across macOS versions.
 > - **Hardware keys & Secure Input**: Avoid pressing **Touch ID** or the power button (macOS can still lock or sleep). Caps Lock may still toggle state, and active **Secure Keyboard Entry** (e.g., focused password fields) can prevent locking from starting.
 > - **Direct-hardware apps**: Apps that read hardware key state directly (such as single-modifier voice dictation shortcuts) may still detect pressed modifiers while cleaning.
+> - **Lock verification**: Cleaning requires a HID-level filtering tap with all requested event types. KeyboardClean refuses to start if that tap or a required Touch Bar lock cannot be established. If macOS disables the tap or the cleaning window disappears, cleaning ends and an interruption notice appears; stop wiping when that happens.
 > - **Privacy**: KeyboardClean runs completely offline. Temporary key state stays strictly in memory to recognize the unlock hold and drain stray key-up events.
 
 ---
@@ -183,6 +184,8 @@ Run `swift test` for hold-gesture logic, custom shortcut validation, settings pe
 
 - With Accessibility enabled, start cleaning with both **Keyboard** and **Trackpad & Mouse** enabled. Confirm typing, trackpad taps, clicks, drags, scrolling, pinch/swipe gestures, and an external mouse do not reach other apps. Test both the 2-second hold shortcut and the 60-second timeout, then verify normal input resumes cleanly.
 - In **Settings**, test locking only **Keyboard** (confirming pointer and **End Cleaning** stay usable), locking only **Trackpad & Mouse** (confirming typing reaches the foreground editor while pointer input is blocked), and recording a custom shortcut.
+- Save a **Trackpad & Mouse Only** selection, then use the global shortcut: confirm **Keyboard Locked**, blocked `⌘Space`, modifier/Fn changes and media keys, and a full keyboard + pointer lock. Explicit **Lock Pointer Only** must keep typing usable and prominently warn **Keyboard Not Locked**. The saved button selection must remain unchanged.
+- Verify an unavailable or incomplete HID tap or failed Touch Bar presentation never shows **Keyboard Locked**. During a lock, disable its event tap, hide its HUD, or revoke input access: confirm the interruption notice and restored input. Direct-hardware shortcuts and physical Touch ID / power keys remain outside the event-tap guarantee.
 - On a Touch Bar Mac, confirm **Touch Bar Locked** appears when **Keyboard** is locked and restores after unlocking, timeout, screen lock, or quit.
 - Test releasing early, holding the full 2 seconds, and pressing a stray key mid-hold. Repeat a session to ensure no leaked characters or accidental re-triggers occur.
 

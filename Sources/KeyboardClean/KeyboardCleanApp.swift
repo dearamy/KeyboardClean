@@ -73,12 +73,12 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         statusMenu.addItem(.separator())
         statusMenu.addItem(menuItem("Quit KeyboardClean", action: #selector(quit)))
         item.menu = statusMenu
-        controller.$display.map { display in
-            if case .locked = display { return true }
-            return false
+        controller.$display.map { display -> LockTargets? in
+            if case .locked(let targets, _, _, _, _) = display { return targets }
+            return nil
         }
         .removeDuplicates()
-        .sink { [weak self] locked in self?.updateStatusIcon(locked: locked) }
+        .sink { [weak self] targets in self?.updateStatusIcon(targets: targets) }
         .store(in: &subscriptions)
 
         controller.$display
@@ -96,9 +96,19 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         return item
     }
 
-    private func updateStatusIcon(locked: Bool) {
-        let label = locked ? "KeyboardClean — Cleaning Mode Active" : "KeyboardClean"
-        let image = MenuBarIcon.makeImage(locked: locked, accessibilityDescription: label)
+    private func updateStatusIcon(targets: LockTargets?) {
+        let label: String
+        switch targets {
+        case .some(let targets) where !targets.includesKeyboard:
+            label = "KeyboardClean — Pointer Locked; Keyboard Active"
+        case .some(let targets) where targets.includesPointer:
+            label = "KeyboardClean — Keyboard & Pointer Locked"
+        case .some:
+            label = "KeyboardClean — Keyboard Locked"
+        case .none:
+            label = "KeyboardClean"
+        }
+        let image = MenuBarIcon.makeImage(locked: targets != nil, accessibilityDescription: label)
         statusItem?.button?.image = image
         statusItem?.button?.toolTip = label
         statusItem?.button?.setAccessibilityLabel(label)
@@ -108,7 +118,8 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         switch controller.display {
         case .ready: toggleItem.title = "Start Cleaning (\(controller.targets.title))"
         case .preparing: toggleItem.title = "Cancel"
-        case .locked: toggleItem.title = "End Cleaning Mode"
+        case .locked(let targets, _, _, _, _):
+            toggleItem.title = targets.includesKeyboard ? "End Cleaning Mode" : "End Pointer Lock (Keyboard Active)"
         }
         toggleItem.action = controller.canEnd ? #selector(endFromMenu) : #selector(startFromMenu)
         toggleItem.isEnabled = controller.canStart || controller.canEnd

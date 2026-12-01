@@ -95,8 +95,10 @@ struct CleaningView: View {
         if isShowingSettings { return "Settings" }
         switch controller.display {
         case .ready: return "KeyboardClean"
-        case .preparing: return "Starting Cleaning"
-        case .locked: return "Cleaning in Progress"
+        case .preparing:
+            return controller.activeTargets.includesKeyboard ? "Starting Keyboard Lock" : "Keyboard Not Locked"
+        case .locked:
+            return controller.activeTargets.includesKeyboard ? "Keyboard Locked" : "Keyboard Not Locked"
         }
     }
 
@@ -222,6 +224,9 @@ struct CleaningView: View {
             if let tb = controller.touchBarNotice { return tb }
             if let check = controller.permissionCheck { return check.summary }
             if !controller.shortcutAvailable { return "Shortcut is in use by another app. Change it in Settings." }
+            if !controller.targets.includesKeyboard {
+                return "Shortcut locks the keyboard too. Use Lock Pointer Only to keep typing."
+            }
             return "Press \(controller.shortcut.label), then release all keys to start."
         }()
         let isWarn = (controller.notice != nil || controller.touchBarNotice != nil || !controller.shortcutAvailable)
@@ -265,7 +270,7 @@ struct CleaningView: View {
 
                         Text(controller.targets.help)
                             .font(.system(size: 13, weight: .regular))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(controller.targets.includesKeyboard ? Color.secondary : Color.orange)
                             .lineLimit(2)
                             .fixedSize(horizontal: false, vertical: true)
                     }
@@ -299,7 +304,7 @@ struct CleaningView: View {
 
             HStack(alignment: .center, spacing: 16) {
                 GlassPillButton(
-                    title: "Start Cleaning",
+                    title: controller.targets.includesKeyboard ? "Start Cleaning" : "Lock Pointer Only",
                     prominent: true,
                     disabled: !controller.canStart,
                     action: controller.startCleaning
@@ -429,7 +434,7 @@ struct CleaningView: View {
             if !controller.shortcutAvailable {
                 return "Current shortcut is in use by another app."
             }
-            return "Press & release to lock · Hold 2 seconds to unlock."
+            return "Shortcut always locks keyboard · Hold 2s to unlock."
         }()
         let scWarn = controller.shortcutFeedbackIsError || !controller.shortcutAvailable
         let canReset = controller.canResetShortcut && !controller.isRecordingShortcut
@@ -482,9 +487,11 @@ struct CleaningView: View {
                         .controlSize(.small)
                 }
 
-                Text(controller.lockGuardNotice ? "At least one item must stay selected." : controller.targets.help)
+                Text(controller.lockGuardNotice ? "At least one item must stay selected."
+                     : controller.targets.includesKeyboard ? controller.targets.help
+                     : "Button locks pointer only. Shortcut also locks keyboard.")
                     .font(.system(size: 11.5, weight: .regular))
-                    .foregroundStyle(controller.lockGuardNotice ? Color.orange : Color.secondary)
+                    .foregroundStyle(controller.lockGuardNotice || !controller.targets.includesKeyboard ? Color.orange : Color.secondary)
                     .lineLimit(1)
                     .truncationMode(.tail)
             }
@@ -619,6 +626,10 @@ struct CleaningView: View {
 
     private var preparingContent: some View {
         VStack(spacing: 0) {
+            if !controller.activeTargets.includesKeyboard {
+                pointerOnlyWarning
+                    .padding(.bottom, 8)
+            }
             Spacer(minLength: 8)
 
             FluidCountdownOrb(
@@ -627,7 +638,7 @@ struct CleaningView: View {
                 reduceTransparency: reduceTransparency
             )
 
-            Text(controller.targets.includesPointer
+            Text(controller.activeTargets.includesPointer
                  ? "Release \(controller.shortcut.label) and any held pointer buttons to start cleaning."
                  : "Release \(controller.shortcut.label) to start cleaning.")
                 .font(.system(size: 12.5, weight: .medium))
@@ -660,12 +671,16 @@ struct CleaningView: View {
             switch (targets.includesKeyboard, targets.includesPointer) {
             case (true, true): return "Keyboard & Pointer"
             case (true, false): return "Keyboard Locked"
-            case (false, true): return "Pointer Locked"
+            case (false, true): return "Pointer Only"
             case (false, false): return "Locked"
             }
         }()
 
         return VStack(spacing: 0) {
+            if !targets.includesKeyboard {
+                pointerOnlyWarning
+                    .padding(.bottom, 8)
+            }
             if let tbWarning = controller.touchBarNotice {
                 HStack(spacing: 5) {
                     Image(systemName: "exclamationmark.triangle.fill")
@@ -728,19 +743,25 @@ struct CleaningView: View {
                     action: controller.endFromWindow
                 )
                 .padding(.top, 16)
-            } else {
-                let caption: String = targets.includesKeyboard
-                    ? "Keyboard, trackpad & mouse paused · Touch ID can still lock your Mac"
-                    : "Trackpad & mouse paused · Keyboard stays active"
-                Text(caption)
-                    .font(.system(size: 11.5, weight: .regular))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .padding(.top, 16)
             }
+
+            Text(targets.includesKeyboard
+                 ? "Touch ID, power, and direct-hardware voice shortcuts may still respond."
+                 : "Trackpad & mouse paused · Keyboard stays active")
+                .font(.system(size: 11.5, weight: .regular))
+                .foregroundStyle(targets.includesKeyboard ? Color.secondary : Color.orange)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.top, 12)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var pointerOnlyWarning: some View {
+        Label("Keyboard NOT locked — do not wipe keys", systemImage: "exclamationmark.triangle.fill")
+            .font(.system(size: 13, weight: .semibold))
+            .foregroundStyle(Color.orange)
+            .multilineTextAlignment(.center)
     }
 
     private func shortcutParts(for shortcut: CleaningShortcut) -> [String] {

@@ -2,12 +2,24 @@ import AppKit
 import CoreGraphics
 import Foundation
 
-final class InputBlocker {
+protocol InputBlocking: AnyObject {
+    var shouldSuppress: ((KeyboardInput) -> Bool)? { get set }
+    var onDisabled: (() -> Void)? { get set }
+    var suppressPointer: Bool { get set }
+    var isActive: Bool { get }
+    func start(targets: LockTargets, beforeAttempt: () -> Bool) -> Bool
+    func startRecording() -> Bool
+    func stop()
+}
+
+final class InputBlocker: InputBlocking {
     var shouldSuppress: ((KeyboardInput) -> Bool)?
+    var onDisabled: (() -> Void)?
 
     static let systemDefinedType = UInt32(NSEvent.EventType.systemDefined.rawValue)
     static let auxiliaryMouseSubtype: Int16 = 7
     static let mediaKeySubtype: Int16 = 8
+    static let ejectKeySubtype: Int16 = 10
     private static let keyboardTypes: [CGEventType] = [.keyDown, .keyUp, .flagsChanged]
     private static let pointerTypes: [CGEventType] = [
         .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp,
@@ -21,14 +33,11 @@ final class InputBlocker {
     private static let corePointerMask = mask(for: pointerTypes.map(\.rawValue))
     private static let pointerMask = corePointerMask | mask(for: gestureTypes.map { UInt32($0.rawValue) })
 
-    static func requiredMask(for targets: LockTargets) -> CGEventMask {
-        // Keyboard events are always required so hold-to-unlock works in both full and pointer-only locks.
-        let keyboard = mask(for: keyboardTypes.map(\.rawValue))
-        return targets.includesPointer ? keyboard | corePointerMask : keyboard
-    }
+    private static let recordingMask = mask(for: keyboardTypes.map(\.rawValue))
 
     static func eventMask(for targets: LockTargets) -> CGEventMask {
-        let keyboardAndSystem = requiredMask(for: .keyboardOnly) | mask(for: [systemDefinedType])
+        // Keyboard events are needed even in pointer-only mode for hold-to-unlock.
+        let keyboardAndSystem = recordingMask | mask(for: [systemDefinedType])
         return targets.includesPointer ? keyboardAndSystem | pointerMask : keyboardAndSystem
     }
 
@@ -46,6 +55,7 @@ final class InputBlocker {
     private var port: CFMachPort?
     private var source: CFRunLoopSource?
     private var wasDisabled = false
+    private var generation: UInt64 = 0
     var suppressPointer = false
 
     var isActive: Bool {
@@ -61,25 +71,30 @@ final class InputBlocker {
     @discardableResult
     func start(targets: LockTargets, beforeAttempt: () -> Bool = { true }) -> Bool {
         stop()
-        let events = Self.eventMask(for: targets)
-        let required = Self.requiredMask(for: targets)
-        for location: CGEventTapLocation in [.cghidEventTap, .cgSessionEventTap] {
-            guard beforeAttempt() else { return false }
-            if install(events: events, required: required, at: location) {
-                guard beforeAttempt() else {
-                    stop()
-                    return false
-                }
-                return true
-            }
+        let installed = Self.installCleaningTap(for: targets, beforeAttempt: beforeAttempt) { events, location in
+            self.install(events: events, required: events, at: location)
         }
-        return false
+        guard installed, beforeAttempt() else {
+            stop()
+            return false
+        }
+        return true
+    }
+
+    static func installCleaningTap(
+        for targets: LockTargets,
+        beforeAttempt: () -> Bool,
+        install: (CGEventMask, CGEventTapLocation) -> Bool
+    ) -> Bool {
+        // A later session tap can miss system shortcuts. Refuse a partial lock instead of downgrading.
+        guard beforeAttempt() else { return false }
+        return install(eventMask(for: targets), .cghidEventTap)
     }
 
     @discardableResult
     func startRecording() -> Bool {
         stop()
-        let mask = Self.requiredMask(for: .keyboardOnly)
+        let mask = Self.recordingMask
         for location: CGEventTapLocation in [.cghidEventTap, .cgSessionEventTap] {
             if install(events: mask, required: mask, at: location) { return true }
         }
@@ -116,6 +131,7 @@ final class InputBlocker {
     }
 
     func stop() {
+        generation &+= 1
         if let source { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }
         if let port {
             CGEvent.tapEnable(tap: port, enable: false)
@@ -127,11 +143,18 @@ final class InputBlocker {
         suppressPointer = false
     }
 
-    private func handle(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
+    func handle(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
         let input: KeyboardInput
         switch type {
         case .tapDisabledByTimeout, .tapDisabledByUserInput:
+            guard !wasDisabled else { return Unmanaged.passUnretained(event) }
             wasDisabled = true
+            let disabledGeneration = generation
+            // Leave the tap callback promptly; never restart an interrupted lock silently.
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.generation == disabledGeneration, self.wasDisabled else { return }
+                self.onDisabled?()
+            }
             return Unmanaged.passUnretained(event)
         case .keyDown:
             input = .down(keyCode(for: event), flags: event.flags,
@@ -148,7 +171,9 @@ final class InputBlocker {
             if Self.isPointerEvent(rawType: type.rawValue, subtype: systemEvent.subtype.rawValue) {
                 return suppressPointer ? nil : Unmanaged.passUnretained(event)
             }
-            guard systemEvent.subtype.rawValue == Self.mediaKeySubtype else { return Unmanaged.passUnretained(event) }
+            guard [Self.mediaKeySubtype, Self.ejectKeySubtype].contains(systemEvent.subtype.rawValue) else {
+                return Unmanaged.passUnretained(event)
+            }
             input = .media
         default:
             if suppressPointer && Self.isPointerEvent(rawType: type.rawValue) { return nil }
@@ -171,9 +196,14 @@ final class InputBlocker {
         var taps = Array(repeating: CGEventTapInformation(), count: Int(count))
         guard CGGetEventTapList(count, &taps, &count) == .success else { return false }
         return taps.prefix(Int(count)).contains {
-            $0.tappingProcess == getpid() && $0.tapPoint == location &&
-                $0.options == .defaultTap && $0.enabled && ($0.eventsOfInterest & required) == required
+            hasRequiredCoverage($0, events: required, at: location)
         }
+    }
+
+    static func hasRequiredCoverage(_ tap: CGEventTapInformation, events: CGEventMask,
+                                    at location: CGEventTapLocation) -> Bool {
+        tap.tappingProcess == getpid() && tap.tapPoint == location &&
+            tap.options == .defaultTap && tap.enabled && (tap.eventsOfInterest & events) == events
     }
 
     deinit {

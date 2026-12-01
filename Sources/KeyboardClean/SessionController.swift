@@ -19,6 +19,7 @@ final class SessionController: ObservableObject {
         case releaseKeys
         case cursorUnavailable
         case hudUnavailable
+        case touchBarUnavailable
         case focusLost
         case interrupted
         case login(String)
@@ -32,7 +33,7 @@ final class SessionController: ObservableObject {
             case .accessRequired:
                 return "Approve KeyboardClean in the macOS prompt, then check again. If no prompt appears, open Privacy & Security."
             case .tapUnavailable:
-                return "macOS didn’t allow the selected input lock. Check Accessibility and Input Monitoring, then reopen KeyboardClean."
+                return "The full input lock couldn’t be verified. No cleaning lock was started. Check Accessibility and Input Monitoring, then reopen KeyboardClean."
             case .secureInput:
                 return "Secure Keyboard Entry is active. Leave the password field or close the app using secure input, then try again."
             case .releaseKeys:
@@ -41,10 +42,12 @@ final class SessionController: ObservableObject {
                 return "KeyboardClean couldn’t freeze the pointer. Bring its window to the front and try again."
             case .hudUnavailable:
                 return "KeyboardClean couldn’t show the cleaning window. Try again."
+            case .touchBarUnavailable:
+                return "The Touch Bar couldn’t be locked. Cleaning didn’t start. Stop wiping and try again."
             case .focusLost:
                 return "Cleaning ended when another app became active. Your keyboard and pointer are available again."
             case .interrupted:
-                return "Cleaning mode stopped. Input is available again."
+                return "Input lock stopped. Stop wiping — your keyboard and pointer are active again."
             case .login(let message):
                 return message
             }
@@ -54,6 +57,25 @@ final class SessionController: ObservableObject {
     struct PermissionCheck {
         let summary: String
         let checkedAt = Date()
+    }
+
+    @MainActor
+    struct Environment {
+        var uptime: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+        var canControlInput: () -> Bool = { InputAccess.canControlInput }
+        var secureInputIsOn: () -> Bool = { InputAccess.secureInputIsOn }
+        var shortcutIsReleased: (CleaningShortcut) -> Bool = { $0.isReleased }
+        var canStartLock: (CleaningShortcut) -> Bool = { $0.canStartLock }
+        var pointerButtonsAreReleased: () -> Bool = { InputBlocker.pointerButtonsAreReleased }
+        var appIsActive: () -> Bool = { NSApp.isActive }
+        var associatePointer: (Bool) -> Bool = { CGAssociateMouseAndMouseCursorPosition($0 ? 1 : 0) == .success }
+        var activateApp: () -> Void = {
+            if #available(macOS 14, *) {
+                NSApp.activate()
+            } else {
+                NSApp.activate(ignoringOtherApps: true)
+            }
+        }
     }
 
     private enum Phase {
@@ -89,9 +111,10 @@ final class SessionController: ObservableObject {
 
     private static let didRequestControlAccess = "didRequestControlAccessOnLaunch"
     private let settingsStore: SettingsStore
-    private let blocker = InputBlocker()
+    private let blocker: InputBlocking
     private let touchBarLock: TouchBarLock
-    private let hotKey = HotKeyManager()
+    private let hotKey: HotKeyRegistering
+    private let environment: Environment
     private var phase: Phase = .idle
     private var timer: Timer?
     private var timerInterval: TimeInterval = 0
@@ -105,7 +128,15 @@ final class SessionController: ObservableObject {
     private var recordingSwallowDeadline: TimeInterval = 0
     private var recordingPendingStop = false
 
-    private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
+    private var now: TimeInterval { environment.uptime() }
+
+    var activeTargets: LockTargets {
+        switch phase {
+        case .preparing(_, let targets, _, _): return targets
+        case .locked(let session): return session.targets
+        case .idle, .draining: return targets
+        }
+    }
 
     var hasTouchBarDisplay: Bool { touchBarLock.hasTouchBarDisplay }
     var needsLocalRecordingMonitor: Bool { isRecordingShortcut && !usesEventTapForRecording }
@@ -126,19 +157,39 @@ final class SessionController: ObservableObject {
         shortcut != .defaultLock
     }
 
-    init(settingsStore: SettingsStore = SettingsStore(), touchBarLock: TouchBarLock? = nil) {
+    init(
+        settingsStore: SettingsStore = SettingsStore(),
+        touchBarLock: TouchBarLock? = nil,
+        blocker: InputBlocking = InputBlocker(),
+        hotKey: HotKeyRegistering = HotKeyManager(),
+        environment: Environment? = nil
+    ) {
         self.settingsStore = settingsStore
         self.touchBarLock = touchBarLock ?? TouchBarLock()
+        self.blocker = blocker
+        self.hotKey = hotKey
+        self.environment = environment ?? Environment()
         let loaded = settingsStore.load()
         targets = loaded.targets
         shortcut = loaded.shortcut
 
-        hotKey.onPress = { [weak self] in self?.startCleaning() }
+        hotKey.onPress = { [weak self] in self?.startCleaningFromShortcut() }
         hotKey.onRecordedExistingPress = { [weak self] in
             guard let self, self.isRecordingShortcut else { return }
             self.cancelShortcutRecording(feedback: "Shortcut kept (\(self.shortcut.label)).", isError: false)
         }
         blocker.shouldSuppress = { [weak self] input in self?.filter(input) ?? false }
+        blocker.onDisabled = { [weak self] in
+            guard let self else { return }
+            switch self.phase {
+            case .preparing, .locked:
+                self.interrupt(.interrupted)
+            case .draining:
+                self.reset()
+            case .idle:
+                if self.usesEventTapForRecording { self.cancelShortcutRecording() }
+            }
+        }
     }
 
     func beginStandby() {
@@ -351,23 +402,30 @@ final class SessionController: ObservableObject {
     }
 
     func startCleaning() {
-        guard canStart, !targets.isEmpty else { return }
+        startCleaning(targets: targets)
+    }
+
+    private func startCleaningFromShortcut() {
+        startCleaning(targets: targets.shortcutTargets)
+    }
+
+    private func startCleaning(targets sessionTargets: LockTargets) {
+        guard canStart, !sessionTargets.isEmpty else { return }
         if isRecordingShortcut || recordingPendingStop || usesEventTapForRecording {
             cancelShortcutRecording()
         }
         isShowingSettings = false
         notice = nil
         permissionCheck = nil
-        guard InputAccess.canControlInput else {
+        guard environment.canControlInput() else {
             showNotice(.accessRequired)
             return
         }
-        guard !InputAccess.secureInputIsOn else {
+        guard !environment.secureInputIsOn() else {
             showNotice(.secureInput)
             return
         }
 
-        let sessionTargets = targets
         let sessionShortcut = shortcut
         nextSessionToken &+= 1
         if nextSessionToken == 0 { nextSessionToken = 1 }
@@ -382,7 +440,7 @@ final class SessionController: ObservableObject {
             confirmedHudToken = token
         }
         if sessionTargets.includesKeyboard && sessionTargets.includesPointer {
-            activateForPointerLock()
+            environment.activateApp()
         }
         tick()
         if canEnd { ensureTimer(interval: 0.05) }
@@ -460,12 +518,12 @@ final class SessionController: ObservableObject {
         setDisplay(.ready)
     }
 
-    private func tick() {
+    func tick() {
         let time = now
         switch phase {
         case .idle:
             if usesEventTapForRecording {
-                if !blocker.isActive || !NSApp.isActive {
+                if !blocker.isActive || !environment.appIsActive() {
                     cancelShortcutRecording()
                 } else if recordingPendingStop && (recordingSwallowedKey == nil || time >= recordingSwallowDeadline) {
                     finishRecordingCleanup(rearm: true)
@@ -486,8 +544,8 @@ final class SessionController: ObservableObject {
             } else {
                 hudReady = (confirmedHudToken == token)
             }
-            let released = sessionShortcut.canStartLock
-                && (!sessionTargets.includesPointer || InputBlocker.pointerButtonsAreReleased)
+            let released = environment.canStartLock(sessionShortcut)
+                && (!sessionTargets.includesPointer || environment.pointerButtonsAreReleased())
             let needsForeground = sessionTargets.includesKeyboard && sessionTargets.includesPointer
             // Re-sample elapsed time right after live HUD/input checks before acquiring hooks!
             let acquireTime = now
@@ -497,7 +555,7 @@ final class SessionController: ObservableObject {
                 } else {
                     interrupt(released ? .cursorUnavailable : .releaseKeys)
                 }
-            } else if hudReady && released && (!needsForeground || NSApp.isActive) {
+            } else if hudReady && released && (!needsForeground || environment.appIsActive()) {
                 startBlocking(token: token, targets: sessionTargets, shortcut: sessionShortcut, deadline: deadline)
             }
         case .locked(let session):
@@ -505,13 +563,17 @@ final class SessionController: ObservableObject {
                 interrupt(.interrupted)
                 return
             }
+            if let isHudVisibleForLock, !isHudVisibleForLock() {
+                interrupt(.interrupted)
+                return
+            }
             if time >= nextHealthCheck {
                 nextHealthCheck = time + 0.5
-                if !InputAccess.canControlInput {
+                if !environment.canControlInput() {
                     interrupt(.accessRequired)
                     return
                 }
-                if InputAccess.secureInputIsOn {
+                if environment.secureInputIsOn() {
                     interrupt(.secureInput)
                     return
                 }
@@ -540,7 +602,7 @@ final class SessionController: ObservableObject {
                                shortcut sessionShortcut: CleaningShortcut,
                                deadline: TimeInterval) {
         hotKey.unregister()
-        guard !InputAccess.secureInputIsOn else {
+        guard !environment.secureInputIsOn() else {
             interrupt(.secureInput)
             return
         }
@@ -553,7 +615,7 @@ final class SessionController: ObservableObject {
             return true
         }
         guard started else {
-            interrupt(expiredBeforeTap ? .releaseKeys : (InputAccess.canControlInput ? .tapUnavailable : .accessRequired))
+            interrupt(expiredBeforeTap ? .releaseKeys : (environment.canControlInput() ? .tapUnavailable : .accessRequired))
             return
         }
         if sessionTargets.includesPointer {
@@ -562,7 +624,7 @@ final class SessionController: ObservableObject {
                 return
             }
             if sessionTargets.includesKeyboard {
-                guard NSApp.isActive, CGAssociateMouseAndMouseCursorPosition(0) == .success else {
+                guard environment.appIsActive(), environment.associatePointer(false) else {
                     interrupt(.cursorUnavailable)
                     return
                 }
@@ -595,7 +657,11 @@ final class SessionController: ObservableObject {
                 interrupt(.releaseKeys)
                 return
             }
-            pendingTouchBarNotice = touchBarResult == .unavailable ? "Touch Bar lock is unavailable." : nil
+            guard touchBarResult != .unavailable else {
+                interrupt(.touchBarUnavailable)
+                return
+            }
+            pendingTouchBarNotice = nil
         } else {
             let stopped = touchBarLock.stop()
             guard case .preparing(let activeToken, _, _, _) = phase, activeToken == token else {
@@ -609,6 +675,21 @@ final class SessionController: ObservableObject {
             }
             // Do not clear a lingering restore failure from an earlier keyboard session unless dismissal succeeds now.
             pendingTouchBarNotice = stopped ? nil : "Touch Bar couldn't be restored. Quit KeyboardClean."
+        }
+        guard blocker.isActive,
+              isHudVisibleForLock?() ?? true,
+              !sessionTargets.includesKeyboard || !sessionTargets.includesPointer || environment.appIsActive() else {
+            interrupt(.interrupted)
+            return
+        }
+        guard environment.canControlInput(), !environment.secureInputIsOn() else {
+            interrupt(environment.canControlInput() ? .secureInput : .accessRequired)
+            return
+        }
+        guard environment.canStartLock(sessionShortcut),
+              !sessionTargets.includesPointer || environment.pointerButtonsAreReleased() else {
+            interrupt(.releaseKeys)
+            return
         }
         let lockTime = now
         guard lockTime < deadline else {
@@ -648,13 +729,14 @@ final class SessionController: ObservableObject {
                 return false
             }
             return filterRecordingEvent(event, at: time)
-        case .preparing:
-            return false
+        case .preparing(_, let targets, _, _):
+            // The tap may run while Touch Bar presentation is still completing.
+            return targets.includesKeyboard
         }
     }
 
     private func filterRecordingEvent(_ event: KeyboardInput, at time: TimeInterval) -> Bool {
-        guard NSApp.isActive else {
+        guard environment.appIsActive() else {
             cancelShortcutRecording()
             return false
         }
@@ -744,7 +826,7 @@ final class SessionController: ObservableObject {
         guard case .idle = phase, !isRecordingShortcut, !recordingPendingStop, !usesEventTapForRecording else {
             return
         }
-        guard shortcut.isReleased else {
+        guard environment.shortcutIsReleased(shortcut) else {
             ensureTimer(interval: 0.05)
             return
         }
@@ -792,18 +874,10 @@ final class SessionController: ObservableObject {
         }
     }
 
-    private func activateForPointerLock() {
-        if #available(macOS 14, *) {
-            NSApp.activate()
-        } else {
-            NSApp.activate(ignoringOtherApps: true)
-        }
-    }
-
     private func releasePointerAndTouchBar() {
         blocker.suppressPointer = false
         if cursorIsFrozen {
-            _ = CGAssociateMouseAndMouseCursorPosition(1)
+            _ = environment.associatePointer(true)
             cursorIsFrozen = false
         }
         touchBarNotice = touchBarLock.stop() ? nil : "Touch Bar couldn't be restored. Quit KeyboardClean."

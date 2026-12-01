@@ -31,6 +31,9 @@ struct LockTargets: Equatable, Hashable {
     var includesTouchBar: Bool { keyboard }
     var allowsPointerUnlock: Bool { !pointer }
 
+    // A global keyboard-cleaning shortcut must never reuse a pointer-only selection.
+    var shortcutTargets: LockTargets { LockTargets(keyboard: true, pointer: pointer) }
+
     var duration: TimeInterval {
         pointer ? 60 : 10 * 60
     }
@@ -39,7 +42,7 @@ struct LockTargets: Equatable, Hashable {
         switch (keyboard, pointer) {
         case (true, true): return "Keyboard, Trackpad & Mouse"
         case (true, false): return "Keyboard"
-        case (false, true): return "Trackpad & Mouse"
+        case (false, true): return "Trackpad & Mouse Only"
         case (false, false): return "None"
         }
     }
@@ -51,7 +54,7 @@ struct LockTargets: Equatable, Hashable {
         case (true, false):
             return "The trackpad and mouse stay active. Auto-unlocks in 10 minutes."
         case (false, true):
-            return "Locks trackpad and connected mice while keeping the keyboard active. Auto-unlocks in 60 seconds."
+            return "Keyboard is NOT locked. Clean only the trackpad and mouse. Auto-unlocks in 60 seconds."
         case (false, false):
             return ""
         }

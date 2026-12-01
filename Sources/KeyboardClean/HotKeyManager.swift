@@ -1,6 +1,14 @@
 import Carbon.HIToolbox
 
-final class HotKeyManager {
+protocol HotKeyRegistering: AnyObject {
+    var onPress: (() -> Void)? { get set }
+    var onRecordedExistingPress: (() -> Void)? { get set }
+    var isRecording: Bool { get set }
+    func register(_ shortcut: CleaningShortcut) -> Bool
+    func unregister()
+}
+
+final class HotKeyManager: HotKeyRegistering {
     var onPress: (() -> Void)?
     var onRecordedExistingPress: (() -> Void)?
     var isRecording = false
