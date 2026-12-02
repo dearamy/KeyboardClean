@@ -54,10 +54,27 @@ final class InputBlocker: InputBlocking {
         return rawType < CGEventMask.bitWidth && pointerMask & (CGEventMask(1) << rawType) != 0
     }
 
+    static let primaryMouseButtons: [CGMouseButton] = [.left, .right, .center]
+    static let extraMouseButtonMask: UInt = ~primaryMouseButtons.reduce(UInt(0)) {
+        $0 | (UInt(1) << UInt($1.rawValue))
+    }
+
     static var pointerButtonsAreReleased: Bool {
-        [CGMouseButton.left, .right, .center].allSatisfy {
-            !CGEventSource.buttonState(.hidSystemState, button: $0)
+        pointerButtonsAreReleased(for: .pointerOnly)
+    }
+
+    static func pointerButtonsAreReleased(
+        for targets: LockTargets,
+        isPrimaryButtonPressed: (CGMouseButton) -> Bool = {
+            CGEventSource.buttonState(.hidSystemState, button: $0)
+        },
+        pressedMouseButtonsMask: () -> UInt = {
+            UInt(bitPattern: NSEvent.pressedMouseButtons)
         }
+    ) -> Bool {
+        guard targets.includesPointer else { return true }
+        guard primaryMouseButtons.allSatisfy({ !isPrimaryButtonPressed($0) }) else { return false }
+        return (pressedMouseButtonsMask() & extraMouseButtonMask) == 0
     }
 
     private var port: CFMachPort?

@@ -1,5 +1,6 @@
 import AppKit
 import Carbon.HIToolbox
+import CoreGraphics
 import XCTest
 @testable import KeyboardClean
 
@@ -276,6 +277,141 @@ final class SessionControllerTests: XCTestCase {
         assertInputRestored(harness)
     }
 
+    func testGlobalShortcutPromotedToBothWaitsForSideButtonOrExpires() {
+        for releaseBeforeDeadline in [true, false] {
+            let harness = SessionHarness(targets: .pointerOnly)
+            defer { harness.cleanup() }
+            let controller = harness.controller
+            harness.pressedMouseButtonsMask = 1 << 3
+
+            harness.hotKey.onPress?()
+            XCTAssertEqual(controller.display, .preparing)
+            XCTAssertEqual(controller.activeTargets, .both)
+            XCTAssertTrue(harness.blocker.startedTargets.isEmpty)
+            XCTAssertTrue(harness.pointerAssociations.isEmpty)
+            XCTAssertGreaterThan(harness.pointerButtonProbeCount, 0)
+
+            if releaseBeforeDeadline {
+                // Primary bits in NSEvent.pressedMouseButtons alone must not block once HID primaries and extra bits are clear.
+                harness.pressedMouseButtonsMask = (1 << 0) | (1 << 1) | (1 << 2)
+                controller.tick()
+                assertLocked(controller, targets: .both)
+                XCTAssertEqual(controller.targets, .pointerOnly)
+                XCTAssertEqual(harness.blocker.startedTargets, [.both])
+                XCTAssertTrue(harness.blocker.suppressPointer)
+                XCTAssertEqual(harness.pointerAssociations, [false])
+                XCTAssertTrue(harness.blocker.send(.down(CGKeyCode(kVK_ANSI_A), flags: [], repeated: false)))
+            } else {
+                harness.time += 3
+                controller.tick()
+                XCTAssertEqual(controller.notice, .releaseKeys)
+                XCTAssertTrue(harness.blocker.startedTargets.isEmpty)
+                XCTAssertTrue(harness.pointerAssociations.isEmpty)
+                assertInputRestored(harness)
+            }
+        }
+    }
+
+    func testSideButtonPressedDuringAcquisitionPreventsLockCommitAndRestoresAllInput() {
+        for pressDuringTouchBar in [false, true] {
+            let harness = SessionHarness(targets: .both)
+            defer { harness.cleanup() }
+            harness.hasTouchBar = true
+            if pressDuringTouchBar {
+                harness.onTouchBarPresent = { harness.pressedMouseButtonsMask = 1 << 4 }
+            } else {
+                harness.blocker.onStart = { harness.pressedMouseButtonsMask = 1 << 3 }
+            }
+
+            harness.controller.startCleaning()
+
+            XCTAssertEqual(harness.controller.notice, .releaseKeys)
+            XCTAssertNil(harness.controller.touchBarNotice)
+            XCTAssertEqual(harness.blocker.startedTargets, [.both])
+            XCTAssertEqual(harness.touchBarPresentations, 1)
+            XCTAssertEqual(harness.touchBarDismissals, 1)
+            XCTAssertEqual(harness.pointerAssociations, [false, true])
+            XCTAssertTrue(harness.hotKey.isRegistered)
+            assertInputRestored(harness)
+        }
+    }
+
+    func testKeyboardOnlySkipsPointerButtonProbesAndLocksNormally() {
+        for viaShortcut in [false, true] {
+            let harness = SessionHarness(targets: .keyboardOnly)
+            defer { harness.cleanup() }
+            let controller = harness.controller
+            harness.pressedPrimaryButtons = [.left, .right, .center]
+            harness.pressedMouseButtonsMask = (1 << 0) | (1 << 3) | (1 << 4)
+
+            if viaShortcut {
+                harness.hotKey.onPress?()
+            } else {
+                controller.startCleaning()
+            }
+
+            assertLocked(controller, targets: .keyboardOnly)
+            XCTAssertEqual(harness.pointerButtonProbeCount, 0)
+            XCTAssertEqual(harness.blocker.startedTargets, [.keyboardOnly])
+            XCTAssertFalse(harness.blocker.suppressPointer)
+            XCTAssertTrue(harness.pointerAssociations.isEmpty)
+            XCTAssertTrue(harness.blocker.send(.down(CGKeyCode(kVK_ANSI_A), flags: [], repeated: false)))
+            XCTAssertTrue(harness.blocker.send(.up(CGKeyCode(kVK_ANSI_A))))
+
+            controller.endFromWindow()
+            XCTAssertEqual(harness.pointerButtonProbeCount, 0)
+            assertInputRestored(harness)
+        }
+    }
+
+    func testExplicitPointerOnlyWaitsForPointerButtonsAndAllowsNextSession() {
+        let harness = SessionHarness(targets: .pointerOnly)
+        defer { harness.cleanup() }
+        let controller = harness.controller
+
+        harness.pressedMouseButtonsMask = 1 << 3
+        controller.startCleaning()
+        XCTAssertEqual(controller.display, .preparing)
+        XCTAssertEqual(controller.activeTargets, .pointerOnly)
+        XCTAssertTrue(harness.blocker.startedTargets.isEmpty)
+        XCTAssertGreaterThan(harness.pointerButtonProbeCount, 0)
+
+        harness.time += 3
+        controller.tick()
+        XCTAssertEqual(controller.notice, .releaseKeys)
+        XCTAssertTrue(harness.blocker.startedTargets.isEmpty)
+        assertInputRestored(harness)
+
+        harness.pressedPrimaryButtons = [.left]
+        harness.pressedMouseButtonsMask = 1 << 4
+        controller.startCleaning()
+        XCTAssertEqual(controller.display, .preparing)
+        XCTAssertNil(controller.notice)
+        XCTAssertTrue(harness.blocker.startedTargets.isEmpty)
+
+        harness.pressedPrimaryButtons = []
+        controller.tick()
+        XCTAssertEqual(controller.display, .preparing)
+        XCTAssertTrue(harness.blocker.startedTargets.isEmpty)
+
+        harness.pressedMouseButtonsMask = 0
+        controller.tick()
+        assertLocked(controller, targets: .pointerOnly)
+        XCTAssertEqual(harness.blocker.startedTargets, [.pointerOnly])
+        XCTAssertTrue(harness.blocker.suppressPointer)
+        XCTAssertFalse(harness.blocker.send(.down(CGKeyCode(kVK_ANSI_A), flags: [], repeated: false)))
+        XCTAssertTrue(harness.pointerAssociations.isEmpty)
+        XCTAssertEqual(harness.touchBarPresentations, 0)
+
+        controller.endFromWindow()
+        assertInputRestored(harness)
+
+        controller.startCleaning()
+        assertLocked(controller, targets: .pointerOnly)
+        XCTAssertEqual(harness.blocker.startedTargets, [.pointerOnly, .pointerOnly])
+        XCTAssertTrue(harness.blocker.suppressPointer)
+    }
+
     private func assertLocked(_ controller: SessionController, targets: LockTargets,
                               file: StaticString = #filePath, line: UInt = #line) {
         guard case .locked(let actualTargets, _, _, _, _) = controller.display else {
@@ -309,6 +445,9 @@ private final class SessionHarness {
     var hasAccess = true
     var secureInput = false
     var keysReleased = true
+    var pressedPrimaryButtons: Set<CGMouseButton> = []
+    var pressedMouseButtonsMask: UInt = 0
+    var pointerButtonProbeCount = 0
     var hudVisible = true
     var appActive = true
     var hasTouchBar = false
@@ -325,7 +464,16 @@ private final class SessionHarness {
             secureInputIsOn: { [unowned self] in self.secureInput },
             shortcutIsReleased: { _ in true },
             canStartLock: { [unowned self] _ in self.keysReleased },
-            pointerButtonsAreReleased: { true },
+            pointerButtonsAreReleased: { [unowned self] in
+                self.pointerButtonProbeCount += 1
+                let pressedPrimary = self.pressedPrimaryButtons
+                let pressedMask = self.pressedMouseButtonsMask
+                return InputBlocker.pointerButtonsAreReleased(
+                    for: .pointerOnly,
+                    isPrimaryButtonPressed: { pressedPrimary.contains($0) },
+                    pressedMouseButtonsMask: { pressedMask }
+                )
+            },
             appIsActive: { [unowned self] in self.appActive },
             associatePointer: { [unowned self] associated in
                 self.pointerAssociations.append(associated)
@@ -404,6 +552,12 @@ private final class TestHotKey: HotKeyRegistering {
     var onPress: (() -> Void)?
     var onRecordedExistingPress: (() -> Void)?
     var isRecording = false
-    func register(_ shortcut: CleaningShortcut) -> Bool { true }
-    func unregister() {}
+    var isRegistered = false
+    func register(_ shortcut: CleaningShortcut) -> Bool {
+        isRegistered = true
+        return true
+    }
+    func unregister() {
+        isRegistered = false
+    }
 }

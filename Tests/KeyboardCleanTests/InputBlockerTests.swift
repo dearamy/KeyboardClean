@@ -174,4 +174,109 @@ final class InputBlockerTests: XCTestCase {
         }
         await fulfillment(of: [flushed], timeout: 2)
     }
+
+    func testPrimaryPointerButtonsBlockStartOnlyWhenPointerIsLocked() {
+        for pressedButton in [CGMouseButton.left, .right, .center] {
+            let primaryProbe: (CGMouseButton) -> Bool = { $0 == pressedButton }
+            XCTAssertFalse(
+                InputBlocker.pointerButtonsAreReleased(
+                    for: .pointerOnly,
+                    isPrimaryButtonPressed: primaryProbe,
+                    pressedMouseButtonsMask: { 0 }
+                ),
+                "Expected primary button \(pressedButton.rawValue) to block pointer-only lock"
+            )
+            XCTAssertFalse(
+                InputBlocker.pointerButtonsAreReleased(
+                    for: .both,
+                    isPrimaryButtonPressed: primaryProbe,
+                    pressedMouseButtonsMask: { 0 }
+                ),
+                "Expected primary button \(pressedButton.rawValue) to block combined lock"
+            )
+            XCTAssertTrue(
+                InputBlocker.pointerButtonsAreReleased(
+                    for: .keyboardOnly,
+                    isPrimaryButtonPressed: primaryProbe,
+                    pressedMouseButtonsMask: { 0 }
+                ),
+                "Expected primary button \(pressedButton.rawValue) not to block keyboard-only lock"
+            )
+        }
+    }
+
+    func testSidePointerButtonsBlockStartOnlyWhenPointerIsLocked() {
+        for buttonIndex in [3, 4, 31] {
+            let mask = UInt(1) << UInt(buttonIndex)
+            XCTAssertNotEqual(InputBlocker.extraMouseButtonMask & mask, 0, "button \(buttonIndex)")
+            XCTAssertFalse(
+                InputBlocker.pointerButtonsAreReleased(
+                    for: .pointerOnly,
+                    isPrimaryButtonPressed: { _ in false },
+                    pressedMouseButtonsMask: { mask }
+                ),
+                "Expected side button \(buttonIndex) to block pointer-only lock"
+            )
+            XCTAssertFalse(
+                InputBlocker.pointerButtonsAreReleased(
+                    for: .both,
+                    isPrimaryButtonPressed: { _ in false },
+                    pressedMouseButtonsMask: { mask }
+                ),
+                "Expected side button \(buttonIndex) to block combined lock"
+            )
+            XCTAssertTrue(
+                InputBlocker.pointerButtonsAreReleased(
+                    for: .keyboardOnly,
+                    isPrimaryButtonPressed: { _ in false },
+                    pressedMouseButtonsMask: { mask }
+                ),
+                "Expected side button \(buttonIndex) not to block keyboard-only lock"
+            )
+        }
+    }
+
+    func testReleasedPointerButtonsAllowStartAndKeyboardOnlySkipsButtonProbes() {
+        XCTAssertTrue(
+            InputBlocker.pointerButtonsAreReleased(
+                for: .pointerOnly,
+                isPrimaryButtonPressed: { _ in false },
+                pressedMouseButtonsMask: { 0 }
+            )
+        )
+        XCTAssertTrue(
+            InputBlocker.pointerButtonsAreReleased(
+                for: .both,
+                isPrimaryButtonPressed: { _ in false },
+                pressedMouseButtonsMask: { 0 }
+            )
+        )
+
+        // Primary bits (0...2) in NSEvent.pressedMouseButtons do not override the primary HID check.
+        let primaryOnlyMask: UInt = (1 << 0) | (1 << 1) | (1 << 2)
+        XCTAssertEqual(InputBlocker.extraMouseButtonMask & primaryOnlyMask, 0)
+        XCTAssertTrue(
+            InputBlocker.pointerButtonsAreReleased(
+                for: .both,
+                isPrimaryButtonPressed: { _ in false },
+                pressedMouseButtonsMask: { primaryOnlyMask }
+            )
+        )
+
+        var probeCount = 0
+        XCTAssertTrue(
+            InputBlocker.pointerButtonsAreReleased(
+                for: .keyboardOnly,
+                isPrimaryButtonPressed: { _ in
+                    probeCount += 1
+                    return true
+                },
+                pressedMouseButtonsMask: {
+                    probeCount += 1
+                    return UInt.max
+                }
+            )
+        )
+        XCTAssertEqual(probeCount, 0)
+    }
 }
