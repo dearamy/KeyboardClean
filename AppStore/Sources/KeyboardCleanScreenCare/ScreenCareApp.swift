@@ -33,7 +33,7 @@ private final class ScreenCareAppDelegate: NSObject, NSApplicationDelegate, NSMe
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         controller.onStartOverlay = { [weak self] displayIDs in
-            self?.presentOverlays(for: displayIDs)
+            self?.presentOverlays(for: displayIDs) ?? false
         }
         controller.onEndOverlay = { [weak self] reopenControlWindow in
             self?.dismissOverlays(reopenControlWindow: reopenControlWindow)
@@ -209,21 +209,35 @@ private final class ScreenCareAppDelegate: NSObject, NSApplicationDelegate, NSMe
 
     // MARK: - Full-Screen Cleaning Overlays
 
-    private func presentOverlays(for displayIDs: [UInt32]) {
-        dismissOverlays(reopenControlWindow: false)
-        mainWindow?.orderOut(nil)
-
-        let idSet = Set(displayIDs)
-        let matchingScreens = NSScreen.screens.filter { screen in
-            guard let id = ScreenCareController.screenDisplayID(screen) else { return false }
-            return idSet.contains(id)
+    private func presentOverlays(for displayIDs: [UInt32]) -> Bool {
+        let presentationGeneration = controller.sessionGeneration
+        func isPresentationStillCurrent() -> Bool {
+            controller.isCleaning && controller.sessionGeneration == presentationGeneration
         }
-        let targetScreens = matchingScreens.isEmpty ? Array(NSScreen.screens.prefix(1)) : matchingScreens
-        let hudScreen = targetScreens.first(where: { $0 == NSScreen.main }) ?? targetScreens.first
+
+        guard let targetScreens = matchOverlayScreens(
+            for: displayIDs,
+            in: NSScreen.screens.map { (id: ScreenCareController.screenDisplayID($0), screen: $0) }
+        ), isPresentationStillCurrent() else {
+            return false
+        }
+
+        dismissOverlays(reopenControlWindow: false)
+        guard isPresentationStillCurrent() else { return false }
+        mainWindow?.orderOut(nil)
+        guard isPresentationStillCurrent() else {
+            return false
+        }
+
+        let mainDisplayID = NSScreen.main.flatMap { ScreenCareController.screenDisplayID($0) }
+        let hudScreen = targetScreens.first(where: { $0 == NSScreen.main })
+            ?? targetScreens.first(where: { mainDisplayID != nil && ScreenCareController.screenDisplayID($0) == mainDisplayID })
+            ?? targetScreens.first
 
         // Cover menu bar & Dock cleanly while staying below Force Quit / system screen lock.
         let overlayLevel = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.mainMenuWindow)) + 1)
 
+        var createdWindows: [NSWindow] = []
         var keyCandidate: NSWindow?
         for screen in targetScreens {
             let showsHUD = (screen == hudScreen)
@@ -243,33 +257,72 @@ private final class ScreenCareAppDelegate: NSObject, NSApplicationDelegate, NSMe
             window.level = overlayLevel
             window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
             window.onEscape = { [weak self] in
-                self?.controller.endCleaning(completed: false)
+                guard let controller = self?.controller, controller.sessionGeneration == presentationGeneration else { return }
+                controller.endCleaning(completed: false)
             }
             let host = NSHostingView(
                 rootView: ScreenCareOverlayView(controller: controller, showsHUD: showsHUD)
             )
             host.frame = NSRect(origin: .zero, size: screen.frame.size)
             window.contentView = host
-            overlayWindows.append(window)
+            createdWindows.append(window)
             if showsHUD {
                 keyCandidate = window
             }
         }
 
+        guard isPresentationStillCurrent() else {
+            tearDownOverlayWindows(createdWindows)
+            return false
+        }
+
+        overlayWindows = createdWindows
+
         NSApp.activate()
-        for window in overlayWindows where window !== keyCandidate {
+        guard isPresentationStillCurrent() else {
+            tearDownOverlayWindows(createdWindows)
+            return false
+        }
+
+        for window in createdWindows where window !== keyCandidate {
+            guard isPresentationStillCurrent() else {
+                tearDownOverlayWindows(createdWindows)
+                return false
+            }
             window.orderFrontRegardless()
         }
+
+        guard isPresentationStillCurrent() else {
+            tearDownOverlayWindows(createdWindows)
+            return false
+        }
         keyCandidate?.makeKeyAndOrderFront(nil)
+
+        guard isPresentationStillCurrent() else {
+            tearDownOverlayWindows(createdWindows)
+            return false
+        }
+        return true
     }
 
-    private func dismissOverlays(reopenControlWindow: Bool = true) {
-        for window in overlayWindows {
+    private func tearDownOverlayWindows(_ windows: [NSWindow]) {
+        overlayWindows.removeAll { existing in
+            windows.contains { $0 === existing }
+        }
+        for window in windows {
             window.orderOut(nil)
             window.contentView = nil
         }
+    }
+
+    private func dismissOverlays(reopenControlWindow: Bool = true) {
+        let windows = overlayWindows
         overlayWindows.removeAll()
-        if reopenControlWindow {
+        for window in windows {
+            window.orderOut(nil)
+            window.contentView = nil
+        }
+        if reopenControlWindow && !controller.isCleaning {
             showMainWindow()
         }
     }
@@ -332,6 +385,40 @@ private final class ScreenCareAppDelegate: NSObject, NSApplicationDelegate, NSMe
     @objc private func quitApp() {
         NSApp.terminate(nil)
     }
+}
+
+/// Matches each unique requested display ID 1-to-1 against live screens,
+/// deduplicating mirrored/duplicate entries and failing if any requested ID is missing.
+func matchOverlayScreens<Screen>(
+    for requestedDisplayIDs: [UInt32],
+    in liveScreens: [(id: UInt32?, screen: Screen)]
+) -> [Screen]? {
+    var uniqueRequestedIDs: [UInt32] = []
+    var seenRequested = Set<UInt32>()
+    for id in requestedDisplayIDs {
+        if seenRequested.insert(id).inserted {
+            uniqueRequestedIDs.append(id)
+        }
+    }
+    guard !uniqueRequestedIDs.isEmpty else { return nil }
+
+    var liveByID: [UInt32: Screen] = [:]
+    for entry in liveScreens {
+        guard let id = entry.id else { continue }
+        if liveByID[id] == nil {
+            liveByID[id] = entry.screen
+        }
+    }
+
+    var matched: [Screen] = []
+    matched.reserveCapacity(uniqueRequestedIDs.count)
+    for id in uniqueRequestedIDs {
+        guard let screen = liveByID[id] else {
+            return nil
+        }
+        matched.append(screen)
+    }
+    return matched
 }
 
 private final class ScreenCarePanel: NSPanel {

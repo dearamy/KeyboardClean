@@ -565,6 +565,15 @@ struct ScreenCareControlView: View {
 
 // MARK: - Full-Screen Inspection Surface & Floating Cleaning HUD
 
+enum ScreenCareHUDCadence: Equatable, Sendable {
+    case oneHertz
+    case animated
+
+    static func resolved(for session: ScreenCareSession, reduceMotion: Bool) -> Self {
+        session.deadline == nil || reduceMotion ? .oneHertz : .animated
+    }
+}
+
 struct ScreenCareOverlayView: View {
     @ObservedObject var controller: ScreenCareController
     let showsHUD: Bool
@@ -614,11 +623,12 @@ struct ScreenCareOverlayView: View {
 
     @ViewBuilder
     private func floatingHUD(session: ScreenCareSession) -> some View {
-        if reduceMotion {
+        switch ScreenCareHUDCadence.resolved(for: session, reduceMotion: reduceMotion) {
+        case .oneHertz:
             TimelineView(.periodic(from: .now, by: 1.0)) { _ in
                 floatingHUDContent(session: session)
             }
-        } else {
+        case .animated:
             TimelineView(.animation) { _ in
                 floatingHUDContent(session: session)
             }

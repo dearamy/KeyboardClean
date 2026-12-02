@@ -21,19 +21,32 @@ final class ScreenCareController: ObservableObject {
     @Published private(set) var loginStatus: SMAppService.Status = SMAppService.mainApp.status
     @Published private(set) var loginFeedback: String?
 
-    var onStartOverlay: (([UInt32]) -> Void)?
+    typealias ExpirationTimerCancel = () -> Void
+    typealias ExpirationTimerScheduler = (TimeInterval, @escaping @MainActor () -> Void) -> ExpirationTimerCancel
+
+    static let minimumTimerInterval: TimeInterval = 0.01
+
+    var onStartOverlay: (([UInt32]) -> Bool)?
     var onEndOverlay: ((Bool) -> Void)?
 
     private let settingsStore: ScreenCareSettingsStore
     private let clock: () -> TimeInterval
     private let isAppActive: @MainActor () -> Bool
+    private let scheduleExpirationTimer: ExpirationTimerScheduler
     private var activeTargetDisplayIDs: Set<UInt32> = []
     private var activeTargetSnapshot: [DisplayDescriptor] = []
-    private var timer: Timer?
+    private var overlayPresented = false
+    private(set) var sessionGeneration: UInt64 = 0
+    private var nextTimerToken: UInt64 = 0
+    private var activeTimerToken: UInt64?
+    private var expirationTimerCancel: ExpirationTimerCancel?
     private var localKeyMonitor: Any?
     private var keepDisplayAwake: NSObjectProtocol?
 
     var isCleaning: Bool { activeSession != nil }
+    var hasActiveExpirationTimer: Bool { expirationTimerCancel != nil }
+    var hasLocalKeyMonitor: Bool { localKeyMonitor != nil }
+    var hasDisplayAwakeActivity: Bool { keepDisplayAwake != nil }
 
     var isChinese: Bool {
         language.resolvedIsChinese()
@@ -50,11 +63,13 @@ final class ScreenCareController: ObservableObject {
     init(
         settingsStore: ScreenCareSettingsStore = ScreenCareSettingsStore(),
         clock: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
-        isAppActive: @escaping @MainActor () -> Bool = { NSApp.isActive }
+        isAppActive: @escaping @MainActor () -> Bool = { NSApp.isActive },
+        scheduleExpirationTimer: @escaping ExpirationTimerScheduler = ScreenCareController.defaultExpirationTimerScheduler
     ) {
         self.settingsStore = settingsStore
         self.clock = clock
         self.isAppActive = isAppActive
+        self.scheduleExpirationTimer = scheduleExpirationTimer
 
         let loaded = settingsStore.load()
         self.selectedSurface = loaded.defaultSurface
@@ -201,7 +216,9 @@ final class ScreenCareController: ObservableObject {
         let targetIDs = selectedDisplayTarget.resolvedDisplayIDs(from: displays)
         guard !targetIDs.isEmpty else { return }
 
-        isShowingSettings = false
+        sessionGeneration &+= 1
+        let generation = sessionGeneration
+
         activeTargetDisplayIDs = Set(targetIDs)
         activeTargetSnapshot = displays.filter { activeTargetDisplayIDs.contains($0.id) }
         let startedAt = clock()
@@ -211,33 +228,45 @@ final class ScreenCareController: ObservableObject {
             startedAt: startedAt
         )
 
-        keepDisplayAwake = ProcessInfo.processInfo.beginActivity(
-            options: [.idleDisplaySleepDisabled, .userInitiatedAllowingIdleSystemSleep],
-            reason: "Active screen cleaning session"
-        )
+        let presented = onStartOverlay?(targetIDs) ?? true
+        guard sessionGeneration == generation, activeSession != nil else { return }
+
+        guard presented else {
+            clearSession()
+            return
+        }
+
+        overlayPresented = true
+        isShowingSettings = false
+        beginDisplayActivity()
         installLocalKeyMonitor()
-        startSessionTimer()
-        onStartOverlay?(targetIDs)
+        scheduleExpirationTimerIfNeeded(for: generation)
     }
 
     func endCleaning(completed: Bool = false, reopenControlWindow: Bool = true) {
         guard let session = activeSession else { return }
-        let elapsed = session.elapsedSeconds(at: clock())
-        activeSession = nil
-        activeTargetDisplayIDs.removeAll()
-        activeTargetSnapshot.removeAll()
+        // AppKit can interrupt a start while the windows are still being presented.
+        let shouldCount = overlayPresented && (completed || session.elapsedSeconds(at: clock()) >= 5)
+        let shouldReopen = overlayPresented && reopenControlWindow
+        clearSession()
+        onEndOverlay?(shouldReopen)
 
-        stopSessionTimer()
-        removeLocalKeyMonitor()
-        endDisplayActivity()
-        onEndOverlay?(reopenControlWindow)
-
-        // Count a session as completed if it timed out naturally or ran at least 5 seconds.
-        if completed || elapsed >= 5 {
+        if shouldCount {
             completedSessionsCount += 1
             lastCleanedDate = Date()
             persistSettings()
         }
+    }
+
+    private func clearSession() {
+        sessionGeneration &+= 1
+        overlayPresented = false
+        activeSession = nil
+        activeTargetDisplayIDs.removeAll()
+        activeTargetSnapshot.removeAll()
+        stopSessionTimer()
+        removeLocalKeyMonitor()
+        endDisplayActivity()
     }
 
     func handleApplicationDidResignActive() {
@@ -333,18 +362,78 @@ final class ScreenCareController: ObservableObject {
         }
     }
 
-    private func startSessionTimer() {
-        stopSessionTimer()
-        let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.tick() }
+    nonisolated static func defaultExpirationTimerScheduler(
+        delay: TimeInterval,
+        fire: @escaping @MainActor () -> Void
+    ) -> ExpirationTimerCancel {
+        let timer = Timer(timeInterval: delay, repeats: false) { _ in
+            MainActor.assumeIsolated { fire() }
         }
-        self.timer = timer
         RunLoop.main.add(timer, forMode: .common)
+        return {
+            timer.invalidate()
+        }
+    }
+
+    private func scheduleExpirationTimerIfNeeded(for generation: UInt64) {
+        stopSessionTimer()
+        guard sessionGeneration == generation,
+              let session = activeSession,
+              let deadline = session.deadline else {
+            return
+        }
+
+        let current = clock()
+        if session.isExpired(at: current) {
+            endCleaning(completed: true, reopenControlWindow: isAppActive())
+            return
+        }
+
+        let delay = max(Self.minimumTimerInterval, deadline - current)
+        nextTimerToken &+= 1
+        let token = nextTimerToken
+        activeTimerToken = token
+
+        let cancel = scheduleExpirationTimer(delay) { [weak self] in
+            self?.handleScheduledExpiration(generation: generation, timerToken: token)
+        }
+        if sessionGeneration == generation && activeTimerToken == token {
+            expirationTimerCancel = cancel
+        } else {
+            cancel()
+        }
+    }
+
+    private func handleScheduledExpiration(generation: UInt64, timerToken: UInt64) {
+        guard sessionGeneration == generation,
+              activeTimerToken == timerToken,
+              let session = activeSession else {
+            return
+        }
+
+        stopSessionTimer()
+
+        let current = clock()
+        if session.isExpired(at: current) {
+            endCleaning(completed: true, reopenControlWindow: isAppActive())
+        } else {
+            scheduleExpirationTimerIfNeeded(for: generation)
+        }
     }
 
     private func stopSessionTimer() {
-        timer?.invalidate()
-        timer = nil
+        activeTimerToken = nil
+        let cancel = expirationTimerCancel
+        expirationTimerCancel = nil
+        cancel?()
+    }
+
+    private func beginDisplayActivity() {
+        endDisplayActivity()
+        keepDisplayAwake = ProcessInfo.processInfo.beginActivity(
+            options: [.idleDisplaySleepDisabled, .userInitiatedAllowingIdleSystemSleep],
+            reason: "Active screen cleaning session"
+        )
     }
 
     private func endDisplayActivity() {
