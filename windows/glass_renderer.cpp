@@ -1,4 +1,5 @@
 #include "glass_renderer.hpp"
+#include "backdrop_capture_utils.hpp"
 #include "liquid_glass_shader.hpp"
 #if __has_include("liquid_glass_bytecode.hpp")
 #include "liquid_glass_bytecode.hpp"
@@ -21,6 +22,7 @@
 #include <cmath>
 #include <cstring>
 #include <cwchar>
+#include <type_traits>
 #include <vector>
 
 #ifndef DWMWA_USE_HOSTBACKDROPBRUSH
@@ -1107,6 +1109,7 @@ bool GlassRenderer::createLiquidShaderPipeline() {
 }
 
 void GlassRenderer::captureWorkerLoop() {
+    static_assert(std::is_same_v<BYTE, std::uint8_t>, "BYTE must match std::uint8_t for BGRA buffer handoff");
     // Worker owns its own isolated D3D11 device + persistent reused IDXGIOutputDuplication:
     // ZERO UI-thread DwmFlush / DuplicateOutput / AcquireNextFrame / BitBlt stalls!
     ComPtr<ID3D11Device> dupDev;
@@ -1115,10 +1118,20 @@ void GlassRenderer::captureWorkerLoop() {
     ComPtr<ID3D11Texture2D> dupStaging;
     HMONITOR dupMon = nullptr;
     UINT stagingW = 0, stagingH = 0;
+    DXGI_FORMAT stagingFormat = DXGI_FORMAT_UNKNOWN;
 
     const auto resetDup = [&]() {
         dup.reset();
         dupMon = nullptr;
+    };
+    const auto resetDupDevice = [&]() {
+        resetDup();
+        dupStaging.reset();
+        stagingW = 0;
+        stagingH = 0;
+        stagingFormat = DXGI_FORMAT_UNKNOWN;
+        dupCtx.reset();
+        dupDev.reset();
     };
     const auto ensureDupDevice = [&]() -> bool {
         if (dupDev && dupCtx) return true;
@@ -1156,48 +1169,6 @@ void GlassRenderer::captureWorkerLoop() {
             break;
         }
         return false;
-    };
-
-    // Exact full-frame non-black admission check (zero skipped pixels; returns immediately on first lit pixel!).
-    const auto pixelsHaveNonZero = [](const BYTE* px, int w, int h, UINT pitch) -> bool {
-        const std::size_t rowBytes = static_cast<std::size_t>(w) * 4;
-        for (int y = 0; y < h; ++y) {
-            const BYTE* row = px + static_cast<std::size_t>(y) * pitch;
-            std::size_t i = 0;
-            for (; i + 16 <= rowBytes; i += 16) {
-                std::uint64_t v0 = 0, v1 = 0;
-                std::memcpy(&v0, row + i, 8);
-                std::memcpy(&v1, row + i + 8, 8);
-                if (((v0 | v1) & 0x00FFFFFF00FFFFFFULL) != 0) return true;
-            }
-            for (; i + 4 <= rowBytes; i += 4) {
-                if (row[i] | row[i + 1] | row[i + 2]) return true;
-            }
-        }
-        return false;
-    };
-    // Exact full-frame hash (zero skipped pixels!) so even a 1x1 pixel desktop update is detected reliably.
-    const auto hashFullFrame = [](const BYTE* px, std::size_t byteCount) -> std::uint64_t {
-        std::uint64_t h0 = 14695981039346656037ULL;
-        std::uint64_t h1 = 1099511628211ULL ^ 0x9E3779B97F4A7C15ULL;
-        std::size_t i = 0;
-        for (; i + 16 <= byteCount; i += 16) {
-            std::uint64_t v0 = 0, v1 = 0;
-            std::memcpy(&v0, px + i, 8);
-            std::memcpy(&v1, px + i + 8, 8);
-            // Mask out alpha channel byte (xRGB/BGRA byte 3 & 7) so only visible RGB differences trigger refresh.
-            v0 &= 0x00FFFFFF00FFFFFFULL;
-            v1 &= 0x00FFFFFF00FFFFFFULL;
-            h0 = (h0 ^ v0) * 1099511628211ULL;
-            h1 = (h1 ^ v1) * 1099511628211ULL;
-        }
-        for (; i + 4 <= byteCount; i += 4) {
-            std::uint32_t v = 0;
-            std::memcpy(&v, px + i, 4);
-            v &= 0x00FFFFFFu;
-            h0 = (h0 ^ v) * 1099511628211ULL;
-        }
-        return h0 ^ (h1 + 0x9E3779B97F4A7C15ULL + (h0 << 6) + (h0 >> 2));
     };
 
     std::uint64_t handledReqSeq = 0;
@@ -1300,14 +1271,17 @@ void GlassRenderer::captureWorkerLoop() {
 
         // Atomically mark captureInFlight_ under captureMutex_ ONLY if capture is still active & un-invalidated.
         // setBackdropCaptureActive(false) waits for !captureInFlight_, guaranteeing ZERO post-pause exclusion/read calls!
+        bool hasValidPendingOnTarget = false;
         {
             std::lock_guard<std::mutex> lk(captureMutex_);
             if (captureStop_ || captureStopWhenRestored_ || !captureActive_
                 || captureInvalidationEpoch_ != snapEpoch || captureTargetMon_ != targetMon) {
                 continue;
             }
+            hasValidPendingOnTarget = pendingFrame_.valid && (pendingFrame_.monitor == targetMon);
             captureInFlight_ = true;
         }
+        const bool hasPublishedSameMon = lastPublishedMon == targetMon && hasValidPendingOnTarget;
 
         // Strict serialized self-exclusion: NEVER capture if WDA_EXCLUDEFROMCAPTURE fails!
         if (!SetWindowDisplayAffinity(hwnd_, kExcludeFromCapture)) {
@@ -1331,73 +1305,122 @@ void GlassRenderer::captureWorkerLoop() {
         DwmFlush();
 
         std::vector<BYTE> capturedBytes;
+        std::uint64_t capturedHash = 0;
         bool gotFrame = false;
         bool desktopUnchanged = false;
+        const auto readPixels = [&](const BYTE* pixels, std::size_t pitch) {
+            const auto frame = evaluateAndCopyCapturedBgraFrame(
+                pixels, monW, monH, pitch, hasPublishedSameMon, forced, lastPublishedHash, capturedBytes);
+            gotFrame = frame.disposition == CaptureFrameDisposition::copyAndPublish;
+            desktopUnchanged = frame.disposition == CaptureFrameDisposition::unchangedReuse;
+            capturedHash = frame.rgbHash;
+        };
 
         // Primary: Persistent reused DXGI Desktop Duplication (identity rotation only)
         bool isRotated = false;
+        bool dupDeviceLost = false;
         if (ensureDupForMonitor(targetMon, isRotated) && dup) {
             DXGI_OUTDUPL_FRAME_INFO fi{};
             ComPtr<IDXGIResource> res;
             const HRESULT acq = dup->AcquireNextFrame(16, &fi, res.put());
             if (acq == DXGI_ERROR_WAIT_TIMEOUT) {
-                if (lastPublishedMon == targetMon && !forced) {
+                if (hasPublishedSameMon && !forced) {
                     desktopUnchanged = true;
                 }
-            } else if (acq == DXGI_ERROR_ACCESS_LOST || acq == DXGI_ERROR_DEVICE_REMOVED) {
+            } else if (acq == DXGI_ERROR_ACCESS_LOST) {
                 resetDup();
-            } else if (SUCCEEDED(acq) && res) {
-                ComPtr<ID3D11Texture2D> deskTex;
-                if (SUCCEEDED(res->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(deskTex.put())))
-                    && deskTex) {
-                    D3D11_TEXTURE2D_DESC td{};
-                    deskTex->GetDesc(&td);
-                    if (static_cast<int>(td.Width) == monW && static_cast<int>(td.Height) == monH
-                        && (td.Format == DXGI_FORMAT_B8G8R8A8_UNORM || td.Format == DXGI_FORMAT_B8G8R8X8_UNORM)) {
-                        if (!dupStaging || stagingW != td.Width || stagingH != td.Height) {
-                            dupStaging.reset();
-                            D3D11_TEXTURE2D_DESC sd{};
-                            sd.Width = td.Width;
-                            sd.Height = td.Height;
-                            sd.MipLevels = 1;
-                            sd.ArraySize = 1;
-                            sd.Format = td.Format;
-                            sd.SampleDesc.Count = 1;
-                            sd.Usage = D3D11_USAGE_STAGING;
-                            sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-                            if (SUCCEEDED(dupDev->CreateTexture2D(&sd, nullptr, dupStaging.put())) && dupStaging) {
-                                stagingW = td.Width;
-                                stagingH = td.Height;
-                            }
-                        }
-                        if (dupStaging) {
-                            dupCtx->CopyResource(dupStaging.get(), deskTex.get());
-                            D3D11_MAPPED_SUBRESOURCE map{};
-                            if (SUCCEEDED(dupCtx->Map(dupStaging.get(), 0, D3D11_MAP_READ, 0, &map))) {
-                                const auto* src = static_cast<const BYTE*>(map.pData);
-                                if (pixelsHaveNonZero(src, monW, monH, map.RowPitch)) {
-                                    capturedBytes.resize(static_cast<std::size_t>(monW) * static_cast<std::size_t>(monH) * 4);
-                                    const std::size_t dstPitch = static_cast<std::size_t>(monW) * 4;
-                                    for (int y = 0; y < monH; ++y) {
-                                        std::memcpy(capturedBytes.data() + static_cast<std::size_t>(y) * dstPitch,
-                                                    src + static_cast<std::size_t>(y) * map.RowPitch, dstPitch);
-                                    }
-                                    gotFrame = true;
+            } else if (acq == DXGI_ERROR_DEVICE_REMOVED || acq == DXGI_ERROR_DEVICE_RESET) {
+                resetDupDevice();
+            } else if (SUCCEEDED(acq)) {
+                // Guarantee ReleaseFrame() on EVERY SUCCEEDED(AcquireNextFrame), including null res,
+                // mouse-only skip, format/size mismatch, staging/Map failure, black frame, or early exit.
+                struct FrameReleaseGuard {
+                    IDXGIOutputDuplication* dupPtr = nullptr;
+                    ~FrameReleaseGuard() {
+                        if (dupPtr) dupPtr->ReleaseFrame();
+                    }
+                } frameGuard{dup.get()};
+
+                // Transfer ownership inside frameGuard's scope so acquiredRes and deskTex ALWAYS
+                // release BEFORE frameGuard calls ReleaseFrame().
+                ComPtr<IDXGIResource> acquiredRes = std::move(res);
+                const DxgiFrameMetadata meta{
+                    static_cast<std::int64_t>(fi.LastPresentTime.QuadPart),
+                    static_cast<std::uint32_t>(fi.AccumulatedFrames),
+                    static_cast<std::uint32_t>(fi.TotalMetadataBufferSize)
+                };
+
+                if (shouldSkipDxgiMouseOnlyFrame(hasPublishedSameMon, forced, meta)) {
+                    desktopUnchanged = true;
+                } else if (acquiredRes) {
+                    ComPtr<ID3D11Texture2D> deskTex;
+                    if (SUCCEEDED(acquiredRes->QueryInterface(__uuidof(ID3D11Texture2D),
+                                                              reinterpret_cast<void**>(deskTex.put())))
+                        && deskTex) {
+                        D3D11_TEXTURE2D_DESC td{};
+                        deskTex->GetDesc(&td);
+                        if (static_cast<int>(td.Width) == monW && static_cast<int>(td.Height) == monH
+                            && (td.Format == DXGI_FORMAT_B8G8R8A8_UNORM || td.Format == DXGI_FORMAT_B8G8R8X8_UNORM)) {
+                            if (!dupStaging || stagingW != td.Width || stagingH != td.Height
+                                || stagingFormat != td.Format) {
+                                dupStaging.reset();
+                                stagingW = 0;
+                                stagingH = 0;
+                                stagingFormat = DXGI_FORMAT_UNKNOWN;
+                                D3D11_TEXTURE2D_DESC sd{};
+                                sd.Width = td.Width;
+                                sd.Height = td.Height;
+                                sd.MipLevels = 1;
+                                sd.ArraySize = 1;
+                                sd.Format = td.Format;
+                                sd.SampleDesc.Count = 1;
+                                sd.Usage = D3D11_USAGE_STAGING;
+                                sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                                if (SUCCEEDED(dupDev->CreateTexture2D(&sd, nullptr, dupStaging.put())) && dupStaging) {
+                                    stagingW = td.Width;
+                                    stagingH = td.Height;
+                                    stagingFormat = td.Format;
                                 }
-                                dupCtx->Unmap(dupStaging.get(), 0);
+                            }
+                            if (dupStaging) {
+                                dupCtx->CopyResource(dupStaging.get(), deskTex.get());
+                                D3D11_MAPPED_SUBRESOURCE map{};
+                                const HRESULT mapHr = dupCtx->Map(dupStaging.get(), 0, D3D11_MAP_READ, 0, &map);
+                                if (SUCCEEDED(mapHr)) {
+                                    struct MappedResourceGuard {
+                                        ID3D11DeviceContext* ctx = nullptr;
+                                        ID3D11Resource* res = nullptr;
+                                        ~MappedResourceGuard() {
+                                            if (ctx && res) ctx->Unmap(res, 0);
+                                        }
+                                    } mapGuard{dupCtx.get(), dupStaging.get()};
+
+                                    readPixels(static_cast<const BYTE*>(map.pData), map.RowPitch);
+                                } else if (mapHr == DXGI_ERROR_DEVICE_REMOVED || mapHr == DXGI_ERROR_DEVICE_RESET) {
+                                    dupDeviceLost = true;
+                                }
                             }
                         }
                     }
                 }
-                dup->ReleaseFrame();
+            }
+            if (dupDeviceLost) {
+                resetDupDevice();
             }
         }
 
         // Secondary: Screen-oriented desktop BitBlt + GdiFlush() (handles rotated displays & DXGI fallback!)
         if (!gotFrame && !desktopUnchanged) {
-            HDC sdc = GetDC(nullptr);
-            HDC mdc = sdc ? CreateCompatibleDC(sdc) : nullptr;
-            if (sdc && mdc) {
+            struct ScreenDcGuard {
+                HDC dc = nullptr;
+                ~ScreenDcGuard() { if (dc) ReleaseDC(nullptr, dc); }
+            } sdc{GetDC(nullptr)};
+            struct MemDcGuard {
+                HDC dc = nullptr;
+                ~MemDcGuard() { if (dc) DeleteDC(dc); }
+            } mdc{sdc.dc ? CreateCompatibleDC(sdc.dc) : nullptr};
+
+            if (sdc.dc && mdc.dc) {
                 BITMAPINFO bi{};
                 bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
                 bi.bmiHeader.biWidth = monW;
@@ -1406,25 +1429,24 @@ void GlassRenderer::captureWorkerLoop() {
                 bi.bmiHeader.biBitCount = 32;
                 bi.bmiHeader.biCompression = BI_RGB;
                 void* bits = nullptr;
-                HBITMAP dib = CreateDIBSection(sdc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
-                if (dib && bits) {
-                    HGDIOBJ old = SelectObject(mdc, dib);
-                    if (BitBlt(mdc, 0, 0, monW, monH, sdc, monX, monY, SRCCOPY)) {
+                struct DibGuard {
+                    HBITMAP bmp = nullptr;
+                    ~DibGuard() { if (bmp) DeleteObject(bmp); }
+                } dib{CreateDIBSection(sdc.dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0)};
+
+                if (dib.bmp && bits) {
+                    struct GdiObjSelectGuard {
+                        HDC dc = nullptr;
+                        HGDIOBJ old = nullptr;
+                        ~GdiObjSelectGuard() { if (dc && old) SelectObject(dc, old); }
+                    } oldObj{mdc.dc, SelectObject(mdc.dc, dib.bmp)};
+
+                    if (oldObj.old && BitBlt(mdc.dc, 0, 0, monW, monH, sdc.dc, monX, monY, SRCCOPY)) {
                         GdiFlush();
-                        const auto* px = static_cast<const BYTE*>(bits);
-                        if (pixelsHaveNonZero(px, monW, monH, static_cast<UINT>(monW * 4))) {
-                            const std::size_t totalBytes = static_cast<std::size_t>(monW) * static_cast<std::size_t>(monH) * 4;
-                            capturedBytes.resize(totalBytes);
-                            std::memcpy(capturedBytes.data(), px, totalBytes);
-                            gotFrame = true;
-                        }
+                        readPixels(static_cast<const BYTE*>(bits), static_cast<std::size_t>(monW) * 4u);
                     }
-                    SelectObject(mdc, old);
-                    DeleteObject(dib);
                 }
             }
-            if (mdc) DeleteDC(mdc);
-            if (sdc) ReleaseDC(nullptr, sdc);
         }
 
         // Serialized WDA_NONE restore! Never publish a frame if HUD stayed excluded!
@@ -1460,10 +1482,8 @@ void GlassRenderer::captureWorkerLoop() {
         nextAffinityRetryTick = 0;
 
         if (gotFrame) {
-            const std::uint64_t frameHash = hashFullFrame(capturedBytes.data(), capturedBytes.size());
-            const bool changed = forced || (lastPublishedMon != targetMon) || (frameHash != lastPublishedHash);
             bool notifyUi = false;
-            if (changed) {
+            {
                 std::lock_guard<std::mutex> lk(captureMutex_);
                 // Verify invalidation epoch under mutex so pre-invalidation frames can NEVER overwrite!
                 if (captureActive_ && !captureStop_ && !captureStopWhenRestored_
@@ -1477,7 +1497,7 @@ void GlassRenderer::captureWorkerLoop() {
                     pendingFrame_.seq = ++publishSeq;
                     pendingFrame_.valid = true;
                     lastPublishedMon = targetMon;
-                    lastPublishedHash = frameHash;
+                    lastPublishedHash = capturedHash;
                     notifyUi = true;
                 }
             }
@@ -1485,7 +1505,9 @@ void GlassRenderer::captureWorkerLoop() {
             if (notifyUi && backdropFrameMsg_) {
                 PostMessageW(hwnd_, backdropFrameMsg_, 0, 0);
             }
-        } else if (!desktopUnchanged) {
+        } else if (desktopUnchanged) {
+            lastFailTick = 0;
+        } else {
             bool hadValid = false;
             {
                 std::lock_guard<std::mutex> lk(captureMutex_);
@@ -1502,7 +1524,7 @@ void GlassRenderer::captureWorkerLoop() {
             }
         }
     }
-    resetDup();
+    resetDupDevice();
     bool needFinalRestore = false;
     {
         std::lock_guard<std::mutex> lk(captureMutex_);
