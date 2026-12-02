@@ -40,7 +40,7 @@ Grab the latest prebuilt release from **[GitHub Releases](https://github.com/dea
 - **Checksums**: Every release includes a unified `SHA256SUMS.txt` file for verifying both macOS and Windows packages.
 
 > [!IMPORTANT]
-> **Current source vs. published installer**: The latest published installer is **v0.3.0**. The December 1 macOS keyboard-lock safeguards, full-lock window fix, and glass-corner improvements are available on `main` and are **not yet included in that installer**. [Build the current source](#build-from-source) to use these updates now.
+> Use **v0.3.1 or later** for the updated macOS keyboard-lock safeguards, full-lock window behavior, and mouse side-button checks.
 
 ### Editions
 
@@ -194,7 +194,7 @@ xcrun notarytool store-credentials "KeyboardClean-Notary" \
 KEYBOARDCLEAN_NOTARY_PROFILE="KeyboardClean-Notary" ./scripts/release-macos.sh
 ```
 
-Pushing a version tag (e.g., `v0.3.0`) triggers [`.github/workflows/release.yml`](.github/workflows/release.yml) to build and publish release artifacts to GitHub Releases.
+Pushing a version tag (e.g., `v0.3.1`) triggers [`.github/workflows/release.yml`](.github/workflows/release.yml) to build and publish release artifacts to GitHub Releases.
 
 ### Windows
 

@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to build and publish (e.g. v0.3.0)'
+        description: 'Release tag to build and publish (e.g. v0.3.1)'
         required: true
         type: string
 
@@ -158,5 +158,6 @@ jobs:
         with:
           tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
           generate_release_notes: true
+          overwrite_files: ${{ github.event_name == 'workflow_dispatch' }}
           files: |
             artifacts/*
