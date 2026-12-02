@@ -4,7 +4,11 @@
 
 namespace clean {
 namespace {
-constexpr auto kDrainInactivityTimeout = 1500ms;
+static_assert(kWaitInfiniteMs == INFINITE);
+
+bool hasInputCounts(const InputCounts& counts) {
+    return counts.keyboard || counts.media || counts.system || counts.pointer;
+}
 
 bool keyDown(int vk) {
     return (GetAsyncKeyState(vk) & 0x8000) != 0;
@@ -92,19 +96,42 @@ InputSnapshot InputWorker::snapshot() const {
     return published_;
 }
 
-DWORD InputWorker::nextWaitTimeoutMs() const {
-    if (phase_ != Phase::ready || recordingActive_) return 25;
-    if (startRegistered_) return INFINITE;
+WaitScheduleInput InputWorker::buildScheduleInput(Clock::time_point now) const {
+    if (phase_ == Phase::locked && timeline_) {
+        return makeLockedScheduleInput(*timeline_, now, hasInputCounts(inputCounts_),
+                                       nextCountFlush_, publishedLockedSeconds_);
+    }
+    WaitScheduleInput s{};
+    s.phase = phase_;
+    s.recordingActive = recordingActive_;
+    s.recordingPendingStop = recordingPendingStop_;
+    s.recordingHasSwallowedKey = recordingSwallowedVk_ != 0;
+    s.recordingSwallowDeadline = recordingSwallowDeadline_;
+    s.startRegistered = startRegistered_;
+    if (phase_ == Phase::ready && !recordingActive_ && !startRegistered_) {
+        s.shortcutKeysPressed = shortcutKeysPressed(configuredShortcut_);
+    }
+    s.nextStartReg = nextStartReg_;
+    s.phaseDeadline = limit_;
+    s.drainTailEmpty = tail_.none();
+    return s;
+}
 
+DWORD InputWorker::nextWaitTimeoutMs() const {
     const auto now = Clock::now();
-    const auto target = shortcutKeysPressed(configuredShortcut_) ? (now + 25ms) : nextStartReg_;
-    if (target <= now) return 25;
-    const auto delta = std::chrono::duration_cast<std::chrono::milliseconds>(target - now).count();
-    return static_cast<DWORD>(std::clamp<long long>(delta, 25, 1000));
+    return static_cast<DWORD>(computeWaitTimeoutMs(buildScheduleInput(now), now));
+}
+
+void InputWorker::requestWake() {
+    if (wakePending_ || threadId_ == 0) return;
+    if (PostThreadMessageW(threadId_, wakeMessage, 0, 0) != FALSE) {
+        wakePending_ = true;
+    }
 }
 
 void InputWorker::run(HANDLE ready) {
     current_ = this;
+    wakePending_ = false;
     MSG message{};
     PeekMessageW(&message, nullptr, WM_APP, WM_APP, PM_NOREMOVE);
     threadId_ = GetCurrentThreadId();
@@ -115,7 +142,12 @@ void InputWorker::run(HANDLE ready) {
     while (!done) {
         const DWORD waitMs = nextWaitTimeoutMs();
         MsgWaitForMultipleObjectsEx(0, nullptr, waitMs, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
-        for (int i = 0; i < 32 && PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE); ++i) {
+        bool queueDrained = false;
+        for (int i = 0; i < 32; ++i) {
+            if (!PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+                queueDrained = true;
+                break;
+            }
             switch (message.message) {
             case WM_HOTKEY:
                 if (static_cast<int>(message.wParam) == activeHotkeyId_) {
@@ -182,6 +214,9 @@ void InputWorker::run(HANDLE ready) {
                 publish(true);
                 break;
             }
+            case wakeMessage:
+                wakePending_ = false;
+                break;
             case quitMessage:
             case WM_QUIT:
                 done = true;
@@ -193,6 +228,7 @@ void InputWorker::run(HANDLE ready) {
             }
             if (done) break;
         }
+        if (queueDrained) wakePending_ = false;
         if (!done) tick();
     }
     if (recordingActive_) endRecording();
@@ -202,6 +238,7 @@ void InputWorker::run(HANDLE ready) {
     }
     unregisterHotkeys();
     releaseAll();
+    wakePending_ = false;
     current_ = nullptr;
 }
 
@@ -362,7 +399,7 @@ void InputWorker::begin(LockTargets targets) {
 }
 
 void InputWorker::tick() {
-    const auto now = Clock::now();
+    auto now = Clock::now();
     if (recordingActive_) {
         if (GetForegroundWindow() != window_) {
             endRecording();
@@ -449,11 +486,13 @@ void InputWorker::tick() {
         }
         timeline_.emplace(sessionTargets_, sessionShortcut_, lockNow);
         phase_ = Phase::locked;
+        nextCountFlush_ = nextCountFlushBoundary(*timeline_, lockNow);
         SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
+        now = lockNow;
         break;
     }
     case Phase::locked:
-        if (GetTickCount64() - countStart_ >= 1000) flushInputCounts();
+        if (nextCountFlush_ && now >= *nextCountFlush_) flushInputCounts(now);
         if (auto reason = timeline_->ended(now)) {
             issue_ = *reason == End::timeout ? Issue::timedOut : Issue::shortcutUnlock;
             end(true);
@@ -467,12 +506,12 @@ void InputWorker::tick() {
         }
         break;
     }
-    publish();
+    publishAt(now);
 }
 
 void InputWorker::end(bool drain) {
     if (phase_ == Phase::ready) return;
-    if (phase_ == Phase::locked) flushInputCounts();
+    if (phase_ == Phase::locked) flushInputCounts(Clock::now());
     pendingVerifySeq_ = 0;
     confirmedVerifySeq_ = 0;
     SetThreadExecutionState(ES_CONTINUOUS);
@@ -491,6 +530,7 @@ void InputWorker::end(bool drain) {
         rearm();
     }
     timeline_.reset();
+    nextCountFlush_.reset();
     publish(true);
 }
 
@@ -510,9 +550,12 @@ void InputWorker::unregisterHotkeys() {
 }
 
 void InputWorker::publish(bool force) {
+    publishAt(Clock::now(), force);
+}
+
+void InputWorker::publishAt(Clock::time_point now, bool force) {
     const auto reportedIssue = (issue_ == Issue::none && phase_ == Phase::ready && startConflict_)
         ? Issue::shortcutUnavailable : issue_;
-    const auto now = Clock::now();
     InputSnapshot next{};
     next.phase = phase_;
     next.configuredTargets = configuredTargets_;
@@ -539,6 +582,12 @@ void InputWorker::publish(bool force) {
         if (phase_ == Phase::locked) countStart_ = GetTickCount64();
     }
 
+    if (next.phase == Phase::locked) {
+        publishedLockedSeconds_ = next.seconds;
+    } else {
+        publishedLockedSeconds_.reset();
+    }
+
     bool changed = force;
     {
         std::lock_guard lock(snapshotMutex_);
@@ -553,11 +602,18 @@ void InputWorker::publish(bool force) {
                  static_cast<LPARAM>(next.sessionId));
 }
 
-void InputWorker::flushInputCounts() {
-    const auto now = GetTickCount64();
-    diagnostics_.counted(countStart_, now, inputCounts_);
-    countStart_ = now;
+void InputWorker::flushInputCounts(Clock::time_point now) {
+    const auto tickNow = GetTickCount64();
+    if (hasInputCounts(inputCounts_)) {
+        diagnostics_.counted(countStart_, tickNow, inputCounts_);
+    }
+    countStart_ = tickNow;
     inputCounts_ = {};
+    if (timeline_) {
+        nextCountFlush_ = nextCountFlushBoundary(*timeline_, now);
+    } else {
+        nextCountFlush_.reset();
+    }
 }
 
 bool InputWorker::installKeyboard() {
@@ -577,21 +633,32 @@ void InputWorker::releaseAll() {
 }
 
 bool InputWorker::key(unsigned vk, bool down) {
-    if (phase_ == Phase::locked) {
-        const bool suppress = timeline_->key(vk, down, Clock::now());
+    if (phase_ == Phase::locked && timeline_) {
+        const auto now = Clock::now();
+        const bool wasHolding = timeline_->holding();
+        const bool suppress = timeline_->key(vk, down, now);
+        const bool isHolding = timeline_->holding();
+        const bool isEnded = timeline_->ended(now).has_value();
         if (suppress) {
             if (vk == VK_SLEEP) ++inputCounts_.system;
             else if (vk >= VK_BROWSER_BACK && vk <= VK_LAUNCH_APP2) ++inputCounts_.media;
             else ++inputCounts_.keyboard;
+        }
+        if (shouldWakeLockedKeyTransition(wasHolding, isHolding, isEnded)) {
+            requestWake();
         }
         return suppress;
     }
     if (phase_ == Phase::draining && vk < tail_.size() && tail_[vk]) {
         if (!down) {
             tail_.reset(vk);
+            if (tail_.none()) {
+                requestWake();
+            }
         } else {
             // Active repeat of a still-held swallowed key extends the safety watchdog.
             limit_ = Clock::now() + kDrainInactivityTimeout;
+            requestWake();
         }
         return true;
     }
@@ -602,6 +669,7 @@ bool InputWorker::recordKey(unsigned vk, bool down) {
     if (!recordingActive_ || vk >= recordingPressed_.size()) return false;
     if (GetForegroundWindow() != window_) {
         endRecording();
+        requestWake();
         return false;
     }
 
@@ -615,6 +683,7 @@ bool InputWorker::recordKey(unsigned vk, bool down) {
             } else {
                 recordingSwallowDeadline_ = Clock::now() + kDrainInactivityTimeout;
             }
+            requestWake();
             return true;
         }
         return false;
@@ -626,6 +695,7 @@ bool InputWorker::recordKey(unsigned vk, bool down) {
         } else {
             recordingSwallowDeadline_ = Clock::now() + kDrainInactivityTimeout;
         }
+        requestWake();
         return true;
     }
 
@@ -650,6 +720,7 @@ bool InputWorker::recordKey(unsigned vk, bool down) {
         recordingPendingStop_ = true;
         recordingSwallowDeadline_ = Clock::now() + kDrainInactivityTimeout;
         emitShortcutEvent(ShortcutUpdateStatus::cancelled, ShortcutValidation::ok, configuredShortcut_, false);
+        requestWake();
         return true;
     }
 
@@ -661,6 +732,7 @@ bool InputWorker::recordKey(unsigned vk, bool down) {
     const ShortcutValidation validation = validateShortcut(mods, vk, hasWin, true);
     if (validation != ShortcutValidation::ok) {
         emitShortcutEvent(ShortcutUpdateStatus::invalid, validation, Shortcut{mods, vk}, false);
+        requestWake();
         return true;
     }
 
@@ -670,6 +742,7 @@ bool InputWorker::recordKey(unsigned vk, bool down) {
         recordingPendingStop_ = true;
         publish(true);
     }
+    requestWake();
     return true;
 }
 

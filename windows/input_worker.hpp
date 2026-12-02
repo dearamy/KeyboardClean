@@ -2,6 +2,7 @@
 #include "app_ui.hpp"
 #include "cursor_lock.hpp"
 #include "diagnostics.hpp"
+#include "input_worker_schedule.hpp"
 #include "session.hpp"
 #include "settings.hpp"
 #include <cstdint>
@@ -68,6 +69,7 @@ private:
         cancelMessage,
         cancelSessionMessage,
         confirmUiMessage,
+        wakeMessage,
         quitMessage
     };
     void run(HANDLE ready);
@@ -75,7 +77,9 @@ private:
     void end(bool drain = false);
     void tick();
     void publish(bool force = false);
-    void flushInputCounts();
+    void publishAt(Clock::time_point now, bool force = false);
+    void flushInputCounts(Clock::time_point now);
+    void requestWake();
     void rearm();
     void unregisterHotkeys();
     void beginRecording();
@@ -83,6 +87,7 @@ private:
     ShortcutUpdateStatus commitShortcut(Shortcut candidate, bool fromReset);
     void emitShortcutEvent(ShortcutUpdateStatus status, ShortcutValidation validation,
                            Shortcut candidate, bool fromReset);
+    [[nodiscard]] WaitScheduleInput buildScheduleInput(Clock::time_point now) const;
     [[nodiscard]] DWORD nextWaitTimeoutMs() const;
     static LRESULT CALLBACK keyboardProc(int code, WPARAM message, LPARAM data);
     static LRESULT CALLBACK recordKeyboardProc(int code, WPARAM message, LPARAM data);
@@ -104,6 +109,9 @@ private:
     Phase phase_ = Phase::ready;
     Phase lastLoggedPhase_ = Phase::ready;
     ULONGLONG countStart_ = 0;
+    std::optional<Clock::time_point> nextCountFlush_;
+    std::optional<int> publishedLockedSeconds_;
+    bool wakePending_ = false;
     InputCounts inputCounts_;
     LockTargets configuredTargets_ = LockTargets::both();
     LockTargets sessionTargets_ = LockTargets::both();

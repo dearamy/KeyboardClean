@@ -219,6 +219,17 @@ public:
 
     [[nodiscard]] LockTargets targets() const { return targets_; }
     [[nodiscard]] Shortcut shortcut() const { return shortcut_; }
+    [[nodiscard]] Clock::time_point deadline() const { return deadline_; }
+    [[nodiscard]] std::optional<Clock::time_point> nextSecondBoundary(Clock::time_point now) const {
+        const int s = seconds(now);
+        if (s <= 0) return std::nullopt;
+        return deadline_ - std::chrono::seconds(s - 1);
+    }
+    [[nodiscard]] bool holding() const { return heldSince_.has_value(); }
+    [[nodiscard]] std::optional<Clock::time_point> holdDeadline() const {
+        if (!heldSince_) return std::nullopt;
+        return *heldSince_ + holdTime;
+    }
     [[nodiscard]] const std::bitset<256>& pressed() const { return pressed_; }
     [[nodiscard]] const std::bitset<256>& suppressed() const { return suppressed_; }
 
