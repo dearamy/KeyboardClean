@@ -25,6 +25,7 @@ add_custom_target(KeyboardCleanShaders DEPENDS "${GENERATED_SHADER_HEADER}")
 add_executable(KeyboardClean WIN32
   app.cpp
   autostart.cpp
+  bluetooth_keyboards.cpp
   settings.cpp
   input_worker.cpp
   cursor_lock.cpp
@@ -36,15 +37,15 @@ add_executable(KeyboardClean WIN32
 add_dependencies(KeyboardClean KeyboardCleanShaders)
 target_include_directories(KeyboardClean PRIVATE "${GENERATED_SHADER_DIR}")
 target_link_libraries(KeyboardClean PRIVATE
-  user32 shell32 gdi32 comctl32 wtsapi32 advapi32 ole32 oleaut32 uuid
+  user32 shell32 gdi32 comctl32 wtsapi32 advapi32 ole32 oleaut32 uuid cfgmgr32
   dwmapi d2d1 dwrite d3d11 d3dcompiler dxgi dcomp dxguid runtimeobject coremessaging windowscodecs uiautomationcore
 )
 include(CTest)
 if(BUILD_TESTING)
-  add_executable(KeyboardCleanTests session_tests.cpp autostart.cpp settings.cpp)
+  add_executable(KeyboardCleanTests session_tests.cpp autostart.cpp bluetooth_keyboards.cpp settings.cpp)
   add_dependencies(KeyboardCleanTests KeyboardCleanShaders)
   target_include_directories(KeyboardCleanTests PRIVATE "${GENERATED_SHADER_DIR}")
-  target_link_libraries(KeyboardCleanTests PRIVATE advapi32 shell32 user32 d3d11)
+  target_link_libraries(KeyboardCleanTests PRIVATE advapi32 shell32 user32 d3d11 cfgmgr32)
   add_test(NAME CleaningSession COMMAND KeyboardCleanTests)
   add_executable(KeyboardCleanInputWorkerTests input_worker_tests.cpp)
   add_test(NAME InputWorkerTiming COMMAND KeyboardCleanInputWorkerTests)

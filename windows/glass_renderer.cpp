@@ -4333,6 +4333,11 @@ bool GlassRenderer::renderGpuFrame(const GlassViewModel& vm, const GlassLayout& 
 
         // 4B. Dynamic Unlock Guidance + Independent 4 DIP Hairline Hold Bar
         if (isLocked) {
+            auto* noticeBrush = !p.highContrast && warnB ? warnB.get() : textPrimaryB.get();
+            drawOpticalText(vm.bluetoothNoticeTitle.c_str(), fmtCaption_.get(),
+                            layout.bluetoothNoticeTitleRect, noticeBrush, p);
+            drawOpticalText(vm.bluetoothNoticeHint.c_str(), fmtCaption_.get(),
+                            layout.bluetoothNoticeHintRect, textPrimaryB.get(), p);
             if (vm.targets.pointer || layout.compact) {
                 const std::wstring fullHint = (vm.holdPercent > 0)
                     ? (L"Keep holding " + vm.shortcutLabel + L"...")
@@ -4783,6 +4788,15 @@ bool GlassRenderer::paintFallbackGdi(HDC dc, const GlassViewModel& vm, const Gla
         SelectObject(mem, fBody);
         SetTextColor(mem, p.textPrimary.toColorRef());
         if (vm.phase == Phase::locked) {
+            constexpr UINT noticeFlags = DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX;
+            if (!layout.bluetoothNoticeTitleRect.empty()) {
+                RECT title = px(layout.bluetoothNoticeTitleRect);
+                RECT hint = px(layout.bluetoothNoticeHintRect);
+                SetTextColor(mem, (p.highContrast ? p.textPrimary : p.warningAccent).toColorRef());
+                DrawTextW(mem, vm.bluetoothNoticeTitle.c_str(), -1, &title, noticeFlags);
+                SetTextColor(mem, p.textPrimary.toColorRef());
+                DrawTextW(mem, vm.bluetoothNoticeHint.c_str(), -1, &hint, noticeFlags);
+            }
             RECT hlr = px(layout.holdLabelRect);
             const std::wstring hint = L"Hold " + vm.shortcutLabel + L" for 2s to unlock";
             DrawTextW(mem, hint.c_str(), -1, &hlr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);

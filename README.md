@@ -132,6 +132,8 @@ Open `KeyboardClean.exe` from the desktop you want to clean. KeyboardClean shows
 
 Windows system shortcuts such as **Ctrl+Alt+Delete** and secure screens remain available.
 
+If a Bluetooth keyboard stays disconnected during a keyboard lock, the countdown shows its name and how to switch back. Recognized models with a reported slot show its default shortcut. Reconnecting the keyboard clears the notice, including when Windows recognizes a different slot on the same Q101.
+
 <details>
 <summary><strong>Windows Diagnostics, Integration Tests & Experimental KMDF Driver</strong></summary>
 

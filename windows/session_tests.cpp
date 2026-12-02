@@ -1,4 +1,5 @@
 #include "autostart.hpp"
+#include "bluetooth_keyboards.hpp"
 #include "glass_theme.hpp"
 #include "liquid_glass_bytecode.hpp"
 #include "liquid_glass_shader.hpp"
@@ -16,6 +17,72 @@ using namespace clean;
 namespace {
 void expect(bool result, const char* message) {
     if (!result) throw std::runtime_error(message);
+}
+
+void testBluetoothKeyboardNotices() {
+    BluetoothKeyboards keyboards;
+    const BluetoothKeyboard bt1{L"BTHLE\\DEV_D1010173329A\\peer-bt1", L"IQUNIX Q101 BT1"};
+    const BluetoothKeyboard bt2{L"bthle\\dev_d2000173329a\\peer-bt2", L"IQUNIX Q101 BT2"};
+    const BluetoothKeyboard anotherQ101{L"BTHLE\\DEV_D200017332B1\\another-unit", L"IQUNIX Q101 BT2"};
+    const BluetoothKeyboard other{L"peer-other", L"Other Keyboard BT3"};
+    const auto start = BluetoothKeyboards::Clock::time_point{};
+    const auto noticeDelay = BluetoothKeyboards::noticeDelay;
+
+    keyboards.connected(L"keyboard-bt1", bt1);
+    expect(!keyboards.disconnected(L"keyboard-bt1", start), "Disconnect while idle must not show a notice");
+    keyboards.connected(L"keyboard-bt1", bt1);
+    keyboards.connected(L"keyboard-bt1-nkro", bt1);
+    keyboards.connected(L"keyboard-q101-other", anotherQ101);
+    keyboards.connected(L"keyboard-unknown-model", other);
+    keyboards.setLockedSession(10);
+
+    expect(!keyboards.disconnected(L"KEYBOARD-BT1", start) && !keyboards.hasNotice(),
+           "One remaining interface must keep a Bluetooth keyboard connected");
+    expect(!keyboards.disconnected(L"unknown-interface", start), "Untracked interfaces must not show a notice");
+    expect(keyboards.disconnected(L"keyboard-bt1-nkro", start), "The last interface must schedule a notice");
+    expect(keyboards.nextNoticeDeadline() == start + noticeDelay && !keyboards.hasNotice()
+           && !keyboards.advanceNotices(start + noticeDelay - 1ms), "Brief interface churn must not show a notice");
+    expect(keyboards.advanceNotices(start + noticeDelay), "A sustained disconnect must show a notice");
+    expect(keyboards.notice().title == L"IQUNIX Q101 BT1 disconnected"
+           && keyboards.notice().reconnect == L"Tap Fn + 1 to reconnect", "The original slot must determine the shortcut");
+
+    expect(keyboards.connected(L"keyboard-bt2", bt2) && !keyboards.hasNotice(),
+           "The same keyboard on another slot must clear the old slot notice");
+    const auto switchedBack = start + 1s;
+    expect(keyboards.disconnected(L"keyboard-bt2", switchedBack) && !keyboards.hasNotice(),
+           "The departing slot must first settle");
+    expect(keyboards.connected(L"new-keyboard-bt1", bt1) && !keyboards.hasNotice()
+           && !keyboards.advanceNotices(switchedBack + noticeDelay),
+           "Going back to BT1 must prevent a delayed BT2 hint");
+
+    keyboards.connected(L"keyboard-bt2", bt2);
+    expect(!keyboards.disconnected(L"keyboard-bt2", start + 2s) && !keyboards.hasNotice(),
+           "A late removal for the old slot must not report a connected keyboard as disconnected");
+    expect(keyboards.disconnected(L"keyboard-q101-other", start + 2s)
+           && keyboards.advanceNotices(start + 2s + noticeDelay)
+           && keyboards.notice().reconnect == L"Tap Fn + 2 to reconnect",
+           "An independent Q101 must still report a disconnect while the first is connected");
+    expect(!keyboards.connected(L"keyboard-bt2", bt2) && keyboards.hasNotice(),
+           "Reconnecting the first Q101 must not clear the second keyboard's notice");
+    expect(keyboards.disconnected(L"keyboard-unknown-model", start + 3s)
+           && keyboards.advanceNotices(start + 3s + noticeDelay)
+           && keyboards.notice().title.ends_with(L"(+1 more)"), "Both unavailable keyboards must be reported");
+    expect(keyboards.connected(L"other-q101-return", anotherQ101) && keyboards.hasNotice(),
+           "Reconnect must clear only the corresponding keyboard");
+    expect(keyboards.notice().title == L"Other Keyboard BT3 disconnected"
+           && keyboards.notice().reconnect == L"Switch the keyboard back to this PC",
+           "An unknown model must not infer a shortcut from its slot suffix");
+    expect(keyboards.connected(L"keyboard-unknown-model", other) && !keyboards.hasNotice(),
+           "Reconnect must clear the last notice");
+
+    expect(!keyboards.disconnected(L"new-keyboard-bt1", start + 4s)
+           && !keyboards.hasNotice() && !keyboards.nextNoticeDeadline(),
+           "A keyboard remains connected until all of its slots leave");
+    expect(keyboards.disconnected(L"keyboard-bt2", start + 4s), "A later drop must schedule another notice");
+    keyboards.setLockedSession(0);
+    keyboards.setLockedSession(11);
+    expect(!keyboards.advanceNotices(start + 4s + noticeDelay) && !keyboards.hasNotice()
+           && !keyboards.nextNoticeDeadline(), "Notices must not carry over into the next cleaning session");
 }
 
 void pressDefaultChord(Timeline& timeline, Clock::time_point now) {
@@ -689,6 +756,7 @@ void testRenderedShaderCtaContrast() {
 int main() {
     try {
         testSession();
+        testBluetoothKeyboardNotices();
         testSettings();
         testCloseGate();
         testAutoStart();

@@ -436,6 +436,8 @@ struct GlassLayout {
     DipRect countdownTextRect{};
 
     DipRect holdSectionRect{};
+    DipRect bluetoothNoticeTitleRect{};
+    DipRect bluetoothNoticeHintRect{};
     DipRect holdLabelRect{};
     DipRect holdBarRect{};
     DipRect lockedFooterRect{};
@@ -452,7 +454,7 @@ struct GlassLayout {
 
     static GlassLayout compute(float winW, float winH, Phase phase, LockTargets targets,
                                AppPage page, bool showStartupLink, bool hasLog,
-                               float requestedSettingsScroll = 0.0f) {
+                               float requestedSettingsScroll = 0.0f, bool hasBluetoothNotice = false) {
         GlassLayout L{};
         L.width = std::max(1.0f, winW);
         L.height = std::max(1.0f, winH);
@@ -668,9 +670,13 @@ struct GlassLayout {
             const float bottomH = showActionBtn
                 ? (L.micro ? 20.0f : (L.compact ? 34.0f : 44.0f))
                 : (L.micro ? 14.0f : (L.compact ? 20.0f : 24.0f));
-            const float holdH = L.micro
+            const float noticeH = phase == Phase::locked && targets.keyboard && hasBluetoothNotice
+                ? (L.micro ? 28.0f : (L.compact ? 36.0f : 44.0f))
+                : 0.0f;
+            const float guidanceH = L.micro
                 ? (phase == Phase::locked ? 16.0f : 14.0f)
                 : (phase == Phase::locked ? (L.compact ? 26.0f : 34.0f) : 24.0f);
+            const float holdH = guidanceH + noticeH;
 
             const float stageBottom = std::max(bodyTop + 32.0f, bodyBottom - bottomH - holdH - gap * 2.0f);
             const float stageH = std::max(32.0f, stageBottom - bodyTop);
@@ -714,8 +720,14 @@ struct GlassLayout {
             if (phase == Phase::locked) {
                 const float barH = L.micro ? 4.0f : (L.compact ? 7.0f : 9.0f);
                 const float barGap = L.micro ? 2.0f : 4.0f;
-                L.holdLabelRect = {left, L.holdSectionRect.top, right,
-                                   std::max(L.holdSectionRect.top, L.holdSectionRect.bottom - barH - barGap)};
+                const float labelBottom = std::max(holdTop, L.holdSectionRect.bottom - barH - barGap);
+                const float labelTop = std::min(holdTop + noticeH, labelBottom);
+                if (noticeH > 0.0f) {
+                    const float mid = (holdTop + labelTop) * 0.5f;
+                    L.bluetoothNoticeTitleRect = {left, holdTop, right, mid};
+                    L.bluetoothNoticeHintRect = {left, mid, right, labelTop};
+                }
+                L.holdLabelRect = {left, labelTop, right, labelBottom};
                 L.holdBarRect = {left, std::max(L.holdSectionRect.top, L.holdSectionRect.bottom - barH),
                                  right, L.holdSectionRect.bottom};
             } else {

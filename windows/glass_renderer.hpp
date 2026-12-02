@@ -62,6 +62,8 @@ struct GlassViewModel {
     int holdPercent = 0;
 
     std::wstring statusText;
+    std::wstring bluetoothNoticeTitle;
+    std::wstring bluetoothNoticeHint;
     std::wstring primaryActionText;
     std::wstring shortcutLabel;
     std::vector<std::wstring> shortcutParts;

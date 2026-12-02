@@ -1,5 +1,6 @@
 #include "app_ui.hpp"
 #include "autostart.hpp"
+#include "bluetooth_keyboards.hpp"
 #include "glass_renderer.hpp"
 #include "glass_theme.hpp"
 #include "glass_uia.hpp"
@@ -26,9 +27,11 @@
 
 namespace clean {
 namespace {
+constexpr UINT bluetoothNoticeMessage = WM_APP + 6;
 constexpr UINT backdropFrameMessage = WM_APP + 12;
 constexpr UINT trayId = 1;
 constexpr UINT_PTR animTimerId = 1;
+constexpr UINT_PTR bluetoothNoticeTimerId = 2;
 constexpr wchar_t appName[] = L"KeyboardClean";
 constexpr wchar_t instanceName[] = L"Local\\KeyboardClean.Instance";
 
@@ -256,6 +259,7 @@ private:
     void syncProxies();
     void syncVeil();
     void syncAnimationTimer();
+    void scheduleBluetoothNotice();
     enum class RendererState {
         uninitialized,
         initializing,
@@ -386,12 +390,16 @@ private:
     AppPage layoutPage_ = AppPage::main;
     bool layoutHasStartupLink_ = false;
     bool layoutHasLog_ = false;
+    bool layoutHasBluetoothNotice_ = false;
+    std::wstring lastSyncedBtNoticeTitle_;
+    std::wstring lastSyncedBtNoticeReconnect_;
     bool veilBoundsApplied_ = false;
     int layoutRecomputeCount_ = 0;
     int veilSetWindowPosCount_ = 0;
 
     Diagnostics diagnostics_;
     InputWorker worker_{diagnostics_, settingsStore_};
+    BluetoothKeyboards bluetoothKeyboards_;
 };
 
 void App::destroyIcons() {
@@ -574,8 +582,10 @@ void App::recomputeLayout() {
     const bool hasLog = !diagnostics_.latestLog().empty();
     const bool showStartupLink = autoStartStatus_.needsStartupSettingsLink();
     const LockTargets displayTargets = (phase_ == Phase::ready) ? settings_.targets : activeTargets_;
+    const bool hasBtNotice = bluetoothKeyboards_.hasNotice();
     layout_ = GlassLayout::compute(wDip, hDip, phase_, displayTargets, page_,
-                                   showStartupLink, hasLog, settingsScroll_);
+                                   showStartupLink, hasLog, settingsScroll_,
+                                   hasBtNotice);
     settingsScroll_ = layout_.settingsScrollOffset;
     layoutValid_ = true;
     layoutPhase_ = phase_;
@@ -583,6 +593,7 @@ void App::recomputeLayout() {
     layoutPage_ = page_;
     layoutHasStartupLink_ = showStartupLink;
     layoutHasLog_ = hasLog;
+    layoutHasBluetoothNotice_ = hasBtNotice;
     ++layoutRecomputeCount_;
     syncProxies();
 }
@@ -600,6 +611,14 @@ void App::syncTimeProxy() {
 
 void App::syncProxies() {
     syncTimeProxy();
+    if (phase_ == Phase::locked && activeTargets_.keyboard && bluetoothKeyboards_.hasNotice()) {
+        const auto notice = bluetoothKeyboards_.notice();
+        lastSyncedBtNoticeTitle_ = notice.title;
+        lastSyncedBtNoticeReconnect_ = notice.reconnect;
+    } else {
+        lastSyncedBtNoticeTitle_.clear();
+        lastSyncedBtNoticeReconnect_.clear();
+    }
     if (proxyStatus_) {
         const auto st = currentStatusText();
         SetWindowTextW(proxyStatus_, st.c_str());
@@ -674,6 +693,15 @@ void App::syncAnimationTimer() {
         KillTimer(window_, animTimerId);
         animTimerRunning_ = false;
     }
+}
+
+void App::scheduleBluetoothNotice() {
+    KillTimer(window_, bluetoothNoticeTimerId);
+    const auto deadline = bluetoothKeyboards_.nextNoticeDeadline();
+    if (!deadline) return;
+    const auto delay = std::chrono::ceil<std::chrono::milliseconds>(*deadline - BluetoothKeyboards::Clock::now());
+    SetTimer(window_, bluetoothNoticeTimerId,
+             static_cast<UINT>(std::max(std::chrono::milliseconds(1), delay).count()), nullptr);
 }
 
 void App::clampWindowToMonitor(HMONITOR monitor, const RECT* suggestedPx, bool center) {
@@ -856,9 +884,14 @@ std::wstring App::currentStatusText() const {
     const Shortcut shownShortcut = (phase_ == Phase::ready) ? settings_.lockShortcut : activeShortcut_;
     const std::wstring chord = formatShortcut(shownShortcut);
     if (phase_ == Phase::locked) {
-        return allowsPointerUnlock(activeTargets_)
+        std::wstring unlock = allowsPointerUnlock(activeTargets_)
             ? (L"Hold " + chord + L" for 2 seconds or click End Cleaning.")
             : (L"Hold " + chord + L" for 2 seconds to unlock.");
+        if (activeTargets_.keyboard && bluetoothKeyboards_.hasNotice()) {
+            const auto notice = bluetoothKeyboards_.notice();
+            return notice.title + L". " + notice.reconnect + L". " + unlock;
+        }
+        return unlock;
     }
     if (phase_ == Phase::preparing) {
         return activeTargets_.pointer
@@ -951,6 +984,11 @@ GlassViewModel App::buildViewModel() const {
     }
 
     vm.statusText = currentStatusText();
+    if (phase_ == Phase::locked && activeTargets_.keyboard) {
+        auto notice = bluetoothKeyboards_.notice();
+        vm.bluetoothNoticeTitle = std::move(notice.title);
+        vm.bluetoothNoticeHint = std::move(notice.reconnect);
+    }
     vm.primaryActionText = currentPrimaryActionText();
     vm.shortcutLabel = formatShortcut(displayShortcut);
     vm.shortcutParts = formatShortcutParts(displayShortcut);
@@ -1551,6 +1589,7 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
         WTSRegisterSessionNotification(window_, NOTIFY_FOR_THIS_SESSION);
         diagnostics_.launch(window_);
         if (!worker_.launch(window_, settings_)) return -1;
+        bluetoothKeyboards_.attach(window_);
         return 0;
 
     case WM_GETOBJECT:
@@ -1782,6 +1821,13 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
         break;
 
     case WM_TIMER:
+        if (w == bluetoothNoticeTimerId) {
+            if (bluetoothKeyboards_.advanceNotices(BluetoothKeyboards::Clock::now())) {
+                PostMessageW(window_, bluetoothNoticeMessage, 0, 0);
+            }
+            scheduleBluetoothNotice();
+            return 0;
+        }
         if (w == animTimerId) {
             const ULONGLONG now = GetTickCount64();
             const float dt = (lastAnimTick_ > 0 && now >= lastAnimTick_)
@@ -1835,6 +1881,8 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
         const auto lastRecordingPreviewParts = recordingPreviewParts_;
         const auto lastShortcutStatus = lastShortcutStatus_;
         const bool shortcutEventChanged = (snap.shortcutEventSeq != lastShortcutEventSeq_);
+        const std::uint32_t lastBtSession = (lastPhase == Phase::locked && lastActiveTargets.keyboard)
+            ? lastSessionId : 0;
 
         lastAckedCancelToken_ = snap.ackedCancelToken;
         closeGate_.onWorkerAck(snap.ackedCancelToken);
@@ -1903,16 +1951,31 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
         seconds_ = snap.seconds;
         hold_ = snap.hold;
         sessionId_ = snap.sessionId;
+        const std::uint32_t nextBtSession = (phase_ == Phase::locked && activeTargets_.keyboard)
+            ? sessionId_ : 0;
+        bluetoothKeyboards_.setLockedSession(nextBtSession);
+        if (lastBtSession != nextBtSession) scheduleBluetoothNotice();
 
         const bool hasLog = !diagnostics_.latestLog().empty();
         const bool showStartupLink = autoStartStatus_.needsStartupSettingsLink();
+        const bool hasBtNotice = bluetoothKeyboards_.hasNotice();
+        bool btNoticeContentChanged = false;
+        if (phase_ == Phase::locked && activeTargets_.keyboard && hasBtNotice) {
+            const auto notice = bluetoothKeyboards_.notice();
+            btNoticeContentChanged = (notice.title != lastSyncedBtNoticeTitle_
+                                      || notice.reconnect != lastSyncedBtNoticeReconnect_);
+        } else {
+            btNoticeContentChanged = (!lastSyncedBtNoticeTitle_.empty()
+                                      || !lastSyncedBtNoticeReconnect_.empty());
+        }
 
         const bool layoutInputsUnchanged = layoutValid_
             && layoutPhase_ == phase_
             && layoutTargets_ == activeTargets_
             && layoutPage_ == page_
             && layoutHasStartupLink_ == showStartupLink
-            && layoutHasLog_ == hasLog;
+            && layoutHasLog_ == hasLog
+            && layoutHasBluetoothNotice_ == hasBtNotice;
 
         const bool lockedSameSessionTickOnly =
             lastPhase == Phase::locked
@@ -1929,7 +1992,9 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
             && recordingPreviewParts_ == lastRecordingPreviewParts
             && !shortcutEventChanged
             && lastShortcutStatus_ == lastShortcutStatus
-            && layoutInputsUnchanged;
+            && lastBtSession == nextBtSession
+            && layoutInputsUnchanged
+            && !btNoticeContentChanged;
 
         if (lockedSameSessionTickOnly) {
             if (secondsChanged) {
@@ -2021,6 +2086,25 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
     case WM_INPUT:
         diagnostics_.rawInput(reinterpret_cast<HRAWINPUT>(l));
         break;
+
+    case WM_DEVICECHANGE: {
+        const auto snap = worker_.snapshot();
+        const auto keyboardLock = snap.phase == Phase::locked && snap.sessionTargets.keyboard
+            ? snap.sessionId : 0;
+        if (bluetoothKeyboards_.deviceChanged(w, l, keyboardLock)) {
+            scheduleBluetoothNotice();
+            PostMessageW(window_, bluetoothNoticeMessage, 0, 0);
+        }
+        break;
+    }
+
+    case bluetoothNoticeMessage:
+        if (!destroying_ && phase_ == Phase::locked && activeTargets_.keyboard) {
+            recomputeLayout();
+            if (IsWindowVisible(window_)) renderCurrentFrame();
+            uia_.notifyPhaseOrStatusChanged();
+        }
+        return 0;
 
     case WM_COMMAND:
         switch (LOWORD(w)) {
@@ -2124,6 +2208,7 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
 
     case WM_DESTROY: {
         destroying_ = true;
+        KillTimer(window_, bluetoothNoticeTimerId);
         uia_.detachAndDestroy();
         if (animTimerRunning_) {
             KillTimer(window_, animTimerId);
@@ -2133,6 +2218,7 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
             DestroyWindow(veil_);
             veil_ = nullptr;
         }
+        bluetoothKeyboards_.detach();
         worker_.shutdown();
         diagnostics_.shutdown();
         WTSUnRegisterSessionNotification(window_);
