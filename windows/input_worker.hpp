@@ -106,6 +106,7 @@ private:
     std::optional<Timeline> timeline_;
     std::bitset<256> tail_;
     Clock::time_point limit_{}, nextStartReg_{};
+    std::optional<Clock::time_point> cursorWaitDeadline_;
     Phase phase_ = Phase::ready;
     Phase lastLoggedPhase_ = Phase::ready;
     ULONGLONG countStart_ = 0;

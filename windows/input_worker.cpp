@@ -6,6 +6,9 @@ namespace clean {
 namespace {
 static_assert(kWaitInfiniteMs == INFINITE);
 
+constexpr auto kPrepareInputTimeout = 3s;
+constexpr auto kCursorWatchTimeout = 5s;
+
 bool hasInputCounts(const InputCounts& counts) {
     return counts.keyboard || counts.media || counts.system || counts.pointer;
 }
@@ -112,7 +115,7 @@ WaitScheduleInput InputWorker::buildScheduleInput(Clock::time_point now) const {
         s.shortcutKeysPressed = shortcutKeysPressed(configuredShortcut_);
     }
     s.nextStartReg = nextStartReg_;
-    s.phaseDeadline = limit_;
+    s.phaseDeadline = cursorWaitDeadline_.value_or(limit_);
     s.drainTailEmpty = tail_.none();
     return s;
 }
@@ -394,7 +397,8 @@ void InputWorker::begin(LockTargets targets) {
     if (currentSessionId_ == 0) currentSessionId_ = ++nextSessionId_;
     pendingVerifySeq_ = 0;
     confirmedVerifySeq_ = 0;
-    limit_ = Clock::now() + 3s;
+    limit_ = Clock::now() + kPrepareInputTimeout;
+    if (sessionTargets_.pointer) cursor_.prepare();
     publish(true);
 }
 
@@ -417,6 +421,19 @@ void InputWorker::tick() {
         if (!recordingActive_) rearm();
         break;
     case Phase::preparing: {
+        if (cursorWaitDeadline_) {
+            const auto preparation = cursor_.preparation();
+            if (now >= *cursorWaitDeadline_ || preparation == CursorLock::Preparation::failed) {
+                issue_ = Issue::cursor;
+                end(false);
+                break;
+            }
+            if (preparation == CursorLock::Preparation::pending) break;
+
+            // Recheck released input and ask the UI for a fresh frame before installing hooks.
+            cursorWaitDeadline_.reset();
+            limit_ = now + kPrepareInputTimeout;
+        }
         const auto isStartInputHeld = [&]() -> bool {
             return !allStartInputReleased(sessionShortcut_)
                 || (sessionTargets_.pointer && anyPressed({VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2}));
@@ -447,6 +464,20 @@ void InputWorker::tick() {
         }
         if (confirmedVerifySeq_ != pendingVerifySeq_) {
             break;
+        }
+        if (sessionTargets_.pointer) {
+            const auto preparation = cursor_.preparation();
+            if (preparation == CursorLock::Preparation::failed) {
+                issue_ = Issue::cursor;
+                end(false);
+                break;
+            }
+            if (preparation == CursorLock::Preparation::pending) {
+                cursorWaitDeadline_ = now + kCursorWatchTimeout;
+                pendingVerifySeq_ = 0;
+                confirmedVerifySeq_ = 0;
+                break;
+            }
         }
         const bool onDefaultDesktop = defaultInputDesktop();
         const bool heldAfterDesktop = isStartInputHeld();
@@ -514,6 +545,7 @@ void InputWorker::end(bool drain) {
     if (phase_ == Phase::locked) flushInputCounts(Clock::now());
     pendingVerifySeq_ = 0;
     confirmedVerifySeq_ = 0;
+    cursorWaitDeadline_.reset();
     SetThreadExecutionState(ES_CONTINUOUS);
     if (drain && timeline_ && timeline_->suppressed().any()) {
         tail_ = timeline_->suppressed();
