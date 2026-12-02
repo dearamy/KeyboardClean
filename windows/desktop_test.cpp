@@ -135,10 +135,18 @@ void mouse(DWORD flags, LONG dx = 0, LONG dy = 0, DWORD data = 0) {
     require(SendInput(1, &event, sizeof(event)) == 1, "SendInput mouse failed");
 }
 
-bool hasText(HWND window, int id, const wchar_t* prefix) {
+std::wstring dlgText(HWND window, int id) {
     wchar_t text[256]{};
     GetDlgItemTextW(window, id, text, static_cast<int>(std::size(text)));
-    return std::wstring_view(text).starts_with(prefix);
+    return text;
+}
+
+bool hasText(HWND window, int id, const wchar_t* prefix) {
+    return dlgText(window, id).starts_with(prefix);
+}
+
+bool isTopmost(HWND window) {
+    return IsWindow(window) && ((GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0);
 }
 
 bool locked(HWND window) {
@@ -158,10 +166,14 @@ LRESULT queryState(HWND window, clean::TestStateQuery q) {
     return static_cast<LRESULT>(result);
 }
 
-void command(HWND window, int id) {
+void sendMessageChecked(HWND window, UINT msg, WPARAM w, LPARAM l, const char* err) {
     DWORD_PTR ignored = 0;
-    require(SendMessageTimeoutW(window, WM_COMMAND, id, 0, SMTO_ABORTIFHUNG, 2000, &ignored) != 0,
-            "KeyboardClean did not answer its window command");
+    require(SendMessageTimeoutW(window, msg, w, l, SMTO_ABORTIFHUNG, 2000, &ignored) != 0, err);
+}
+
+void command(HWND window, int id) {
+    sendMessageChecked(window, WM_COMMAND, static_cast<WPARAM>(id), 0,
+                       "KeyboardClean did not answer its window command");
 }
 
 void setTargets(HWND window, clean::LockTargets desired) {
@@ -323,15 +335,28 @@ void testBackgroundAndSecondInstance(const wchar_t* exe, HWND probe) {
         pause(200ms);
         require(!IsWindowVisible(bg.window), "Background first launch unexpectedly showed window");
         require(GetForegroundWindow() == probe, "Background first launch changed foreground");
+        require(queryState(bg.window, clean::queryRendererInitialized) == 0,
+                "Background launch initialized renderer before first show");
+        require(queryState(bg.window, clean::queryUsingGdiFallback) == 0,
+                "Background launch triggered GDI fallback before first show");
+        sendMessageChecked(bg.window, WM_PAINT, 0, 0, "Background window did not answer hidden WM_PAINT");
+        require(queryState(bg.window, clean::queryRendererInitialized) == 0,
+                "Hidden WM_PAINT unexpectedly initialized renderer");
+        require(queryState(bg.window, clean::queryUsingGdiFallback) == 0,
+                "Hidden WM_PAINT unexpectedly triggered GDI fallback");
 
         require(launchSecondInstance(exe, L"--background") == 0, "Background second instance did not exit 0");
         pause(150ms);
         require(!IsWindowVisible(bg.window), "Background second instance showed primary window");
         require(GetForegroundWindow() == probe, "Background second instance changed foreground");
+        require(queryState(bg.window, clean::queryRendererInitialized) == 0,
+                "Background second instance unexpectedly initialized renderer");
 
         require(launchSecondInstance(exe, L"") == 0, "Interactive second instance did not exit 0");
         require(until([&] { return IsWindowVisible(bg.window) != FALSE; }, 2s),
                 "Interactive second instance did not show primary window");
+        require(queryState(bg.window, clean::queryRendererInitialized) == 1,
+                "First interactive show did not initialize renderer");
 
         PostMessageW(bg.window, WM_CLOSE, 0, 0);
         require(until([&] { return !IsWindowVisible(bg.window); }, 2s), "WM_CLOSE did not hide window");
@@ -354,7 +379,86 @@ void testBackgroundAndSecondInstance(const wchar_t* exe, HWND probe) {
     }
     require(until([] { return FindWindowW(clean::windowClass, nullptr) == nullptr; }, 3s),
             "Background test instance did not exit cleanly");
-    std::cout << "PASS: background start, second-instance handoff, close gate, and lock from hidden" << std::endl;
+
+    // Never-shown --background instance must shut down cleanly without initializing GPU
+    {
+        PrimaryProcess bgExit(exe, L"--background");
+        pause(150ms);
+        require(!IsWindowVisible(bgExit.window), "Background-exit instance unexpectedly showed window");
+        require(queryState(bgExit.window, clean::queryRendererInitialized) == 0,
+                "Background-exit instance unexpectedly initialized renderer");
+    }
+    require(until([] { return FindWindowW(clean::windowClass, nullptr) == nullptr; }, 3s),
+            "Never-shown background instance did not exit cleanly");
+
+    // Fresh --background instance whose first show is via lock shortcut, plus preparing/locked tray & settings guards
+    focus(probe);
+    {
+        PrimaryProcess bgLock(exe, L"--background");
+        pause(150ms);
+        require(!IsWindowVisible(bgLock.window), "Background lock instance unexpectedly showed window");
+        require(queryState(bgLock.window, clean::queryRendererInitialized) == 0,
+                "Background lock instance initialized renderer before first show");
+
+        struct ShortcutReleaseGuard {
+            bool active = false;
+            ~ShortcutReleaseGuard() {
+                if (active) {
+                    try { shortcut(false); } catch (...) {}
+                }
+            }
+        } releaseGuard;
+
+        shortcut(true);
+        releaseGuard.active = true;
+        require(until([&] {
+            return IsWindowVisible(bgLock.window) && hasText(bgLock.window, clean::statusText, L"Release ");
+        }, 2s), "Lock shortcut from fresh background did not enter preparing HUD");
+        require(queryState(bgLock.window, clean::queryRendererInitialized) == 1,
+                "Preparing HUD first show did not initialize renderer");
+        require(isTopmost(bgLock.window) && GetForegroundWindow() == probe,
+                "Preparing HUD did not stay non-activating topmost");
+
+        command(bgLock.window, clean::openSettings);
+        command(bgLock.window, clean::trayOpen);
+        sendMessageChecked(bgLock.window, clean::trayMessage, 0, WM_LBUTTONUP,
+                           "Preparing HUD did not answer tray left-click");
+        require(queryState(bgLock.window, clean::querySettingsOpen) == 0,
+                "openSettings opened Settings during preparing");
+        require(isTopmost(bgLock.window) && GetForegroundWindow() == probe,
+                "Tray/settings commands during preparing stole focus or dropped topmost");
+
+        releaseGuard.active = false;
+        shortcut(false);
+        require(until([&] { return locked(bgLock.window) && IsWindowVisible(bgLock.window); }, 4s),
+                "Fresh background preparing HUD did not transition to locked");
+        require(isTopmost(bgLock.window) && GetForegroundWindow() == probe,
+                "Locked HUD did not stay non-activating topmost");
+
+        const auto targetsBefore = queryState(bgLock.window, clean::queryLockTargetsMask);
+        command(bgLock.window, clean::openSettings);
+        command(bgLock.window, clean::toggleLockKeyboard);
+        command(bgLock.window, clean::toggleLockPointer);
+        command(bgLock.window, clean::trayOpen);
+        sendMessageChecked(bgLock.window, clean::trayMessage, 0, WM_LBUTTONUP,
+                           "Locked HUD did not answer tray left-click");
+        require(launchSecondInstance(exe, L"") == 0, "Second instance during lock did not exit 0");
+        pause(150ms);
+        require(locked(bgLock.window), "Tray/settings commands unexpectedly ended lock");
+        require(queryState(bgLock.window, clean::querySettingsOpen) == 0,
+                "openSettings opened Settings while locked");
+        require(queryState(bgLock.window, clean::queryLockTargetsMask) == targetsBefore,
+                "Lock target toggle mutated settings while locked");
+        require(isTopmost(bgLock.window) && GetForegroundWindow() == probe,
+                "Tray/second-instance/settings commands while locked stole focus or dropped topmost");
+
+        PostMessageW(bgLock.window, WM_CLOSE, 0, 0);
+        require(until([&] { return ready(bgLock.window) && !IsWindowVisible(bgLock.window); }, 3s),
+                "WM_CLOSE while locked did not unlock and hide");
+    }
+    require(until([] { return FindWindowW(clean::windowClass, nullptr) == nullptr; }, 3s),
+            "Background lock test instance did not exit cleanly");
+    std::cout << "PASS: background lazy init, second-instance handoff, preparing/locked tray guards, and close gate" << std::endl;
 }
 
 void testRenderFailureAndDeviceLoss(const wchar_t* exe) {
@@ -623,13 +727,31 @@ void testMainFlows(const wchar_t* exe, HWND probe, bool recoveryOnly) {
         require(pinned.x == after.x && pinned.y == after.y, "Cursor moved during full lock");
         require(keys == initialKeys && clicks == initialClicks && rolls == initialRolls,
                 "Full lock leaked keys, clicks, or scroll");
-        std::cout << "PASS: full lock (veil, keyboard, mouse, scroll, cursor confinement)" << std::endl;
+
+        // Steady locked countdown ticks and hold progress must update timeText without recomputing layout or churning veil
+        pause(200ms);
+        const std::wstring timeBefore = dlgText(app.window, clean::timeText);
+        const LRESULT layoutsBeforeTick = queryState(app.window, clean::queryLayoutRecomputeCount);
+        const LRESULT veilPosBeforeTick = queryState(app.window, clean::queryVeilSetWindowPosCount);
+        require(until([&] { return dlgText(app.window, clean::timeText) != timeBefore; }, 2s),
+                "Locked countdown tick did not update timeText");
+        require(queryState(app.window, clean::queryLayoutRecomputeCount) == layoutsBeforeTick,
+                "Locked countdown tick unexpectedly recomputed layout");
+        require(queryState(app.window, clean::queryVeilSetWindowPosCount) == veilPosBeforeTick,
+                "Locked countdown tick unexpectedly called veil SetWindowPos");
+        std::cout << "PASS: full lock (veil, keyboard, mouse, scroll, cursor confinement, tick fast-path)" << std::endl;
 
         // Short hold ignored; 2s hold + holding past unlock (>1.2s of repeats) does not leak K
+        const LRESULT layoutsBeforeHold = queryState(app.window, clean::queryLayoutRecomputeCount);
+        const LRESULT veilPosBeforeHold = queryState(app.window, clean::queryVeilSetWindowPosCount);
         shortcut(true);
         pause(500ms);
         shortcut(false);
         require(locked(app.window), "Short hold unexpectedly unlocked");
+        require(queryState(app.window, clean::queryLayoutRecomputeCount) == layoutsBeforeHold,
+                "Locked hold progress unexpectedly recomputed layout");
+        require(queryState(app.window, clean::queryVeilSetWindowPosCount) == veilPosBeforeHold,
+                "Locked hold progress unexpectedly called veil SetWindowPos");
         pause(130ms);
         const int leakBefore = leakedK;
         shortcut(true);

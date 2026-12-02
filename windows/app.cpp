@@ -19,13 +19,13 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #pragma comment(linker, "/manifestdependency:\"type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
 namespace clean {
 namespace {
-constexpr UINT trayMessage = WM_APP + 2;
 constexpr UINT backdropFrameMessage = WM_APP + 12;
 constexpr UINT trayId = 1;
 constexpr UINT_PTR animTimerId = 1;
@@ -221,6 +221,7 @@ public:
         activeShortcut_ = settings_.lockShortcut;
     }
     ~App() override {
+        releaseVirtualDesktopManager();
         destroyIcons();
     }
     int run();
@@ -251,13 +252,28 @@ private:
     void refreshSystemAppearance();
     void refreshAutoStart(bool allowInteractiveSync);
     void recomputeLayout();
+    void syncTimeProxy();
     void syncProxies();
     void syncVeil();
     void syncAnimationTimer();
-    void positionOnCursorMonitor(bool forceCenter);
+    enum class RendererState {
+        uninitialized,
+        initializing,
+        ready
+    };
+
+    bool isRendererReady() const;
+    bool ensureRendererInitialized();
+    IVirtualDesktopManager* ensureVirtualDesktopManager() const;
+    void releaseVirtualDesktopManager() const;
+
+
     void clampWindowToMonitor(HMONITOR monitor, const RECT* suggestedPx, bool center);
     bool isWindowOnCurrentVirtualDesktop() const;
+    bool isHudVisible() const;
+    void positionOnCursorMonitor(bool forceCenter);
     void show(bool activate);
+    void openFromTray();
     void hideToTray();
     bool renderCurrentFrame();
     GlassViewModel buildViewModel() const;
@@ -309,6 +325,9 @@ private:
     int heightPx_ = 588;
     GlassLayout layout_{};
     GlassRenderer renderer_;
+    RendererState rendererState_ = RendererState::uninitialized;
+    bool reentrantPaintDuringInit_ = false;
+    mutable ComPtr<IVirtualDesktopManager> virtualDesktopManager_;
     GlassUiaController uia_;
     AutoStart autoStart_;
     AutoStartStatus autoStartStatus_{};
@@ -360,6 +379,16 @@ private:
 
     bool simulatedLossFired_ = false;
     int renderFailCount_ = 0;
+
+    bool layoutValid_ = false;
+    Phase layoutPhase_ = Phase::ready;
+    LockTargets layoutTargets_ = LockTargets::both();
+    AppPage layoutPage_ = AppPage::main;
+    bool layoutHasStartupLink_ = false;
+    bool layoutHasLog_ = false;
+    bool veilBoundsApplied_ = false;
+    int layoutRecomputeCount_ = 0;
+    int veilSetWindowPosCount_ = 0;
 
     Diagnostics diagnostics_;
     InputWorker worker_{diagnostics_, settingsStore_};
@@ -543,24 +572,34 @@ void App::recomputeLayout() {
     const float wDip = pxToDip(widthPx_, dpi_);
     const float hDip = pxToDip(heightPx_, dpi_);
     const bool hasLog = !diagnostics_.latestLog().empty();
+    const bool showStartupLink = autoStartStatus_.needsStartupSettingsLink();
     const LockTargets displayTargets = (phase_ == Phase::ready) ? settings_.targets : activeTargets_;
     layout_ = GlassLayout::compute(wDip, hDip, phase_, displayTargets, page_,
-                                   autoStartStatus_.needsStartupSettingsLink(), hasLog, settingsScroll_);
+                                   showStartupLink, hasLog, settingsScroll_);
     settingsScroll_ = layout_.settingsScrollOffset;
+    layoutValid_ = true;
+    layoutPhase_ = phase_;
+    layoutTargets_ = displayTargets;
+    layoutPage_ = page_;
+    layoutHasStartupLink_ = showStartupLink;
+    layoutHasLog_ = hasLog;
+    ++layoutRecomputeCount_;
     syncProxies();
 }
 
-void App::syncProxies() {
-    const bool locked = (phase_ == Phase::locked);
-    if (proxyTime_) {
-        if (locked) {
-            wchar_t elapsed[64]{};
-            swprintf_s(elapsed, L"Auto-unlocks in %d:%02d", seconds_ / 60, seconds_ % 60);
-            SetWindowTextW(proxyTime_, elapsed);
-        } else {
-            SetWindowTextW(proxyTime_, L"");
-        }
+void App::syncTimeProxy() {
+    if (!proxyTime_) return;
+    if (phase_ == Phase::locked) {
+        wchar_t elapsed[64]{};
+        swprintf_s(elapsed, L"Auto-unlocks in %d:%02d", seconds_ / 60, seconds_ % 60);
+        SetWindowTextW(proxyTime_, elapsed);
+    } else {
+        SetWindowTextW(proxyTime_, L"");
     }
+}
+
+void App::syncProxies() {
+    syncTimeProxy();
     if (proxyStatus_) {
         const auto st = currentStatusText();
         SetWindowTextW(proxyStatus_, st.c_str());
@@ -590,8 +629,27 @@ void App::syncVeil() {
         const int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
         const int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
         const int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-        SetWindowPos(veil_, window_, vx, vy, vw, vh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        InvalidateRect(veil_, nullptr, FALSE);
+        const RECT targetRect{vx, vy, vx + vw, vy + vh};
+
+        const bool wasVisible = IsWindowVisible(veil_) != FALSE;
+        RECT currentRect{};
+        const bool haveRect = GetWindowRect(veil_, &currentRect) != FALSE;
+        const bool geometryChanged = !veilBoundsApplied_ || !haveRect || !EqualRect(&currentRect, &targetRect);
+        const bool zOrderOk = wasVisible
+            && (GetWindow(window_, GW_HWNDNEXT) == veil_)
+            && ((GetWindowLongPtrW(veil_, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0);
+
+        if (!wasVisible || geometryChanged || !zOrderOk) {
+            UINT flags = SWP_NOACTIVATE;
+            if (!wasVisible) flags |= SWP_SHOWWINDOW;
+            if (!geometryChanged) flags |= SWP_NOMOVE | SWP_NOSIZE;
+            SetWindowPos(veil_, window_, vx, vy, vw, vh, flags);
+            veilBoundsApplied_ = true;
+            ++veilSetWindowPosCount_;
+            if (!wasVisible || geometryChanged) {
+                InvalidateRect(veil_, nullptr, FALSE);
+            }
+        }
     } else if (IsWindowVisible(veil_)) {
         ShowWindow(veil_, SW_HIDE);
     }
@@ -642,7 +700,9 @@ void App::clampWindowToMonitor(HMONITOR monitor, const RECT* suggestedPx, bool c
     heightPx_ = newH;
     SetWindowPos(window_, nullptr, newX, newY, newW, newH,
                  SWP_NOZORDER | SWP_NOACTIVATE);
-    renderer_.resize(widthPx_, heightPx_, dpi_);
+    if (isRendererReady()) {
+        renderer_.resize(widthPx_, heightPx_, dpi_);
+    }
     recomputeLayout();
 }
 
@@ -653,21 +713,72 @@ void App::positionOnCursorMonitor(bool forceCenter) {
     clampWindowToMonitor(mon, nullptr, forceCenter);
 }
 
-bool App::isWindowOnCurrentVirtualDesktop() const {
-    if (!window_) return false;
-    IVirtualDesktopManager* vdm = nullptr;
-    if (FAILED(CoCreateInstance(CLSID_VirtualDesktopManager, nullptr, CLSCTX_INPROC_SERVER,
-                                IID_PPV_ARGS(&vdm))) || !vdm) {
+bool App::isRendererReady() const {
+    return rendererState_ == RendererState::ready && !destroying_;
+}
+
+bool App::ensureRendererInitialized() {
+    if (destroying_ || !window_) return false;
+    if (rendererState_ == RendererState::ready) return true;
+    if (rendererState_ == RendererState::initializing) return false;
+
+    rendererState_ = RendererState::initializing;
+    reentrantPaintDuringInit_ = false;
+    renderer_.setBackdropFrameNotificationMessage(backdropFrameMessage);
+    const bool ok = renderer_.initialize(window_, widthPx_, heightPx_, dpi_);
+    if (!ok || destroying_) {
+        renderer_.shutdown();
+        rendererState_ = RendererState::uninitialized;
+        reentrantPaintDuringInit_ = false;
         return false;
     }
-    BOOL onCurrent = FALSE;
-    const HRESULT hr = vdm->IsWindowOnCurrentVirtualDesktop(window_, &onCurrent);
-    vdm->Release();
-    return SUCCEEDED(hr) && onCurrent != FALSE;
+
+    rendererState_ = RendererState::ready;
+    // Sync geometry in case WM_SIZE or WM_DPICHANGED arrived reentrantly during initialize().
+    renderer_.resize(widthPx_, heightPx_, dpi_);
+    if (std::exchange(reentrantPaintDuringInit_, false) && IsWindowVisible(window_)) {
+        InvalidateRect(window_, nullptr, FALSE);
+    }
+    return true;
+}
+
+IVirtualDesktopManager* App::ensureVirtualDesktopManager() const {
+    if (destroying_) return nullptr;
+    if (!virtualDesktopManager_) {
+        if (FAILED(CoCreateInstance(CLSID_VirtualDesktopManager, nullptr, CLSCTX_INPROC_SERVER,
+                                    IID_PPV_ARGS(virtualDesktopManager_.put())))) {
+            virtualDesktopManager_.reset();
+        }
+    }
+    return virtualDesktopManager_.get();
+}
+
+void App::releaseVirtualDesktopManager() const {
+    virtualDesktopManager_.reset();
+}
+
+bool App::isWindowOnCurrentVirtualDesktop() const {
+    if (!window_ || destroying_) return false;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        IVirtualDesktopManager* vdm = ensureVirtualDesktopManager();
+        if (!vdm) return false;
+        BOOL onCurrent = FALSE;
+        const HRESULT hr = vdm->IsWindowOnCurrentVirtualDesktop(window_, &onCurrent);
+        if (SUCCEEDED(hr)) {
+            return onCurrent != FALSE;
+        }
+        releaseVirtualDesktopManager();
+    }
+    return false;
+}
+
+bool App::isHudVisible() const {
+    return !destroying_ && window_ && IsWindowVisible(window_) && !IsIconic(window_)
+        && isWindowOnCurrentVirtualDesktop();
 }
 
 void App::show(bool activate) {
-    if (!window_) return;
+    if (!window_ || destroying_) return;
     const bool wasVisible = IsWindowVisible(window_) != FALSE;
     if (!wasVisible) {
         positionOnCursorMonitor(true);
@@ -675,6 +786,10 @@ void App::show(bool activate) {
         HMONITOR mon = MonitorFromWindow(window_, MONITOR_DEFAULTTONEAREST);
         clampWindowToMonitor(mon, nullptr, false);
     }
+
+    // Resolve the monitor, DPI and client size before initializing on the first show.
+    ensureRendererInitialized();
+    if (destroying_) return;
 
     if (activate) {
         isActive_ = true;
@@ -689,6 +804,25 @@ void App::show(bool activate) {
     }
     syncVeil();
     syncAnimationTimer();
+}
+
+void App::openFromTray() {
+    const bool hudLockActive = (phase_ == Phase::preparing || phase_ == Phase::locked);
+    if (!hudLockActive) {
+        refreshAutoStart(false);
+        recomputeLayout();
+        show(true);
+        renderCurrentFrame();
+        return;
+    }
+    if (!closeGate_.allowsShowFromWorker(lastAckedCancelToken_)) {
+        return;
+    }
+    show(false);
+    const bool rendered = isHudVisible() && renderCurrentFrame();
+    if (!rendered) {
+        worker_.cancelSession(sessionId_, Issue::renderFailed);
+    }
 }
 
 void App::hideToTray() {
@@ -710,7 +844,7 @@ void App::hideToTray() {
         SetWindowPos(window_, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         ShowWindow(window_, SW_HIDE);
     }
-    renderer_.setBackdropCaptureActive(false);
+    if (isRendererReady()) renderer_.setBackdropCaptureActive(false);
     isActive_ = false;
     hovered_ = HitTarget::none;
     pressed_ = HitTarget::none;
@@ -856,12 +990,17 @@ GlassViewModel App::buildViewModel() const {
 }
 
 bool App::renderCurrentFrame() {
-    if (!window_) return false;
+    if (destroying_ || !window_ || !IsWindowVisible(window_)) return false;
+    if (rendererState_ == RendererState::initializing) return false;
     if (options_.testFailRenderPreparing && phase_ == Phase::preparing) {
         ++renderFailCount_;
         return false;
     }
     if (options_.testFailRenderLocked && phase_ == Phase::locked) {
+        ++renderFailCount_;
+        return false;
+    }
+    if (!ensureRendererInitialized()) {
         ++renderFailCount_;
         return false;
     }
@@ -1396,13 +1535,15 @@ UiaNodeId App::uiaHitTestScreenPoint(int xPx, int yPx) const {
 
 // --- Window Message Loop ---
 LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
-    if (taskbarCreated_ && code == taskbarCreated_) { addTray(); return 0; }
+    if (taskbarCreated_ && code == taskbarCreated_) {
+        releaseVirtualDesktopManager();
+        addTray();
+        return 0;
+    }
     switch (code) {
     case WM_CREATE:
         createProxyControls();
         createVeilWindow();
-        renderer_.setBackdropFrameNotificationMessage(backdropFrameMessage);
-        renderer_.initialize(window_, widthPx_, heightPx_, dpi_);
         recomputeLayout();
         uia_.attach(window_, this);
         taskbarCreated_ = RegisterWindowMessageW(L"TaskbarCreated");
@@ -1421,9 +1562,19 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
         return 1;
 
     case WM_PAINT: {
+        if (destroying_ || !IsWindowVisible(window_) || rendererState_ == RendererState::initializing) {
+            if (rendererState_ == RendererState::initializing) {
+                reentrantPaintDuringInit_ = true;
+            }
+            PAINTSTRUCT ps{};
+            BeginPaint(window_, &ps);
+            EndPaint(window_, &ps);
+            return 0;
+        }
+        const bool rendererReady = ensureRendererInitialized();
         PAINTSTRUCT ps{};
         HDC dc = BeginPaint(window_, &ps);
-        if (dc) {
+        if (dc && rendererReady) {
             if (!renderer_.isUsingGdiFallback()) {
                 renderer_.paintGpuBackingZeroAlpha(dc);
                 EndPaint(window_, &ps);
@@ -1439,19 +1590,23 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
     case WM_SIZE:
         widthPx_ = std::max(1, static_cast<int>(LOWORD(l)));
         heightPx_ = std::max(1, static_cast<int>(HIWORD(l)));
-        renderer_.resize(widthPx_, heightPx_, dpi_);
-        renderer_.invalidateBackdropCapture();
+        if (isRendererReady()) {
+            renderer_.resize(widthPx_, heightPx_, dpi_);
+            renderer_.invalidateBackdropCapture();
+        }
         recomputeLayout();
-        if (IsWindowVisible(window_)) renderCurrentFrame();
+        if (rendererState_ != RendererState::initializing && IsWindowVisible(window_)) {
+            renderCurrentFrame();
+        }
         return 0;
 
     case WM_MOVE:
-        if (IsWindowVisible(window_)) renderCurrentFrame();
+        if (rendererState_ != RendererState::initializing && IsWindowVisible(window_)) renderCurrentFrame();
         return 0;
 
     case WM_EXITSIZEMOVE:
-        renderer_.invalidateBackdropCapture();
-        if (IsWindowVisible(window_)) renderCurrentFrame();
+        if (isRendererReady()) renderer_.invalidateBackdropCapture();
+        if (rendererState_ != RendererState::initializing && IsWindowVisible(window_)) renderCurrentFrame();
         return 0;
 
     case WM_DPICHANGED: {
@@ -1463,7 +1618,7 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
         SendMessageW(window_, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(iconSmall_));
         updateTray();
         clampWindowToMonitor(mon, suggested, false);
-        if (IsWindowVisible(window_)) renderCurrentFrame();
+        if (rendererState_ != RendererState::initializing && IsWindowVisible(window_)) renderCurrentFrame();
         return 0;
     }
 
@@ -1476,14 +1631,14 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
         if (nowActive) {
             refreshAutoStart(false);
             recomputeLayout();
-            renderer_.invalidateBackdropCapture();
+            if (isRendererReady()) renderer_.invalidateBackdropCapture();
         }
-        if (IsWindowVisible(window_)) renderCurrentFrame();
+        if (rendererState_ != RendererState::initializing && IsWindowVisible(window_)) renderCurrentFrame();
         return 0;
     }
 
     case WM_MOUSEACTIVATE:
-        if (phase_ == Phase::locked) return MA_NOACTIVATE;
+        if (phase_ == Phase::preparing || phase_ == Phase::locked) return MA_NOACTIVATE;
         return MA_ACTIVATE;
 
     case WM_MOUSEWHEEL:
@@ -1650,7 +1805,7 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
             togglePos_ += (target - togglePos_) * 0.30f;
             if (std::fabs(target - togglePos_) < 0.01f) togglePos_ = target;
 
-            if (IsWindowVisible(window_)) {
+            if (rendererState_ != RendererState::initializing && IsWindowVisible(window_)) {
                 if (!renderCurrentFrame() && phase_ == Phase::locked) {
                     worker_.cancelSession(sessionId_, Issue::renderFailed);
                 }
@@ -1663,7 +1818,7 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
     case WM_SETTINGCHANGE:
     case WM_THEMECHANGED:
         refreshSystemAppearance();
-        if (IsWindowVisible(window_)) renderCurrentFrame();
+        if (rendererState_ != RendererState::initializing && IsWindowVisible(window_)) renderCurrentFrame();
         return 0;
 
     case inputStateMessage: {
@@ -1671,6 +1826,16 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
         const auto lastPhase = phase_;
         const auto lastIssue = issue_;
         const auto lastPage = page_;
+        const auto lastSessionId = sessionId_;
+        const auto lastActiveTargets = activeTargets_;
+        const auto lastConfiguredShortcut = settings_.lockShortcut;
+        const auto lastActiveShortcut = activeShortcut_;
+        const bool lastShortcutAvailable = shortcutAvailable_;
+        const bool lastRecordingShortcut = recordingShortcut_;
+        const auto lastRecordingPreviewParts = recordingPreviewParts_;
+        const auto lastShortcutStatus = lastShortcutStatus_;
+        const bool shortcutEventChanged = (snap.shortcutEventSeq != lastShortcutEventSeq_);
+
         lastAckedCancelToken_ = snap.ackedCancelToken;
         closeGate_.onWorkerAck(snap.ackedCancelToken);
 
@@ -1686,7 +1851,7 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
             : std::vector<std::wstring>{};
         lastShortcutStatus_ = snap.shortcutStatus;
 
-        if (snap.shortcutEventSeq != lastShortcutEventSeq_) {
+        if (shortcutEventChanged) {
             lastShortcutEventSeq_ = snap.shortcutEventSeq;
             switch (snap.shortcutStatus) {
             case ShortcutUpdateStatus::applied:
@@ -1730,7 +1895,8 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
             page_ = AppPage::main;
         }
 
-        if (snap.seconds != seconds_ || lastPhase != phase_) {
+        const bool secondsChanged = (snap.seconds != seconds_);
+        if (secondsChanged || lastPhase != phase_) {
             lastSecondTick_ = GetTickCount64();
             lastAnchorSeconds_ = snap.seconds;
         }
@@ -1738,8 +1904,41 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
         hold_ = snap.hold;
         sessionId_ = snap.sessionId;
 
-        recomputeLayout();
-        clearStaleFocus();
+        const bool hasLog = !diagnostics_.latestLog().empty();
+        const bool showStartupLink = autoStartStatus_.needsStartupSettingsLink();
+
+        const bool layoutInputsUnchanged = layoutValid_
+            && layoutPhase_ == phase_
+            && layoutTargets_ == activeTargets_
+            && layoutPage_ == page_
+            && layoutHasStartupLink_ == showStartupLink
+            && layoutHasLog_ == hasLog;
+
+        const bool lockedSameSessionTickOnly =
+            lastPhase == Phase::locked
+            && phase_ == Phase::locked
+            && sessionId_ != 0
+            && sessionId_ == lastSessionId
+            && activeTargets_ == lastActiveTargets
+            && settings_.lockShortcut == lastConfiguredShortcut
+            && activeShortcut_ == lastActiveShortcut
+            && issue_ == lastIssue
+            && page_ == lastPage
+            && shortcutAvailable_ == lastShortcutAvailable
+            && recordingShortcut_ == lastRecordingShortcut
+            && recordingPreviewParts_ == lastRecordingPreviewParts
+            && !shortcutEventChanged
+            && lastShortcutStatus_ == lastShortcutStatus
+            && layoutInputsUnchanged;
+
+        if (lockedSameSessionTickOnly) {
+            if (secondsChanged) {
+                syncTimeProxy();
+            }
+        } else {
+            recomputeLayout();
+            clearStaleFocus();
+        }
         if ((lastPhase == Phase::locked) != (phase_ == Phase::locked)) updateTray();
 
         const bool allowedToShow = closeGate_.allowsShowFromWorker(snap.ackedCancelToken);
@@ -1749,13 +1948,10 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
                     ShowWindow(window_, SW_HIDE);
                 }
                 if (lastPhase != phase_ || !IsWindowVisible(window_)) {
-                    renderer_.invalidateBackdropCapture();
+                    if (isRendererReady()) renderer_.invalidateBackdropCapture();
                     show(false);
                 }
-                const bool visibleOnActiveDesktop = IsWindowVisible(window_) != FALSE
-                    && !IsIconic(window_)
-                    && isWindowOnCurrentVirtualDesktop();
-                const bool rendered = visibleOnActiveDesktop && renderCurrentFrame();
+                const bool rendered = isHudVisible() && renderCurrentFrame();
                 if (!rendered) {
                     worker_.cancelSession(sessionId_, Issue::renderFailed);
                 }
@@ -1764,7 +1960,7 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
             if (lastPhase == Phase::locked || lastPhase == Phase::preparing) {
                 SetWindowPos(window_, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
                 simulatedLossFired_ = false;
-                renderer_.invalidateBackdropCapture(true);
+                if (isRendererReady()) renderer_.invalidateBackdropCapture(true);
             }
             if (IsWindowVisible(window_)) renderCurrentFrame();
         }
@@ -1784,10 +1980,7 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
             || !closeGate_.allowsShowFromWorker(lastAckedCancelToken_)) {
             return 0;
         }
-        const bool visibleOnActiveDesktop = IsWindowVisible(window_) != FALSE
-            && !IsIconic(window_)
-            && isWindowOnCurrentVirtualDesktop();
-        const bool rendered = visibleOnActiveDesktop && renderCurrentFrame();
+        const bool rendered = isHudVisible() && renderCurrentFrame();
         if (rendered) {
             worker_.confirmHudRendered(sid, verifySeq);
         } else {
@@ -1797,7 +1990,7 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
     }
 
     case backdropFrameMessage:
-        if (IsWindowVisible(window_) && !destroying_) renderCurrentFrame();
+        if (isRendererReady() && IsWindowVisible(window_)) renderCurrentFrame();
         return 0;
 
     case diagnosticsChangedMessage:
@@ -1810,7 +2003,7 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
         case queryPendingCancelToken: return static_cast<LRESULT>(closeGate_.pendingCancelToken);
         case queryCancelTokenSeq: return static_cast<LRESULT>(closeGate_.cancelTokenSeq);
         case queryShortcutAvailable: return shortcutAvailable_ ? 1 : 0;
-        case queryUsingGdiFallback: return renderer_.isUsingGdiFallback() ? 1 : 0;
+        case queryUsingGdiFallback: return (isRendererReady() && renderer_.isUsingGdiFallback()) ? 1 : 0;
         case queryGpuRecoveryCount: return static_cast<LRESULT>(renderer_.gpuRecoveryCount());
         case queryRenderFailCount: return static_cast<LRESULT>(renderFailCount_);
         case queryVeilVisible: return (veil_ && IsWindowVisible(veil_)) ? 1 : 0;
@@ -1819,6 +2012,9 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
         case queryLockShortcutPacked: return static_cast<LRESULT>(settings_.lockShortcut.pack());
         case queryRecordingShortcut: return recordingShortcut_ ? 1 : 0;
         case queryLastShortcutStatus: return static_cast<LRESULT>(lastShortcutStatus_);
+        case queryRendererInitialized: return isRendererReady() ? 1 : 0;
+        case queryLayoutRecomputeCount: return static_cast<LRESULT>(layoutRecomputeCount_);
+        case queryVeilSetWindowPosCount: return static_cast<LRESULT>(veilSetWindowPosCount_);
         default: return 0;
         }
 
@@ -1834,23 +2030,24 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
             else if (phase_ != Phase::draining) worker_.cancel();
             return 0;
         case trayOpen:
-            refreshAutoStart(false);
-            recomputeLayout();
-            show(true);
-            renderCurrentFrame();
+            openFromTray();
             return 0;
         case openSettings:
+            if (phase_ != Phase::ready) return 0;
             openSettingsPage();
             show(true);
             renderCurrentFrame();
             return 0;
         case closeSettings:
+            if (phase_ != Phase::ready) return 0;
             closeSettingsPage();
             return 0;
         case toggleLockKeyboard:
+            if (phase_ != Phase::ready) return 0;
             toggleLockTarget(true);
             return 0;
         case toggleLockPointer:
+            if (phase_ != Phase::ready) return 0;
             toggleLockTarget(false);
             return 0;
         case resetShortcut:
@@ -1863,12 +2060,15 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
             DestroyWindow(window_);
             return 0;
         case openLog:
+            if (phase_ != Phase::ready) return 0;
             openDiagnostics();
             return 0;
         case toggleAutoStart:
+            if (phase_ != Phase::ready) return 0;
             toggleAutoStartAction();
             return 0;
         case openStartupSettings:
+            if (phase_ != Phase::ready) return 0;
             AutoStart::openStartupSettings(window_);
             return 0;
         case closeToTray:
@@ -1879,10 +2079,7 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
 
     case trayMessage:
         if (l == WM_LBUTTONUP) {
-            refreshAutoStart(false);
-            recomputeLayout();
-            show(true);
-            renderCurrentFrame();
+            openFromTray();
         } else if (l == WM_RBUTTONUP) {
             trayMenu();
         }
@@ -1893,7 +2090,7 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
         return 0;
 
     case WM_WTSSESSION_CHANGE:
-        renderer_.invalidateBackdropCapture(true);
+        if (isRendererReady()) renderer_.invalidateBackdropCapture(true);
         if (w == WTS_SESSION_LOCK || w == WTS_SESSION_LOGOFF || w == WTS_CONSOLE_DISCONNECT
             || w == WTS_REMOTE_DISCONNECT) {
             worker_.cancel(Issue::sessionChanged, 0);
@@ -1901,7 +2098,7 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
         return 0;
 
     case WM_POWERBROADCAST:
-        renderer_.invalidateBackdropCapture(true);
+        if (isRendererReady()) renderer_.invalidateBackdropCapture(true);
         if (w == PBT_APMSUSPEND || w == PBT_APMRESUMEAUTOMATIC) {
             worker_.cancel(Issue::powerChanged, 0);
         }
@@ -1909,7 +2106,7 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
 
     case WM_DISPLAYCHANGE:
         worker_.cancel(Issue::displayChanged, 0);
-        renderer_.invalidateBackdropCapture(true);
+        if (isRendererReady()) renderer_.invalidateBackdropCapture(true);
         if (IsWindowVisible(window_)) {
             HMONITOR mon = MonitorFromWindow(window_, MONITOR_DEFAULTTONEAREST);
             clampWindowToMonitor(mon, nullptr, false);
@@ -1943,7 +2140,12 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
         icon.hWnd = window_;
         icon.uID = trayId;
         Shell_NotifyIconW(NIM_DELETE, &icon);
-        renderer_.shutdown();
+        // A synchronous redraw during initialization can reenter WM_DESTROY.
+        // Let the initializer release its resources after that call unwinds.
+        if (rendererState_ == RendererState::ready) renderer_.shutdown();
+        rendererState_ = RendererState::uninitialized;
+        reentrantPaintDuringInit_ = false;
+        releaseVirtualDesktopManager();
         PostQuitMessage(0);
         return 0;
     }

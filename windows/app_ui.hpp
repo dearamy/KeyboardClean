@@ -22,6 +22,7 @@ inline constexpr int toggleLockKeyboard = 114;
 inline constexpr int toggleLockPointer = 115;
 inline constexpr int resetShortcut = 116;
 
+inline constexpr UINT trayMessage = WM_APP + 2;
 inline constexpr UINT queryTestStateMessage = WM_APP + 5;
 
 enum TestStateQuery : WPARAM {
@@ -36,6 +37,9 @@ enum TestStateQuery : WPARAM {
     queryLockTargetsMask = 9,
     queryLockShortcutPacked = 10,
     queryRecordingShortcut = 11,
-    queryLastShortcutStatus = 12
+    queryLastShortcutStatus = 12,
+    queryRendererInitialized = 13,
+    queryLayoutRecomputeCount = 14,
+    queryVeilSetWindowPosCount = 15
 };
 }
