@@ -23,5 +23,5 @@ STEP-BY-STEP REVIEW WALKTHROUGH:
 6. Open Settings (gear icon) to test toggling Foreground Key Guard, End When Switching Apps, Launch at Login (SMAppService.mainApp), Language switching (Auto / English / 简体中文), and Support / Privacy Policy links.
 
 Privacy Policy: https://dearamy.github.io/KeyboardClean/privacy.html
-Support: https://dearamy.github.io/KeyboardClean/support.html
+Support: https://dearamy.github.io/KeyboardClean/screen-care-support.html
 Contact: dearamy0215@gmail.com
