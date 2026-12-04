@@ -934,7 +934,9 @@ void App::clampWindowToMonitor(HMONITOR monitor, const RECT* suggestedPx, bool c
         heightPx_ = std::max<int>(kMinimumWindowExtentPx, static_cast<int>(target.bottom - target.top));
     }
     if (isRendererReady()) {
-        renderer_.resize(widthPx_, heightPx_, dpi_);
+        if (!renderer_.resize(widthPx_, heightPx_, dpi_) && IsWindowVisible(window_)) {
+            InvalidateRect(window_, nullptr, FALSE);
+        }
     }
     recomputeLayout();
 }
@@ -1293,8 +1295,15 @@ bool App::show(WindowRevealMode revealMode, MonitorFollow follow, HMONITOR prefe
         if (IsWindowVisible(window_)) {
             hideWindowNoActivate(window_, true);
         }
-        if (isRendererReady() && !renderer_.clearPresentedFrame()) {
-            return hideBothAndFail();
+        if (isRendererReady()) {
+            bool cleared = false;
+            {
+                ScopedRenderSuppress suppress(suppressingRender_);
+                cleared = renderer_.clearPresentedFrame();
+            }
+            if (!cleared) {
+                return hideBothAndFail();
+            }
         }
         migrateHwndToCurrentVirtualDesktop(window_, &movedDesktop);
         if (!stillValidToReveal()) return false;
@@ -1402,9 +1411,18 @@ bool App::show(WindowRevealMode revealMode, MonitorFollow follow, HMONITOR prefe
 
     // Post-show safeguard: if Shell kept the window bound to a previous virtual desktop,
     // retire any stale composed frame first and move it onto the active desktop now.
+    bool retiredPostShow = false;
     if (!isHwndOnCurrentVirtualDesktop(window_) || isHwndCloaked(window_)) {
-        if (isRendererReady() && renderer_.hasPresentedFrame() && !renderer_.clearPresentedFrame()) {
-            return hideBothAndFail();
+        if (isRendererReady() && renderer_.hasPresentedFrame()) {
+            bool cleared = false;
+            {
+                ScopedRenderSuppress suppress(suppressingRender_);
+                cleared = renderer_.clearPresentedFrame();
+            }
+            if (!cleared) {
+                return hideBothAndFail();
+            }
+            retiredPostShow = true;
         }
         if (migrateHwndToCurrentVirtualDesktop(window_, &movedDesktop)) {
             if (!stillValidToReveal()) return false;
@@ -1437,7 +1455,7 @@ bool App::show(WindowRevealMode revealMode, MonitorFollow follow, HMONITOR prefe
         hasLastPresentedDesktopId_ = true;
     }
 
-    if (retireBeforeShow || !wasVisible) {
+    if (retireBeforeShow || retiredPostShow || !wasVisible) {
         InvalidateRect(window_, nullptr, FALSE);
     }
 
@@ -1698,7 +1716,11 @@ bool App::renderCurrentFrame() {
         simulatedLossFired_ = true;
         renderer_.simulateDeviceLoss(options_.testSimulateDeviceLossGdi);
     }
-    const bool ok = renderer_.render(buildViewModel(), layout_);
+    bool ok = false;
+    {
+        ScopedRenderSuppress suppress(suppressingRender_);
+        ok = renderer_.render(buildViewModel(), layout_);
+    }
     if (!ok) {
         ++renderFailCount_;
     } else if (phase_ == Phase::ready || phase_ == Phase::draining) {
@@ -2659,12 +2681,18 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
         widthPx_ = std::max(1, static_cast<int>(LOWORD(l)));
         heightPx_ = std::max(1, static_cast<int>(HIWORD(l)));
         if (isRendererReady()) {
-            renderer_.resize(widthPx_, heightPx_, dpi_);
+            if (!renderer_.resize(widthPx_, heightPx_, dpi_) && IsWindowVisible(window_)) {
+                InvalidateRect(window_, nullptr, FALSE);
+            }
             renderer_.invalidateBackdropCapture();
         }
         recomputeLayout();
         if (rendererState_ != RendererState::initializing && IsWindowVisible(window_)) {
-            renderCurrentFrame();
+            if (suppressingRender_) {
+                InvalidateRect(window_, nullptr, FALSE);
+            } else {
+                renderCurrentFrame();
+            }
         }
         return 0;
 
@@ -2686,7 +2714,13 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
         SendMessageW(window_, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(iconSmall_));
         updateTray();
         clampWindowToMonitor(mon, suggested, false);
-        if (rendererState_ != RendererState::initializing && IsWindowVisible(window_)) renderCurrentFrame();
+        if (rendererState_ != RendererState::initializing && IsWindowVisible(window_)) {
+            if (suppressingRender_) {
+                InvalidateRect(window_, nullptr, FALSE);
+            } else {
+                renderCurrentFrame();
+            }
+        }
         return 0;
     }
 
@@ -2902,7 +2936,13 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
     case WM_THEMECHANGED:
         refreshSystemAppearance();
         if (isRendererReady()) renderer_.invalidateWindowBackdrop();
-        if (rendererState_ != RendererState::initializing && IsWindowVisible(window_)) renderCurrentFrame();
+        if (rendererState_ != RendererState::initializing && IsWindowVisible(window_)) {
+            if (suppressingRender_) {
+                InvalidateRect(window_, nullptr, FALSE);
+            } else {
+                renderCurrentFrame();
+            }
+        }
         return 0;
 
     case inputStateMessage:
@@ -3087,7 +3127,11 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
         if (IsWindowVisible(window_) && !IsIconic(window_)) {
             HMONITOR mon = MonitorFromWindow(window_, MONITOR_DEFAULTTONEAREST);
             clampWindowToMonitor(mon, nullptr, false);
-            renderCurrentFrame();
+            if (suppressingRender_) {
+                InvalidateRect(window_, nullptr, FALSE);
+            } else {
+                renderCurrentFrame();
+            }
         }
         return 0;
 

@@ -215,6 +215,13 @@ private:
     bool surfaceVisualHidden_ = false;
     bool dcompContentAttached_ = false;
     bool hasPresentedFrame_ = false;
+    bool pendingFirstFrameCommit_ = false;
+    bool clearingPresentedFrame_ = false;
+    bool committingComposition_ = false;
+    bool pendingResize_ = false;
+    int pendingWidthPx_ = 0;
+    int pendingHeightPx_ = 0;
+    int pendingDpi_ = 0;
     std::uint32_t gpuFrameCount_ = 0;
     std::uint32_t gpuDeviceGeneration_ = 0;
     std::uint32_t lastPresentedGpuGeneration_ = 0;

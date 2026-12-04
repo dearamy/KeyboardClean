@@ -183,6 +183,15 @@ private:
     HSTRING str_ = nullptr;
 };
 
+struct ScopedBoolFlag {
+    bool& flag;
+    bool prev;
+    explicit ScopedBoolFlag(bool& f) noexcept : flag(f), prev(f) { flag = true; }
+    ~ScopedBoolFlag() noexcept { flag = prev; }
+    ScopedBoolFlag(const ScopedBoolFlag&) = delete;
+    ScopedBoolFlag& operator=(const ScopedBoolFlag&) = delete;
+};
+
 // Reusable zero-dependency Direct2D effect descriptor for live Win11 HostBackdropBrush vibrancy graph.
 class OpticsFxNode final : public WGE::IGraphicsEffect,
                            public WGE::IGraphicsEffectSource,
@@ -400,6 +409,11 @@ bool GlassRenderer::initialize(HWND hwnd, int widthPx, int heightPx, int dpi) {
     surfaceVisualHidden_ = false;
     dcompContentAttached_ = false;
     hasPresentedFrame_ = false;
+    pendingFirstFrameCommit_ = false;
+    pendingResize_ = false;
+    pendingWidthPx_ = 0;
+    pendingHeightPx_ = 0;
+    pendingDpi_ = 0;
     gpuRecoveryCount_ = 0;
     gpuFrameCount_ = 0;
     gpuDeviceGeneration_ = 0;
@@ -443,6 +457,11 @@ void GlassRenderer::shutdown() {
     surfaceVisualHidden_ = false;
     dcompContentAttached_ = false;
     hasPresentedFrame_ = false;
+    pendingFirstFrameCommit_ = false;
+    pendingResize_ = false;
+    pendingWidthPx_ = 0;
+    pendingHeightPx_ = 0;
+    pendingDpi_ = 0;
     hwnd_ = nullptr;
 }
 
@@ -548,7 +567,8 @@ void GlassRenderer::resetWinRtCompTree() {
 }
 
 bool GlassRenderer::commitWinRtComposition() {
-    if (!compositor_) return false;
+    if (committingComposition_ || !compositor_) return false;
+    ScopedBoolFlag commitGuard(committingComposition_);
 
     ComPtr<WUC::ICompositor5> comp5;
     if (FAILED(compositor_->QueryInterface(IID_PPV_ARGS(comp5.put()))) || !comp5) {
@@ -679,6 +699,7 @@ void GlassRenderer::teardownGpuResources() {
     d3dDevice_.reset();
     uploadedBackdropSeq_ = 0;
     hasPresentedFrame_ = false;
+    pendingFirstFrameCommit_ = false;
 }
 
 bool GlassRenderer::createWinRtBackdropTree(IDXGIDevice* /*dxgiDevice*/) {
@@ -979,6 +1000,7 @@ bool GlassRenderer::createGpuPipeline() {
     surfaceVisualHidden_ = false;
     dcompContentAttached_ = !useWinRtComp_;
     hasPresentedFrame_ = false;
+    pendingFirstFrameCommit_ = true;
     return true;
 }
 
@@ -1009,6 +1031,9 @@ void GlassRenderer::invalidateWindowBackdrop() {
 }
 
 bool GlassRenderer::clearPresentedFrame() {
+    if (clearingPresentedFrame_ || committingComposition_) return false;
+    ScopedBoolFlag clearGuard(clearingPresentedFrame_);
+
     setBackdropCaptureActive(false);
     invalidateBackdropCapture(true);
     invalidateWindowBackdrop();
@@ -2195,6 +2220,14 @@ bool GlassRenderer::resize(int widthPx, int heightPx, int dpi) {
     const int newW = std::max(1, widthPx);
     const int newH = std::max(1, heightPx);
     const int newDpi = std::max(96, dpi);
+    if (clearingPresentedFrame_ || committingComposition_) {
+        pendingResize_ = true;
+        pendingWidthPx_ = newW;
+        pendingHeightPx_ = newH;
+        pendingDpi_ = newDpi;
+        return false;
+    }
+    pendingResize_ = false;
     if (!useGdiFallback_ && swapChain_ && d2dContext_ && d2dTarget_ && backBufferRTV_
         && widthPx_ == newW && heightPx_ == newH && dpi_ == newDpi) {
         return true;
@@ -2237,6 +2270,7 @@ bool GlassRenderer::resize(int widthPx, int heightPx, int dpi) {
 }
 
 bool GlassRenderer::simulateDeviceLoss(bool forceFallbackToGdi) {
+    if (clearingPresentedFrame_ || committingComposition_) return false;
     forceGdiAfterLoss_ = forceFallbackToGdi;
     if (useGdiFallback_) return true;
     teardownGpuResources();
@@ -3434,11 +3468,20 @@ void GlassRenderer::drawMiniKeycapRow(float x, float y, float h, const std::vect
 }
 
 bool GlassRenderer::render(const GlassViewModel& vm, const GlassLayout& layout) {
-    if (!hwnd_) return false;
+    if (!hwnd_ || clearingPresentedFrame_ || committingComposition_) return false;
+    if (pendingResize_) {
+        resize(pendingWidthPx_, pendingHeightPx_, pendingDpi_);
+    }
     applyWindowBackdrop(vm.isActive, vm.isDark, vm.transparencyEnabled, vm.highContrast);
 
     if (!useGdiFallback_) {
         if (renderGpuFrame(vm, layout)) return true;
+        if (pendingResize_) {
+            widthPx_ = pendingWidthPx_;
+            heightPx_ = pendingHeightPx_;
+            dpi_ = pendingDpi_;
+            pendingResize_ = false;
+        }
         if (!forceGdiAfterLoss_ && createGpuPipeline()) {
             ++gpuRecoveryCount_;
             applyWindowBackdrop(vm.isActive, vm.isDark, vm.transparencyEnabled, vm.highContrast);
@@ -3447,6 +3490,12 @@ bool GlassRenderer::render(const GlassViewModel& vm, const GlassLayout& layout) 
         enterGdiFallback();
     }
 
+    if (pendingResize_) {
+        widthPx_ = pendingWidthPx_;
+        heightPx_ = pendingHeightPx_;
+        dpi_ = pendingDpi_;
+        pendingResize_ = false;
+    }
     HDC dc = GetDC(hwnd_);
     if (!dc) return false;
     const bool ok = paintFallbackGdi(dc, vm, layout);
@@ -3455,6 +3504,7 @@ bool GlassRenderer::render(const GlassViewModel& vm, const GlassLayout& layout) 
 }
 
 bool GlassRenderer::renderGpuFrame(const GlassViewModel& vm, const GlassLayout& layout) {
+    if (clearingPresentedFrame_ || committingComposition_) return false;
     if (!d2dContext_ || !swapChain_ || !d2dTarget_) return false;
     if (!useWinRtComp_) {
         if (!dcompDevice_) return false;
@@ -3762,19 +3812,24 @@ bool GlassRenderer::renderGpuFrame(const GlassViewModel& vm, const GlassLayout& 
         if (!updateWinRtBackdropGeometry(vm, layout, effectiveTransparent && !shaderHasLiveBg)) {
             return false;
         }
-        if (surfaceVisualHidden_) {
-            ComPtr<WUC::IVisual> surfVis;
-            if (!surfaceVisual_
-                || FAILED(surfaceVisual_->QueryInterface(IID_PPV_ARGS(surfVis.put()))) || !surfVis
-                || FAILED(surfVis->put_Opacity(1.0f))
-                || !commitWinRtComposition()) {
+        if (surfaceVisualHidden_ || pendingFirstFrameCommit_) {
+            if (surfaceVisualHidden_) {
+                ComPtr<WUC::IVisual> surfVis;
+                if (!surfaceVisual_
+                    || FAILED(surfaceVisual_->QueryInterface(IID_PPV_ARGS(surfVis.put()))) || !surfVis
+                    || FAILED(surfVis->put_Opacity(1.0f))) {
+                    return false;
+                }
+            }
+            if (!commitWinRtComposition()) {
                 return false;
             }
             surfaceVisualHidden_ = false;
+            pendingFirstFrameCommit_ = false;
         }
     } else if (dcompDevice_) {
-        const bool reattachingContent = !dcompContentAttached_;
-        if (reattachingContent) {
+        const bool needCommitWait = !dcompContentAttached_ || pendingFirstFrameCommit_;
+        if (!dcompContentAttached_) {
             if (!dcompVisual_ || FAILED(dcompVisual_->SetContent(swapChain_.get()))) {
                 return false;
             }
@@ -3782,11 +3837,12 @@ bool GlassRenderer::renderGpuFrame(const GlassViewModel& vm, const GlassLayout& 
         if (FAILED(dcompDevice_->Commit())) {
             return false;
         }
-        if (reattachingContent) {
+        if (needCommitWait) {
             if (FAILED(dcompDevice_->WaitForCommitCompletion())) {
                 return false;
             }
             dcompContentAttached_ = true;
+            pendingFirstFrameCommit_ = false;
         }
     }
 
@@ -3823,7 +3879,11 @@ void GlassRenderer::paintGpuBackingZeroAlpha(HDC dc) const {
 }
 
 bool GlassRenderer::paintFallbackGdi(HDC dc, const GlassViewModel& vm, const GlassLayout& layout) {
-    if (!dc || widthPx_ <= 0 || heightPx_ <= 0) return false;
+    if (!dc || clearingPresentedFrame_ || committingComposition_) return false;
+    if (pendingResize_) {
+        resize(pendingWidthPx_, pendingHeightPx_, pendingDpi_);
+    }
+    if (widthPx_ <= 0 || heightPx_ <= 0) return false;
     ensureWin32Icons();
     const auto p = GlassPalette::make(vm.isDark, false, vm.highContrast);
 
