@@ -8,7 +8,7 @@ struct ScreenCareControlView: View {
     static let size = CGSize(width: 540, height: 540)
     static let cornerRadius: CGFloat = 28
 
-    static let supportURL = URL(string: "https://dearamy.github.io/KeyboardClean/support.html")!
+    static let supportURL = URL(string: "https://dearamy.github.io/KeyboardClean/screen-care-support.html")!
     static let privacyURL = URL(string: "https://dearamy.github.io/KeyboardClean/privacy.html")!
 
     @MainActor private static let bundledAppIcon: NSImage? = Bundle.main
@@ -722,11 +722,11 @@ struct ScreenCareOverlayView: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 11)
             .background(
-                Capsule()
+                Capsule(style: .circular)
                     .fill(darkHUD ? AnyShapeStyle(.ultraThinMaterial) : AnyShapeStyle(.regularMaterial))
             )
             .overlay(
-                Capsule()
+                Capsule(style: .circular)
                     .strokeBorder(
                         Color.white.opacity(darkHUD ? 0.24 : 0.45),
                         lineWidth: 0.9
@@ -1022,9 +1022,9 @@ private struct ScreenCareGlassPillModifier: ViewModifier {
                ? Color(nsColor: .controlBackgroundColor)
                : Color.primary.opacity(hovered ? (isDark ? 0.16 : 0.12) : (isDark ? 0.09 : 0.06)))
         return content
-            .background(Capsule().fill(fill))
+            .background(Capsule(style: .circular).fill(fill))
             .overlay(
-                Capsule().strokeBorder(
+                Capsule(style: .circular).strokeBorder(
                     prominent ? Color.white.opacity(0.28) : Color.primary.opacity(isDark ? 0.16 : 0.12),
                     lineWidth: 0.75
                 )

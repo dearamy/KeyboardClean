@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Support — KeyboardClean Screen Care</title>
+  <meta name="description" content="Support and FAQ for KeyboardClean Screen Care on macOS 14+: multi-display cleaning surfaces, pixel inspection, cleaning timer, foreground key guard, and offline privacy." />
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f5f7fb;
+      --card: rgba(255, 255, 255, 0.85);
+      --border: rgba(15, 23, 42, 0.10);
+      --text: #0f172a;
+      --muted: #475569;
+      --accent: #007aff;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0b1020;
+        --card: rgba(22, 28, 46, 0.80);
+        --border: rgba(255, 255, 255, 0.12);
+        --text: #f1f5f9;
+        --muted: #94a3b8;
+        --accent: #0a84ff;
+      }
+    }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.7;
+    }
+    .wrap { max-width: 780px; margin: 0 auto; padding: 44px 22px 64px; }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 20px;
+      padding: 26px 28px;
+      margin-bottom: 20px;
+      scroll-margin-top: 20px;
+      overflow-wrap: anywhere;
+    }
+    h1 { margin-top: 0; font-size: 1.85rem; }
+    h2 { margin-top: 0; font-size: 1.3rem; }
+    h3 { margin-top: 22px; font-size: 1.05rem; }
+    nav { display: flex; flex-wrap: wrap; gap: 10px; margin: 18px 0 24px; }
+    nav a { padding: 6px 12px; border: 1px solid var(--border); border-radius: 999px; }
+    .muted { color: var(--muted); }
+    a { color: var(--accent); text-decoration: none; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>KeyboardClean Screen Care — Support</h1>
+    <p class="muted">Help &amp; FAQ for KeyboardClean Screen Care (Mac App Store · macOS 14+)</p>
+    <nav aria-label="Language navigation">
+      <a href="#en">English</a>
+      <a href="#zh-hans" lang="zh-Hans">简体中文</a>
+      <a href="privacy.html">Privacy Policy / 隐私政策</a>
+    </nav>
+
+    <section class="card" id="en">
+      <h2>English — Support &amp; FAQ</h2>
+
+      <h3>How do I exit Screen Cleaning mode?</h3>
+      <p>
+        Exit immediately at any time by pressing <strong>Esc</strong> (or <strong>⌘.</strong>), clicking <strong>End Cleaning</strong> in the floating control pill, or letting the countdown timer finish. With <strong>End When Switching Apps</strong> enabled in Settings (on by default), switching to another app (for example, <strong>⌘Tab</strong>) ends the session automatically. Even when that setting is off, the cleaning overlays automatically hide whenever another app is active. If you hid the control pill for edge-to-edge wiping, click anywhere on any cleaned screen to bring it back.
+      </p>
+
+      <h3>How do multi-display overlays and inspection surfaces work?</h3>
+      <p>
+        Choose <strong>All Displays</strong> or pick a single connected monitor before clicking <strong>Start Screen Cleaning</strong>. While cleaning is active, click the color and grid dots in the floating pill to switch live between <strong>Pure Black</strong> (highlights dust and fingerprints), <strong>Pure White</strong> (reveals oil streaks and dark specks), <strong>Neutral Gray</strong> (checks streaks and uniformity), <strong>Wipe Grid</strong> (methodical section-by-section wiping), and <strong>Red / Green / Blue</strong> subpixel checks. If a targeted display is disconnected, resized, or rearranged during a session, cleaning ends automatically so overlays stay aligned.
+      </p>
+
+      <h3>What does Foreground Key Guard do?</h3>
+      <p>
+        When Foreground Key Guard is enabled during an active cleaning session and KeyboardClean Screen Care is active in the foreground, it quietly ignores ordinary typing keys sent to this app so accidental key presses do not trigger macOS alert beeps. Because KeyboardClean Screen Care runs strictly inside macOS App Sandbox, it never intercepts macOS system shortcuts (such as <strong>⌘Tab</strong>, <strong>⌘Q</strong>, Touch ID, or media keys) or input directed at other apps, and it requires no Accessibility or Input Monitoring permissions.
+      </p>
+
+      <h3>How should I wipe my display safely?</h3>
+      <p>
+        Use a soft, clean, lint-free microfiber cloth and apply gentle pressure. Never spray cleaning liquids directly onto your screen, keyboard, or display bezel.
+      </p>
+
+      <h3>Privacy &amp; removing local preferences</h3>
+      <p>
+        KeyboardClean Screen Care runs 100% offline with zero network access and zero data collection. Preferences (default surface, timer preset, language, toggles, and local session counter) stay strictly on your Mac inside its sandbox container. To remove saved preferences, delete <code>~/Library/Containers/com.dearamy.KeyboardClean.mas</code>. See our <a href="privacy.html">Privacy Policy</a> for full details.
+      </p>
+
+      <h3>Contact Support</h3>
+      <p>
+        Email: <a href="mailto:dearamy0215@gmail.com">dearamy0215@gmail.com</a><br />
+        Issue Tracker: <a href="https://github.com/dearamy/KeyboardClean/issues">github.com/dearamy/KeyboardClean/issues</a>
+      </p>
+    </section>
+
+    <section class="card" id="zh-hans" lang="zh-Hans">
+      <h2>简体中文 — 帮助与支持</h2>
+
+      <h3>如何退出屏幕清洁遮罩？</h3>
+      <p>
+        随时按下 <strong>Esc</strong>（或 <strong>⌘.</strong>）、点击底部悬浮控制栏中的「<strong>结束清洁</strong>」，或等待倒计时自然结束即可立即退出。在设置中开启「<strong>切换应用时自动结束</strong>」（默认开启）时，使用 <strong>⌘Tab</strong> 等方式切换到其他应用也会自动结束本次清洁；即使关闭该选项，切换到其他应用时遮罩也会自动隐藏，绝不遮挡您正在使用的窗口。如果您隐藏了悬浮控制栏以便整屏擦拭，点击任意清洁屏幕即可重新唤出。
+      </p>
+
+      <h3>多显示器与查灰 / 坏点检测遮罩如何使用？</h3>
+      <p>
+        在主面板中选择「<strong>全部显示器</strong>」或单独指定某一台屏幕，然后点击「<strong>开始屏幕清洁</strong>」。清洁过程中可随时点击底部悬浮栏的圆点实时切换：<strong>纯黑查灰</strong>（突出灰尘与指纹反光）、<strong>纯白查污</strong>（方便发现油渍与暗点）、<strong>中性灰</strong>（检查擦痕与屏幕均匀度）、<strong>分区网格</strong>（引导分区擦拭）以及 <strong>红 / 绿 / 蓝</strong> 三原色坏点检测。清洁期间若目标显示器断开、调整分辨率或变更排列，应用会自动结束清洁以确保遮罩不会错位。
+      </p>
+
+      <h3>「前台本地防误触」的作用范围是什么？</h3>
+      <p>
+        仅在清洁会话进行中且开启该开关、同时清洁界面位于前台时，应用会静默忽略发送到本应用的普通按键，避免误触发出系统提示音。作为严格遵守 macOS App Sandbox 规范的 Mac App Store 应用，本应用不会拦截系统快捷键（如 <strong>⌘Tab</strong>、<strong>⌘Q</strong>、触控 ID 或媒体键），也不会读取其他应用的输入，无需任何辅助功能或输入监控权限。
+      </p>
+
+      <h3>屏幕安全清洁建议</h3>
+      <p>
+        请使用柔软、干净、无绒的超细纤维布轻柔擦拭屏幕，切勿将清洁液体直接喷洒到显示屏、边框或键盘缝隙中。
+      </p>
+
+      <h3>隐私说明与清除本地偏好</h3>
+      <p>
+        「擦键盘 · 屏幕清洁」100% 离线运行，无网络权限，不收集任何个人数据或使用统计。偏好设置（默认遮罩、倒计时预设、界面语言、开关与本地清洁次数）仅保存在您本机沙盒容器中；如需彻底清除，请删除 <code>~/Library/Containers/com.dearamy.KeyboardClean.mas</code>。完整说明请查看 <a href="privacy.html">隐私政策</a>。
+      </p>
+
+      <h3>联系技术支持</h3>
+      <p>
+        邮箱：<a href="mailto:dearamy0215@gmail.com">dearamy0215@gmail.com</a><br />
+        问题反馈：<a href="https://github.com/dearamy/KeyboardClean/issues">github.com/dearamy/KeyboardClean/issues</a>
+      </p>
+    </section>
+  </div>
+</body>
+</html>

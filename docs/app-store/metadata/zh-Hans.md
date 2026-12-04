@@ -4,11 +4,11 @@
 - **副标题**（15 字）: `屏幕查灰清洁与坏点检测工具`
 - **类别**: 工具（Utilities）
 - **价格**: 免费（无内购、无广告）
-- **技术支持网址**: `https://dearamy.github.io/KeyboardClean/support.html`
+- **技术支持网址**: `https://dearamy.github.io/KeyboardClean/screen-care-support.html`
 - **隐私政策网址**: `https://dearamy.github.io/KeyboardClean/privacy.html`
-- **营销网址**: `https://dearamy.github.io/KeyboardClean/`
+- **营销网址**: `https://dearamy.github.io/KeyboardClean/#screen-care`
 - **App 隐私**: 未收集数据
-- **关键词**（83 UTF-8 字节 / 限 100 字节）: `屏幕清洁,擦屏幕,查灰,坏点检测,显示器,倒计时,擦键盘,护屏,Mac`
+- **关键词**（88 UTF-8 字节 / 限 100 字节）: `屏幕清洁,擦屏幕,显示器,坏点检测,倒计时,擦键盘,屏幕查灰,防误触`
 
 ## 宣传文本
 

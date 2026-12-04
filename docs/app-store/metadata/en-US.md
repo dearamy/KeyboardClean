@@ -4,11 +4,11 @@
 - **Subtitle** (29 chars): `Screen Cleaning & Pixel Check`
 - **Category**: Utilities
 - **Price**: Free (no In-App Purchases, no Ads)
-- **Support URL**: `https://dearamy.github.io/KeyboardClean/support.html`
+- **Support URL**: `https://dearamy.github.io/KeyboardClean/screen-care-support.html`
 - **Privacy Policy URL**: `https://dearamy.github.io/KeyboardClean/privacy.html`
-- **Marketing URL**: `https://dearamy.github.io/KeyboardClean/`
+- **Marketing URL**: `https://dearamy.github.io/KeyboardClean/#screen-care`
 - **App Privacy**: Data Not Collected
-- **Keywords** (95 bytes / max 100 bytes): `screen cleaner,display test,dead pixel,dust check,monitor wipe,cleaning timer,macbook,utilities`
+- **Keywords** (99 bytes / max 100 bytes): `screen cleaner,display test,dead pixel,dust check,monitor wipe,cleaning timer,screen care,utilities`
 
 ## Promotional Text (144 chars)
 

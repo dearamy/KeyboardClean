@@ -678,6 +678,17 @@ final class ScreenCareAppTests: XCTestCase {
         XCTAssertEqual(ScreenCareHUDCadence.resolved(for: manual, reduceMotion: false), .oneHertz)
         XCTAssertEqual(ScreenCareHUDCadence.resolved(for: manual, reduceMotion: true), .oneHertz)
     }
+
+    func testSupportAndPrivacyURLsPointToDedicatedScreenCarePages() {
+        XCTAssertEqual(
+            ScreenCareControlView.supportURL.absoluteString,
+            "https://dearamy.github.io/KeyboardClean/screen-care-support.html"
+        )
+        XCTAssertEqual(
+            ScreenCareControlView.privacyURL.absoluteString,
+            "https://dearamy.github.io/KeyboardClean/privacy.html"
+        )
+    }
 }
 
 private final class MockExpirationScheduler {
