@@ -167,6 +167,20 @@ struct MouseLeftUpGuard {
     }
 };
 
+struct ManualResetEventGuard {
+    HANDLE handle = nullptr;
+    explicit ManualResetEventGuard(const std::wstring& name)
+        : handle(CreateEventW(nullptr, TRUE, FALSE, name.c_str())) {
+        require(handle != nullptr, "CreateEventW failed for test synchronization event");
+        require(ResetEvent(handle) != FALSE, "ResetEvent failed for test synchronization event");
+    }
+    ~ManualResetEventGuard() {
+        if (handle) CloseHandle(handle);
+    }
+    ManualResetEventGuard(const ManualResetEventGuard&) = delete;
+    ManualResetEventGuard& operator=(const ManualResetEventGuard&) = delete;
+};
+
 constexpr DWORD kWin11HostBackdropBuild = 22000;
 constexpr int kDefaultMonitorDpi = 96;
 constexpr int kMonitorDpiTypeEffective = 0; // MDT_EFFECTIVE_DPI
@@ -174,8 +188,11 @@ constexpr int kMonitorRectTolerancePx = 2;
 constexpr wchar_t kVirtualDesktopsRegPath[] =
     L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\VirtualDesktops";
 constexpr wchar_t kVirtualDesktopIdsRegValue[] = L"VirtualDesktopIDs";
-constexpr UINT kUiStallProbeTimeoutMs = 60;
-constexpr auto kUiStallEnterTimeout = 1000ms;
+constexpr wchar_t kTestStallEnteredEventPrefix[] = L"Local\\KeyboardClean.TestStallEntered.";
+constexpr wchar_t kTestStallExitedEventPrefix[] = L"Local\\KeyboardClean.TestStallExited.";
+constexpr DWORD kTestStallEnteredWaitMs = 2000;
+constexpr DWORD kTestStallExitedWaitMs = 4000;
+constexpr int kMinVirtualDesktopSwitchSteps = 8;
 constexpr DWORD kWrongDesktopGuidMask = 0x5A5A5A5Au;
 using RtlGetVersionFn = LONG(WINAPI*)(OSVERSIONINFOEXW*);
 
@@ -928,6 +945,135 @@ void testRenderFailureAndDeviceLoss(const wchar_t* exe) {
     std::cout << "PASS: native WinRT resize, render failure gate (preparing & locked), and device-loss recovery/GDI fallback" << std::endl;
 }
 
+bool navigateToVirtualDesktop(IVirtualDesktopManager* vdm, const GUID& targetDesktop, bool preferRight = false) {
+    GUID cur{};
+    if (probeCurrentDesktopGuid(vdm, cur) && clean::guidsEqual(cur, targetDesktop)) {
+        return true;
+    }
+    const int maxSteps = std::max<int>(
+        kMinVirtualDesktopSwitchSteps,
+        static_cast<int>(snapshotVirtualDesktopIds().size()) + 1);
+    const std::array<WORD, 2> dirs = preferRight
+        ? std::array<WORD, 2>{static_cast<WORD>(VK_RIGHT), static_cast<WORD>(VK_LEFT)}
+        : std::array<WORD, 2>{static_cast<WORD>(VK_LEFT), static_cast<WORD>(VK_RIGHT)};
+    for (const WORD dir : dirs) {
+        GUID prev{};
+        probeCurrentDesktopGuid(vdm, prev);
+        int stalledSteps = 0;
+        for (int step = 0; step < maxSteps; ++step) {
+            if (!tryTapWinCtrlKey(dir)) break;
+            GUID after{};
+            const bool changed = until([&] {
+                GUID now{};
+                if (probeCurrentDesktopGuid(vdm, now)
+                    && !clean::isNullGuid(now)
+                    && !clean::guidsEqual(now, prev)) {
+                    after = now;
+                    return true;
+                }
+                return false;
+            }, 1200ms);
+            if (changed) {
+                if (clean::guidsEqual(after, targetDesktop)) {
+                    pause(150ms);
+                    return true;
+                }
+                prev = after;
+                stalledSteps = 0;
+            } else {
+                if (++stalledSteps >= 2) break;
+            }
+        }
+    }
+    return probeCurrentDesktopGuid(vdm, cur) && clean::guidsEqual(cur, targetDesktop);
+}
+
+struct ExistingDesktopChoice {
+    GUID id{};
+    bool preferRight = true;
+};
+
+ExistingDesktopChoice selectDistinctExistingDesktop(const std::vector<GUID>& desktops, const GUID& desktop1Guid) {
+    std::size_t origIdx = desktops.size();
+    for (std::size_t i = 0; i < desktops.size(); ++i) {
+        if (clean::guidsEqual(desktops[i], desktop1Guid)) {
+            origIdx = i;
+            break;
+        }
+    }
+    if (origIdx + 1 < desktops.size()
+        && !clean::isNullGuid(desktops[origIdx + 1])
+        && !clean::guidsEqual(desktops[origIdx + 1], desktop1Guid)) {
+        return {desktops[origIdx + 1], true};
+    }
+    if (origIdx > 0 && origIdx < desktops.size()
+        && !clean::isNullGuid(desktops[origIdx - 1])
+        && !clean::guidsEqual(desktops[origIdx - 1], desktop1Guid)) {
+        return {desktops[origIdx - 1], false};
+    }
+    for (const auto& candidate : desktops) {
+        if (!clean::isNullGuid(candidate) && !clean::guidsEqual(candidate, desktop1Guid)) {
+            return {candidate, true};
+        }
+    }
+    return {};
+}
+
+// Strictly non-destructive RAII guard: switches only with Win+Ctrl+Left/Right and NEVER
+// creates (Win+Ctrl+D) or closes (Win+Ctrl+F4) any virtual desktop.
+class DesktopReturnGuard {
+public:
+    DesktopReturnGuard(IVirtualDesktopManager* vdm, const GUID& originalDesktop, HWND probe)
+        : vdm_(vdm), originalDesktop_(originalDesktop), probe_(probe) {}
+
+    ~DesktopReturnGuard() {
+        try {
+            (void)returnToOriginalInternal();
+        } catch (...) {
+        }
+    }
+
+    DesktopReturnGuard(const DesktopReturnGuard&) = delete;
+    DesktopReturnGuard& operator=(const DesktopReturnGuard&) = delete;
+
+    void switchToExistingDesktop(const GUID& targetDesktop, bool preferRight) {
+        require(!clean::isNullGuid(targetDesktop) && !clean::guidsEqual(targetDesktop, originalDesktop_),
+                "Pre-existing Desktop 2 GUID must be distinct from Desktop 1");
+        returnPreferRight_ = !preferRight;
+        switched_ = true;
+        require(navigateToVirtualDesktop(vdm_, targetDesktop, preferRight),
+                "Could not switch non-destructively to pre-existing Desktop 2");
+    }
+
+    void returnAndVerifyOriginalDesktop() {
+        require(returnToOriginalInternal(),
+                "Failed to return to original Desktop 1 after non-destructive virtual-desktop test");
+    }
+
+private:
+    bool returnToOriginalInternal() {
+        if (!switched_) return true;
+        const bool backOnOrig = navigateToVirtualDesktop(vdm_, originalDesktop_, returnPreferRight_);
+        if (probe_ && vdm_ && !clean::isNullGuid(originalDesktop_)) {
+            vdm_->MoveWindowToDesktop(probe_, originalDesktop_);
+            until([&] {
+                return isHwndOnCurrentDesktopIndependent(vdm_, probe_)
+                    && !isHwndCloakedIndependent(probe_);
+            }, 2s);
+        }
+        if (backOnOrig) {
+            switched_ = false;
+        }
+        return backOnOrig;
+    }
+
+    IVirtualDesktopManager* vdm_ = nullptr;
+    GUID originalDesktop_{};
+    HWND probe_ = nullptr;
+    bool returnPreferRight_ = false;
+    bool switched_ = false;
+};
+
 class TempVirtualDesktopGuard {
 public:
     TempVirtualDesktopGuard(IVirtualDesktopManager* vdm, const GUID& originalDesktop, HWND probe)
@@ -945,8 +1091,8 @@ public:
 
     GUID createTempDesktop() {
         preExistingDesktops_ = snapshotVirtualDesktopIds();
-        require(!preExistingDesktops_.empty(),
-                "Could not snapshot pre-existing VirtualDesktopIDs before Win+Ctrl+D");
+        require(preExistingDesktops_.size() == 1 && containsGuid(preExistingDesktops_, originalDesktop_),
+                "TempVirtualDesktopGuard requires an isolated single-desktop session before Win+Ctrl+D");
         tapWinCtrlKey('D');
         GUID candidate{};
         const bool createdAndOwned = until([&] {
@@ -973,47 +1119,6 @@ public:
         return tempDesktop_;
     }
 
-    bool navigateToDesktop(const GUID& targetDesktop, bool preferRight = false) {
-        GUID cur{};
-        if (probeCurrentDesktopGuid(vdm_, cur) && clean::guidsEqual(cur, targetDesktop)) {
-            return true;
-        }
-        constexpr int kMaxSwitchSteps = 8;
-        const std::array<WORD, 2> dirs = preferRight
-            ? std::array<WORD, 2>{static_cast<WORD>(VK_RIGHT), static_cast<WORD>(VK_LEFT)}
-            : std::array<WORD, 2>{static_cast<WORD>(VK_LEFT), static_cast<WORD>(VK_RIGHT)};
-        for (const WORD dir : dirs) {
-            GUID prev{};
-            probeCurrentDesktopGuid(vdm_, prev);
-            int stalledSteps = 0;
-            for (int step = 0; step < kMaxSwitchSteps; ++step) {
-                if (!tryTapWinCtrlKey(dir)) break;
-                GUID after{};
-                const bool changed = until([&] {
-                    GUID now{};
-                    if (probeCurrentDesktopGuid(vdm_, now)
-                        && !clean::isNullGuid(now)
-                        && !clean::guidsEqual(now, prev)) {
-                        after = now;
-                        return true;
-                    }
-                    return false;
-                }, 1200ms);
-                if (changed) {
-                    if (clean::guidsEqual(after, targetDesktop)) {
-                        pause(150ms);
-                        return true;
-                    }
-                    prev = after;
-                    stalledSteps = 0;
-                } else {
-                    if (++stalledSteps >= 2) break;
-                }
-            }
-        }
-        return probeCurrentDesktopGuid(vdm_, cur) && clean::guidsEqual(cur, targetDesktop);
-    }
-
     void closeAndVerifyOriginalDesktop() {
         if (!created_) return;
         const bool closed = closeTempDesktopInternal();
@@ -1027,7 +1132,7 @@ private:
             vdm_->MoveWindowToDesktop(probe_, originalDesktop_);
         }
         // Navigate strictly to tempDesktop_ and re-verify positive ownership before sending Win+Ctrl+F4.
-        if (navigateToDesktop(tempDesktop_, true)) {
+        if (navigateToVirtualDesktop(vdm_, tempDesktop_, true)) {
             GUID cur{};
             if (probeCurrentDesktopGuid(vdm_, cur)
                 && !clean::isNullGuid(cur)
@@ -1051,7 +1156,7 @@ private:
                 }
             }
         }
-        const bool backOnOrig = navigateToDesktop(originalDesktop_);
+        const bool backOnOrig = navigateToVirtualDesktop(vdm_, originalDesktop_, false);
         if (probe_ && vdm_ && !clean::isNullGuid(originalDesktop_)) {
             vdm_->MoveWindowToDesktop(probe_, originalDesktop_);
             until([&] {
@@ -1075,7 +1180,9 @@ private:
     bool created_ = false;
 };
 
-void testMultiMonitorAndVirtualDesktops(const wchar_t* exe, HWND probe, bool allowVirtualDesktopShortcuts) {
+void testMultiMonitorAndVirtualDesktops(const wchar_t* exe, HWND probe,
+                                        bool allowVirtualDesktopShortcuts,
+                                        bool disposableVirtualDesktopSession) {
     const auto monitors = enumerateMonitors();
     require(!monitors.empty(), "EnumDisplayMonitors returned no monitors");
     const bool win11 = isWin11Host();
@@ -1255,8 +1362,10 @@ void testMultiMonitorAndVirtualDesktops(const wchar_t* exe, HWND probe, bool all
         std::cout << "INFO: single-monitor host detected; multi-monitor placement assertions skipped" << std::endl;
     }
 
-    // 2. Virtual-desktop verification on Monitor 1 (default: non-mutating Desktop 1 check;
-    //    opt-in --allow-virtual-desktop-shortcuts: full 2-desktop Win+Ctrl+D / Win+Ctrl+F4 round-trip)
+    // 2. Virtual-desktop verification on Monitor 1:
+    //    - Default: non-mutating Desktop 1 check (zero VD shortcuts)
+    //    - --allow-virtual-desktop-shortcuts: strictly non-destructive switching across 2 pre-existing desktops (zero Win+Ctrl+D / Win+Ctrl+F4)
+    //    - --disposable-virtual-desktop-session: isolated single-desktop disposable Win+Ctrl+D / Win+Ctrl+F4 round-trip
     IVirtualDesktopManager* vdm = nullptr;
     require(SUCCEEDED(CoCreateInstance(CLSID_VirtualDesktopManager, nullptr, CLSCTX_INPROC_SERVER,
                                        IID_PPV_ARGS(&vdm))) && vdm,
@@ -1286,7 +1395,7 @@ void testMultiMonitorAndVirtualDesktops(const wchar_t* exe, HWND probe, bool all
     const std::wstring desktop1GuidStr = formatGuidBraced(desktop1Guid);
     const HMONITOR probeMon1 = MonitorFromWindow(probe, MONITOR_DEFAULTTONEAREST);
 
-    if (!allowVirtualDesktopShortcuts) {
+    if (!allowVirtualDesktopShortcuts && !disposableVirtualDesktopSession) {
         GUID wrongDesktopGuid = desktop1Guid;
         wrongDesktopGuid.Data1 ^= kWrongDesktopGuidMask;
         if (clean::isNullGuid(wrongDesktopGuid)) {
@@ -1341,12 +1450,22 @@ void testMultiMonitorAndVirtualDesktops(const wchar_t* exe, HWND probe, bool all
                 "Desktop 1 virtual-desktop test instance did not exit cleanly");
         focus(probe);
         std::cout << "PASS: Desktop 1 uncloaked HUD/veil/trayOpen membership with wrong-desktop GUID override" << std::endl;
-        std::cout << "INFO: pass --allow-virtual-desktop-shortcuts to enable the disposable 2-desktop Win+Ctrl+D / Win+Ctrl+F4 round-trip" << std::endl;
+        std::cout << "INFO: pass --allow-virtual-desktop-shortcuts for non-destructive switching across 2 pre-existing desktops, or --disposable-virtual-desktop-session in an isolated single-desktop disposable session" << std::endl;
         return;
     }
 
-    TempVirtualDesktopGuard desktopGuard(vdm, desktop1Guid, probe);
-    {
+    const auto existingDesktops = snapshotVirtualDesktopIds();
+    const bool useExistingNonDestructive = allowVirtualDesktopShortcuts && existingDesktops.size() >= 2;
+    if (!useExistingNonDestructive) {
+        if (!disposableVirtualDesktopSession) {
+            require(false,
+                    "Need >= 2 existing virtual desktops for non-destructive --allow-virtual-desktop-shortcuts, or pass --disposable-virtual-desktop-session in an isolated single-desktop disposable session");
+        }
+        require(existingDesktops.size() == 1 && containsGuid(existingDesktops, desktop1Guid),
+                "--disposable-virtual-desktop-session requires an isolated single-desktop session (refusing Win+Ctrl+D / Win+Ctrl+F4 when multiple desktops exist; use --allow-virtual-desktop-shortcuts instead)");
+    }
+
+    const auto runTwoDesktopRoundTrip = [&](auto&& enterDesktop2, bool returnPreferRight) {
         PrimaryProcess app(exe, L"--test-override-desktop-id " + desktop1GuidStr);
         require(until([&] {
             return IsWindowVisible(app.window)
@@ -1364,10 +1483,9 @@ void testMultiMonitorAndVirtualDesktops(const wchar_t* exe, HWND probe, bool all
         const LRESULT discardBefore = queryState(app.window, clean::queryBackdropPixelDiscardCount);
         const LRESULT framesBefore = queryState(app.window, clean::queryGpuFrameCount);
 
-        // Create temporary Desktop 2 via Win+Ctrl+D
-        const GUID desktop2Guid = desktopGuard.createTempDesktop();
+        const GUID desktop2Guid = enterDesktop2();
         require(!clean::isNullGuid(desktop2Guid) && !clean::guidsEqual(desktop2Guid, desktop1Guid),
-                "Temporary Desktop 2 GUID matches Desktop 1");
+                "Desktop 2 GUID matches Desktop 1");
 
         // Move probe to Desktop 2 (same physical Monitor 1) and focus it
         require(SUCCEEDED(vdm->MoveWindowToDesktop(probe, desktop2Guid)),
@@ -1424,7 +1542,7 @@ void testMultiMonitorAndVirtualDesktops(const wchar_t* exe, HWND probe, bool all
         }, 4s), "trayOpen on Desktop 2 did not show Ready window visibly and uncloaked on Desktop 2");
 
         // Switch back to Desktop 1, move probe back, and verify trayOpen retires Desktop 2's composed frame
-        require(desktopGuard.navigateToDesktop(desktop1Guid),
+        require(navigateToVirtualDesktop(vdm, desktop1Guid, returnPreferRight),
                 "Could not switch back to Desktop 1");
         require(SUCCEEDED(vdm->MoveWindowToDesktop(probe, desktop1Guid)),
                 "Could not move probe back to Desktop 1");
@@ -1449,12 +1567,33 @@ void testMultiMonitorAndVirtualDesktops(const wchar_t* exe, HWND probe, bool all
             return queryState(app.window, clean::queryGpuFrameCount) > frames2
                 && queryState(app.window, clean::queryHasPresentedFrame) == 1;
         }, 2s), "App did not render a fresh GPU frame after migrating back to Desktop 1");
+    };
+
+    if (useExistingNonDestructive) {
+        const ExistingDesktopChoice choice = selectDistinctExistingDesktop(existingDesktops, desktop1Guid);
+        require(!clean::isNullGuid(choice.id) && !clean::guidsEqual(choice.id, desktop1Guid),
+                "Could not select a distinct pre-existing Desktop 2 GUID");
+        DesktopReturnGuard desktopGuard(vdm, desktop1Guid, probe);
+        runTwoDesktopRoundTrip([&]() -> GUID {
+            desktopGuard.switchToExistingDesktop(choice.id, choice.preferRight);
+            return choice.id;
+        }, !choice.preferRight);
+        require(until([] { return FindWindowW(clean::windowClass, nullptr) == nullptr; }, 3s),
+                "Virtual-desktop test instance did not exit cleanly");
+        desktopGuard.returnAndVerifyOriginalDesktop();
+        focus(probe);
+        std::cout << "PASS: non-destructive two-virtual-desktop migration across pre-existing desktops, wrong-GUID probe fallback, composed frame retirement, and veil visibility" << std::endl;
+    } else {
+        TempVirtualDesktopGuard desktopGuard(vdm, desktop1Guid, probe);
+        runTwoDesktopRoundTrip([&]() -> GUID {
+            return desktopGuard.createTempDesktop();
+        }, false);
+        require(until([] { return FindWindowW(clean::windowClass, nullptr) == nullptr; }, 3s),
+                "Virtual-desktop test instance did not exit cleanly");
+        desktopGuard.closeAndVerifyOriginalDesktop();
+        focus(probe);
+        std::cout << "PASS: disposable two-virtual-desktop migration, wrong-GUID probe fallback, composed frame retirement, and veil visibility" << std::endl;
     }
-    require(until([] { return FindWindowW(clean::windowClass, nullptr) == nullptr; }, 3s),
-            "Virtual-desktop test instance did not exit cleanly");
-    desktopGuard.closeAndVerifyOriginalDesktop();
-    focus(probe);
-    std::cout << "PASS: two-virtual-desktop migration, wrong-GUID probe fallback, composed frame retirement, and veil visibility" << std::endl;
 }
 
 void testUiAutomationAndSettings(const wchar_t* exe, HWND probe) {
@@ -1662,8 +1801,11 @@ void testUiAutomationAndSettings(const wchar_t* exe, HWND probe) {
 
 void testAutoHideAndSessionEdgeCases(const wchar_t* exe, HWND probe) {
     const RECT original = clip();
-    constexpr WPARAM kTestUiStallMs = 2500;
+    constexpr WPARAM kTestUiStallMs = 2800;
     constexpr auto kTestStallRecoveryBudget = 2600ms;
+    constexpr auto kDrainingSettingsPreStallHold = 1300ms;
+    constexpr WPARAM kDrainingSettingsStallMs = 1300;
+    constexpr auto kDrainingUnlockWait = 1200ms;
 
     // (a) Held-chord Esc during Preparing cancels cleanly and auto-hides to tray
     {
@@ -1850,7 +1992,63 @@ void testAutoHideAndSessionEdgeCases(const wchar_t* exe, HWND probe) {
                 "Late renderFailed cancelSession during draining overwrote shortcutUnlock status");
         require(leakedK == leakBefore, "Late cancelSession draining release leaked K");
 
-        // (f) Explicit trayOpen during draining stays open after draining -> ready
+        // (f1) Queued openSettings arriving as worker enters draining must hide cleanly,
+        // reject Settings, and stay hidden across draining -> ready
+        focus(probe);
+        shortcut(true);
+        shortcut(false);
+        require(until([&] { return locked(app.window) && IsWindowVisible(app.window); }, 4s),
+                "Draining openSettings test did not lock");
+        {
+            const RECT confined = clip();
+            require(confined.right - confined.left == 1 && confined.bottom - confined.top == 1,
+                    "Draining openSettings test did not confine cursor");
+            ShortcutReleaseGuard releaseGuard;
+            shortcut(true);
+            releaseGuard.active = true;
+            pause(kDrainingSettingsPreStallHold);
+            require(locked(app.window), "Hold unlocked earlier than expected before openSettings stall");
+
+            ManualResetEventGuard enteredEv(kTestStallEnteredEventPrefix + std::to_wstring(app.pid));
+            ManualResetEventGuard exitedEv(kTestStallExitedEventPrefix + std::to_wstring(app.pid));
+            require(PostMessageW(app.window, clean::testStallUiMessage, kDrainingSettingsStallMs, 0) != FALSE,
+                    "PostMessageW testStallUiMessage failed for draining openSettings test");
+            require(WaitForSingleObject(enteredEv.handle, kTestStallEnteredWaitMs) == WAIT_OBJECT_0,
+                    "UI thread did not signal entry into stall for draining openSettings test");
+
+            require(until([&] {
+                const RECT cur = clip();
+                return EqualRect(&original, &cur) != FALSE;
+            }, kDrainingUnlockWait),
+                    "Worker did not reach draining and release cursor while UI was stalled");
+            require(WaitForSingleObject(exitedEv.handle, 0) == WAIT_TIMEOUT,
+                    "UI stall exited before draining openSettings could preempt inputStateMessage");
+
+            command(app.window, clean::openSettings);
+            require(WaitForSingleObject(exitedEv.handle, kTestStallExitedWaitMs) == WAIT_OBJECT_0,
+                    "UI thread did not signal exit from stall after draining openSettings");
+            require(queryState(app.window, clean::querySettingsOpen) == 0,
+                    "Queued openSettings during draining unexpectedly opened Settings");
+            require(!IsWindowVisible(app.window),
+                    "Queued openSettings during draining swallowed HUD auto-hide");
+            require(queryState(app.window, clean::queryVeilVisible) == 0,
+                    "Veil stayed visible after queued openSettings during draining");
+
+            command(app.window, clean::openSettings);
+            require(queryState(app.window, clean::querySettingsOpen) == 0 && !IsWindowVisible(app.window),
+                    "openSettings while draining unexpectedly opened Settings or revealed window");
+
+            releaseGuard.active = false;
+            shortcut(false);
+        }
+        require(until([&] { return ready(app.window); }, 2s),
+                "Draining openSettings test did not finish reaching ready");
+        pause(150ms);
+        require(!IsWindowVisible(app.window) && ready(app.window)
+                && queryState(app.window, clean::querySettingsOpen) == 0,
+                "Window unexpectedly showed or opened Settings across draining -> ready");
+
+        // (f2) Explicit trayOpen during draining stays open after draining -> ready
         focus(probe);
         shortcut(true);
         shortcut(false);
@@ -1908,7 +2106,39 @@ void testAutoHideAndSessionEdgeCases(const wchar_t* exe, HWND probe) {
     require(until([] { return FindWindowW(clean::windowClass, nullptr) == nullptr; }, 3s),
             "Nested-lock test instance did not exit cleanly");
 
-    // (h) Worker-independent 2s lock deadline restores keyboard & cursor even while UI thread is stalled
+    // (g2) Minimized window restored during concurrent lock must NOT steal foreground focus
+    focus(probe);
+    {
+        PrimaryProcess app(exe, L"--test-hooks --test-inject-lock-before-restore");
+        require(until([&] { return IsWindowVisible(app.window) && ready(app.window); }, 3s),
+                "Minimized nested-lock test app did not reach visible ready state");
+        ShowWindow(app.window, SW_MINIMIZE);
+        require(until([&] { return IsIconic(app.window) != FALSE; }, 2s),
+                "Could not minimize app window for pre-restore concurrent lock test");
+        focus(probe);
+        require(GetForegroundWindow() == probe, "Could not focus probe before minimized trayOpen test");
+
+        command(app.window, clean::trayOpen);
+        require(until([&] {
+            return IsWindowVisible(app.window)
+                && !IsIconic(app.window)
+                && (locked(app.window) || hasText(app.window, clean::statusText, L"Release "));
+        }, 3s), "Concurrent lock HUD during minimized trayOpen did not appear");
+        pause(150ms);
+        require(locked(app.window) || hasText(app.window, clean::statusText, L"Release "),
+                "Concurrent lock HUD was cleared after minimized trayOpen unwound");
+        require(isTopmost(app.window), "Concurrent lock HUD during minimized trayOpen was not topmost");
+        require(GetForegroundWindow() == probe,
+                "Restoring minimized window during concurrent lock stole foreground focus from probe");
+
+        PostMessageW(app.window, WM_CLOSE, 0, 0);
+        require(until([&] { return ready(app.window) && !IsWindowVisible(app.window); }, 3s),
+                "WM_CLOSE did not cleanly dismiss minimized concurrent lock HUD");
+    }
+    require(until([] { return FindWindowW(clean::windowClass, nullptr) == nullptr; }, 3s),
+            "Minimized nested-lock test instance did not exit cleanly");
+
+    // (h) Worker-independent 2s lock deadline restores keyboard & cursor strictly while UI thread is stalled
     focus(probe);
     {
         PrimaryProcess app(exe, L"--test-hooks --test-lock-duration-ms 2000");
@@ -1928,16 +2158,12 @@ void testAutoHideAndSessionEdgeCases(const wchar_t* exe, HWND probe) {
                 "UI-stall test did not confine cursor");
         require(GetForegroundWindow() == probe, "UI-stall lock unexpectedly stole focus from probe");
 
+        ManualResetEventGuard enteredEv(kTestStallEnteredEventPrefix + std::to_wstring(app.pid));
+        ManualResetEventGuard exitedEv(kTestStallExitedEventPrefix + std::to_wstring(app.pid));
         require(PostMessageW(app.window, clean::testStallUiMessage, kTestUiStallMs, 0) != FALSE,
                 "PostMessageW testStallUiMessage failed");
-        require(until([&] {
-            DWORD_PTR ignored = 0;
-            SetLastError(0);
-            const LRESULT answered = SendMessageTimeoutW(
-                app.window, WM_NULL, 0, 0, SMTO_ABORTIFHUNG, kUiStallProbeTimeoutMs, &ignored);
-            return answered == 0 && GetLastError() == ERROR_TIMEOUT;
-        }, kUiStallEnterTimeout),
-                "UI thread did not enter testStallUiMessage stall");
+        require(WaitForSingleObject(enteredEv.handle, kTestStallEnteredWaitMs) == WAIT_OBJECT_0,
+                "UI thread did not signal entry into testStallUiMessage stall");
         const auto stallStart = Clock::now();
 
         require(until([&] {
@@ -1954,14 +2180,18 @@ void testAutoHideAndSessionEdgeCases(const wchar_t* exe, HWND probe) {
         const auto elapsed = Clock::now() - stallStart;
         require(elapsed <= kTestStallRecoveryBudget,
                 "Cursor and keyboard recovery did not complete within 2.6s while UI thread was stalled");
+        require(WaitForSingleObject(exitedEv.handle, 0) == WAIT_TIMEOUT,
+                "UI thread exited stall before cursor and input recovery completed");
 
+        require(WaitForSingleObject(exitedEv.handle, kTestStallExitedWaitMs) == WAIT_OBJECT_0,
+                "UI thread did not signal exit from testStallUiMessage stall");
         require(until([&] { return ready(app.window) && !IsWindowVisible(app.window); }, 4s),
                 "UI thread did not finish auto-hiding after stall completed");
     }
     require(until([] { return FindWindowW(clean::windowClass, nullptr) == nullptr; }, 3s),
             "UI-stall deadline test instance did not exit cleanly");
 
-    std::cout << "PASS: auto-hide & session edge cases (Esc preparing, hidden renderFailed notice, held capture zero-Ready-paint, stale trayEnd, draining cancelSession/trayOpen, nested show(true) HUD guard, worker-independent deadline during UI stall)" << std::endl;
+    std::cout << "PASS: auto-hide & session edge cases (Esc preparing, hidden renderFailed notice, held capture zero-Ready-paint, stale trayEnd, draining cancelSession/openSettings/trayOpen, nested & minimized show(true) HUD guards, worker-independent deadline during UI stall)" << std::endl;
 }
 
 void testMainFlows(const wchar_t* exe, HWND probe, bool recoveryOnly) {
@@ -2172,13 +2402,14 @@ void testMainFlows(const wchar_t* exe, HWND probe, bool recoveryOnly) {
     std::cout << "PASS: forced exit restores cursor bounds and input" << std::endl;
 }
 
-void runAll(const wchar_t* exe, HWND probe, bool recoveryOnly, bool allowVirtualDesktopShortcuts) {
+void runAll(const wchar_t* exe, HWND probe, bool recoveryOnly,
+            bool allowVirtualDesktopShortcuts, bool disposableVirtualDesktopSession) {
     require(FindWindowW(clean::windowClass, nullptr) == nullptr,
             "Close any running KeyboardClean instance before testing");
     const auto runBefore = snapshotRealRunValue();
     testBackgroundAndSecondInstance(exe, probe);
     testRenderFailureAndDeviceLoss(exe);
-    testMultiMonitorAndVirtualDesktops(exe, probe, allowVirtualDesktopShortcuts);
+    testMultiMonitorAndVirtualDesktops(exe, probe, allowVirtualDesktopShortcuts, disposableVirtualDesktopSession);
     testUiAutomationAndSettings(exe, probe);
     testAutoHideAndSessionEdgeCases(exe, probe);
     testMainFlows(exe, probe, recoveryOnly);
@@ -2191,12 +2422,15 @@ int wmain(int argc, wchar_t** argv) {
     if (argc < 2) return 2;
     bool recoveryOnly = false;
     bool allowVirtualDesktopShortcuts = false;
+    bool disposableVirtualDesktopSession = false;
     for (int i = 2; i < argc; ++i) {
         const std::wstring_view arg(argv[i]);
         if (arg == L"--recovery-only") {
             recoveryOnly = true;
         } else if (arg == L"--allow-virtual-desktop-shortcuts") {
             allowVirtualDesktopShortcuts = true;
+        } else if (arg == L"--disposable-virtual-desktop-session") {
+            disposableVirtualDesktopSession = true;
         } else {
             return 2;
         }
@@ -2227,7 +2461,7 @@ int wmain(int argc, wchar_t** argv) {
     }
     int status = 0;
     try {
-        runAll(argv[1], probe, recoveryOnly, allowVirtualDesktopShortcuts);
+        runAll(argv[1], probe, recoveryOnly, allowVirtualDesktopShortcuts, disposableVirtualDesktopSession);
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << std::endl;
         status = 1;

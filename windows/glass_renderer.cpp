@@ -23,6 +23,7 @@
 #include <cmath>
 #include <cstring>
 #include <cwchar>
+#include <new>
 #include <type_traits>
 #include <vector>
 
@@ -59,6 +60,8 @@ constexpr DWORD kWin11HostBackdropBuild = 22000;
 constexpr DWORD kWin11SystemBackdropBuild = 22621;
 constexpr DWORD kDwmSystemBackdropNone = 1;    // DWMSBT_NONE
 constexpr DWORD kDwmWindowCornerDoNotRound = 1; // DWMWCP_DONOTROUND
+constexpr DWORD kWinRtCommitTimeoutMs = 500;
+constexpr DWORD kWinRtCommitPollMs = 5;
 constexpr float kHostBackdropSaturation = 1.24f;
 constexpr float kTransparentClearColor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 constexpr float kGdiArcRayLength = 1000.0f;
@@ -294,6 +297,64 @@ ComPtr<WUC::ICompositionBrush> createVibrantHostBackdropBrush(
     return out;
 }
 
+class WinRtCommitHandler final
+    : public ABI::Windows::Foundation::IAsyncActionCompletedHandler,
+      public IAgileObject {
+public:
+    WinRtCommitHandler() noexcept
+        : event_(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {}
+    ~WinRtCommitHandler() {
+        if (event_) {
+            CloseHandle(event_);
+            event_ = nullptr;
+        }
+    }
+
+    WinRtCommitHandler(const WinRtCommitHandler&) = delete;
+    WinRtCommitHandler& operator=(const WinRtCommitHandler&) = delete;
+
+    [[nodiscard]] HANDLE event() const noexcept { return event_; }
+    [[nodiscard]] ABI::Windows::Foundation::AsyncStatus status() const noexcept {
+        return static_cast<ABI::Windows::Foundation::AsyncStatus>(status_.load(std::memory_order_acquire));
+    }
+
+    IFACEMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == IID_IUnknown
+            || riid == __uuidof(ABI::Windows::Foundation::IAsyncActionCompletedHandler)) {
+            *ppv = static_cast<ABI::Windows::Foundation::IAsyncActionCompletedHandler*>(this);
+            AddRef();
+            return S_OK;
+        }
+        if (riid == __uuidof(IAgileObject)) {
+            *ppv = static_cast<IAgileObject*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    IFACEMETHODIMP_(ULONG) AddRef() override { return ++refs_; }
+    IFACEMETHODIMP_(ULONG) Release() override {
+        const ULONG n = --refs_;
+        if (n == 0) delete this;
+        return n;
+    }
+    IFACEMETHODIMP Invoke(ABI::Windows::Foundation::IAsyncAction*,
+                          ABI::Windows::Foundation::AsyncStatus asyncStatus) override {
+        status_.store(static_cast<int>(asyncStatus), std::memory_order_release);
+        if (event_) {
+            SetEvent(event_);
+        }
+        return S_OK;
+    }
+
+private:
+    std::atomic<ULONG> refs_{1};
+    std::atomic<int> status_{static_cast<int>(ABI::Windows::Foundation::AsyncStatus::Started)};
+    HANDLE event_ = nullptr;
+};
+
 float computeMiniKeycapWidths(const std::vector<std::wstring>& keys, std::vector<float>& outWidths) {
     outWidths.resize(keys.size());
     float totalW = 0.0f;
@@ -484,6 +545,89 @@ void GlassRenderer::resetWinRtCompTree() {
     cachedSlabCx_ = cachedSlabCy_ = -1.0f;
     useWinRtComp_ = false;
     surfaceVisualHidden_ = false;
+}
+
+bool GlassRenderer::commitWinRtComposition() {
+    if (!compositor_) return false;
+
+    ComPtr<WUC::ICompositor5> comp5;
+    if (FAILED(compositor_->QueryInterface(IID_PPV_ARGS(comp5.put()))) || !comp5) {
+        return false;
+    }
+
+    ComPtr<ABI::Windows::Foundation::IAsyncAction> action;
+    if (FAILED(comp5->RequestCommitAsync(action.put())) || !action) {
+        return false;
+    }
+
+    ComPtr<WinRtCommitHandler> handler;
+    handler.reset(new (std::nothrow) WinRtCommitHandler());
+    if (!handler || !handler->event()) {
+        return false;
+    }
+
+    if (FAILED(action->put_Completed(handler.get()))) {
+        return false;
+    }
+
+    const DWORD selfTid = GetCurrentThreadId();
+    const ULONGLONG deadline = GetTickCount64() + kWinRtCommitTimeoutMs;
+    for (;;) {
+        if (WaitForSingleObject(handler->event(), 0) == WAIT_OBJECT_0) {
+            break;
+        }
+
+        // Pump ONLY message-only (HWND_MESSAGE) windows owned by this thread (e.g., CoreMessaging /
+        // DispatcherQueue) so RequestCommitAsync can complete without ever touching hwnd_ or veil_.
+        bool dispatched = false;
+        for (HWND hw = FindWindowExW(HWND_MESSAGE, nullptr, nullptr, nullptr);
+             hw != nullptr;
+             hw = FindWindowExW(HWND_MESSAGE, hw, nullptr, nullptr)) {
+            if (GetWindowThreadProcessId(hw, nullptr) != selfTid) {
+                continue;
+            }
+            MSG msg{};
+            while (PeekMessageW(&msg, hw, 0, 0, PM_REMOVE)) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+                dispatched = true;
+                if (WaitForSingleObject(handler->event(), 0) == WAIT_OBJECT_0
+                    || GetTickCount64() >= deadline) {
+                    break;
+                }
+            }
+            if (WaitForSingleObject(handler->event(), 0) == WAIT_OBJECT_0
+                || GetTickCount64() >= deadline) {
+                break;
+            }
+        }
+
+        if (WaitForSingleObject(handler->event(), 0) == WAIT_OBJECT_0) {
+            break;
+        }
+        const ULONGLONG now = GetTickCount64();
+        if (now >= deadline) {
+            break;
+        }
+        if (!dispatched) {
+            const DWORD remainingMs = static_cast<DWORD>(deadline - now);
+            const DWORD waitMs = std::min(kWinRtCommitPollMs, remainingMs);
+            if (WaitForSingleObject(handler->event(), waitMs) == WAIT_OBJECT_0) {
+                break;
+            }
+        }
+    }
+
+    if (WaitForSingleObject(handler->event(), 0) != WAIT_OBJECT_0) {
+        return false;
+    }
+    if (handler->status() != ABI::Windows::Foundation::AsyncStatus::Completed) {
+        return false;
+    }
+    if (FAILED(action->GetResults())) {
+        return false;
+    }
+    return SUCCEEDED(DwmFlush());
 }
 
 void GlassRenderer::dropMonitorBackdrop() {
@@ -888,10 +1032,11 @@ bool GlassRenderer::clearPresentedFrame() {
                 };
                 const bool hidBackdrop = hideVisual(backdropGroup_.get());
                 const bool hidSurface = hideVisual(surfaceVisual_.get());
-                if (!hidBackdrop || !hidSurface || FAILED(DwmFlush())) {
-                    retired = false;
-                } else {
+                if (hidSurface) {
                     surfaceVisualHidden_ = true;
+                }
+                if (!hidBackdrop || !hidSurface || !commitWinRtComposition()) {
+                    retired = false;
                 }
             } else if (retired && dcompVisual_ && dcompDevice_) {
                 BOOL valid = FALSE;
@@ -910,7 +1055,14 @@ bool GlassRenderer::clearPresentedFrame() {
 
         if (!retired && !forceGdiAfterLoss_) {
             if (createGpuPipeline()) {
-                retired = true;
+                if (useWinRtComp_) {
+                    retired = commitWinRtComposition();
+                } else if (dcompDevice_) {
+                    BOOL valid = FALSE;
+                    retired = SUCCEEDED(dcompDevice_->CheckDeviceState(&valid)) && valid
+                        && SUCCEEDED(dcompDevice_->Commit())
+                        && SUCCEEDED(dcompDevice_->WaitForCommitCompletion());
+                }
             }
         }
     }
@@ -3614,21 +3766,26 @@ bool GlassRenderer::renderGpuFrame(const GlassViewModel& vm, const GlassLayout& 
             ComPtr<WUC::IVisual> surfVis;
             if (!surfaceVisual_
                 || FAILED(surfaceVisual_->QueryInterface(IID_PPV_ARGS(surfVis.put()))) || !surfVis
-                || FAILED(surfVis->put_Opacity(1.0f))) {
+                || FAILED(surfVis->put_Opacity(1.0f))
+                || !commitWinRtComposition()) {
                 return false;
             }
             surfaceVisualHidden_ = false;
         }
     } else if (dcompDevice_) {
-        if (!dcompContentAttached_ && dcompVisual_) {
-            if (FAILED(dcompVisual_->SetContent(swapChain_.get()))) {
+        const bool reattachingContent = !dcompContentAttached_;
+        if (reattachingContent) {
+            if (!dcompVisual_ || FAILED(dcompVisual_->SetContent(swapChain_.get()))) {
                 return false;
             }
         }
         if (FAILED(dcompDevice_->Commit())) {
             return false;
         }
-        if (dcompVisual_) {
+        if (reattachingContent) {
+            if (FAILED(dcompDevice_->WaitForCommitCompletion())) {
+                return false;
+            }
             dcompContentAttached_ = true;
         }
     }

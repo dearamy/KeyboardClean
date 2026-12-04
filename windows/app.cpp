@@ -48,6 +48,16 @@ constexpr std::size_t kWindowClassNameBufferLen = 64;
 constexpr DWORD kMaxTestUiStallMs = 4000;
 constexpr std::chrono::milliseconds kTestInjectLockWaitTimeout{1500};
 constexpr DWORD kTestInjectLockPollMs = 10;
+constexpr wchar_t kTestStallEnteredEventPrefix[] = L"Local\\KeyboardClean.TestStallEntered.";
+constexpr wchar_t kTestStallExitedEventPrefix[] = L"Local\\KeyboardClean.TestStallExited.";
+
+void signalNamedTestEvent(const wchar_t* prefix) {
+    const std::wstring name = std::wstring(prefix) + std::to_wstring(GetCurrentProcessId());
+    if (HANDLE ev = OpenEventW(EVENT_MODIFY_STATE, FALSE, name.c_str())) {
+        SetEvent(ev);
+        CloseHandle(ev);
+    }
+}
 
 struct ScopedRenderSuppress {
     bool& flag;
@@ -62,6 +72,7 @@ struct LaunchOptions {
     bool background = false;
     bool noAutoStart = false;
     bool testHooks = false;
+    bool testInjectLockBeforeRestore = false;
     bool testInjectLockDuringOpen = false;
     bool testFailRenderPreparing = false;
     bool testFailRenderLocked = false;
@@ -83,6 +94,7 @@ LaunchOptions parseOptions(const wchar_t* cmdLine) {
         if (arg == L"--background") opts.background = true;
         else if (arg == L"--no-autostart") opts.noAutoStart = true;
         else if (arg == L"--test-hooks") opts.testHooks = true;
+        else if (arg == L"--test-inject-lock-before-restore") opts.testInjectLockBeforeRestore = true;
         else if (arg == L"--test-inject-lock-during-open") opts.testInjectLockDuringOpen = true;
         else if (arg == L"--test-fail-render-preparing") opts.testFailRenderPreparing = true;
         else if (arg == L"--test-fail-render-locked") opts.testFailRenderLocked = true;
@@ -462,6 +474,7 @@ private:
     SessionWindowTracker windowTracker_{};
     bool suppressingRender_ = false;
     std::uint32_t readyFramePaintCount_ = 0;
+    bool testInjectedLockBeforeRestoreOnce_ = false;
     bool testInjectedLockDuringOpenOnce_ = false;
 
     ULONGLONG lastSecondTick_ = 0;
@@ -1304,18 +1317,37 @@ bool App::show(WindowRevealMode revealMode, MonitorFollow follow, HMONITOR prefe
         targetMon = preferredMonitor ? preferredMonitor : preferredActiveMonitor(!isInteractive);
     }
 
+    const auto injectConcurrentLockForTest = [&](bool& firedFlag) {
+        firedFlag = true;
+        worker_.start(LockTargets::keyboardOnly());
+        const auto waitDeadline = Clock::now() + kTestInjectLockWaitTimeout;
+        while (!destroying_ && Clock::now() < waitDeadline) {
+            const auto liveSnap = worker_.snapshot();
+            if (liveSnap.phase == Phase::preparing || liveSnap.phase == Phase::locked) {
+                break;
+            }
+            Sleep(kTestInjectLockPollMs);
+        }
+    };
+
+    if (options_.testHooks && options_.testInjectLockBeforeRestore && isInteractive
+        && !testInjectedLockBeforeRestoreOnce_ && (IsIconic(window_) || IsZoomed(window_))) {
+        injectConcurrentLockForTest(testInjectedLockBeforeRestoreOnce_);
+    }
+
+    if (!stillValidToReveal()) return false;
+
     // Complete restore from minimized and/or maximized (including minimized-from-maximized)
     // BEFORE positioning so SetWindowPos updates the live normal placement.
-    // Use SetWindowPlacement when !isInteractive so STARTF_USESHOWWINDOW is never tripped.
+    // Always use SW_SHOWNOACTIVATE here so pre-positioning never activates or steals focus
+    // before ensureRendererInitialized() and final live-snapshot revalidation.
     if (IsIconic(window_) || IsZoomed(window_)) {
         if (isRendererReady()) renderer_.invalidateWindowBackdrop();
         WINDOWPLACEMENT wp{sizeof(wp)};
         if (GetWindowPlacement(window_, &wp)) {
             wp.flags &= ~WPF_RESTORETOMAXIMIZED;
-            wp.showCmd = isInteractive ? SW_SHOWNORMAL : SW_SHOWNOACTIVATE;
+            wp.showCmd = SW_SHOWNOACTIVATE;
             SetWindowPlacement(window_, &wp);
-        } else if (isInteractive) {
-            ShowWindow(window_, SW_RESTORE);
         }
     }
 
@@ -1344,27 +1376,19 @@ bool App::show(WindowRevealMode revealMode, MonitorFollow follow, HMONITOR prefe
     ensureRendererInitialized();
 
     if (options_.testHooks && options_.testInjectLockDuringOpen && isInteractive && !testInjectedLockDuringOpenOnce_) {
-        testInjectedLockDuringOpenOnce_ = true;
-        worker_.start(LockTargets::keyboardOnly());
-        const auto waitDeadline = Clock::now() + kTestInjectLockWaitTimeout;
-        while (!destroying_ && Clock::now() < waitDeadline) {
-            const auto liveSnap = worker_.snapshot();
-            if (liveSnap.phase == Phase::preparing || liveSnap.phase == Phase::locked) {
-                break;
-            }
-            Sleep(kTestInjectLockPollMs);
-        }
+        injectConcurrentLockForTest(testInjectedLockDuringOpenOnce_);
     }
 
     if (!stillValidToReveal()) return false;
 
     const HWND zOrder = isHud ? HWND_TOPMOST : HWND_NOTOPMOST;
     if (isInteractive) {
-        isActive_ = true;
         if (IsIconic(window_) || IsZoomed(window_)) {
-            ShowWindow(window_, SW_RESTORE);
             if (!stillValidToReveal()) return false;
+            ShowWindow(window_, SW_RESTORE);
         }
+        if (!stillValidToReveal()) return false;
+        isActive_ = true;
         SetWindowPos(window_, HWND_NOTOPMOST, 0, 0, 0, 0,
                      SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
         if (!stillValidToReveal()) return false;
@@ -2062,7 +2086,7 @@ bool App::handleCommand(UINT command, HMONITOR preferredMonitor, std::uint32_t t
         openFromTray(preferredMonitor);
         return true;
     case openSettings: {
-        applyWorkerSnapshot(SnapshotSyncMode::beforeExplicitOpen);
+        applyWorkerSnapshot(SnapshotSyncMode::beforeSettingsOpen);
         if (phase_ != Phase::ready) return true;
         const std::uint32_t entryCloseSeq = closeGate_.cancelTokenSeq;
         const std::uint64_t openSeq = windowTracker_.onExplicitOpenReadyOrDraining(sessionId_);
@@ -2949,7 +2973,9 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
     case testStallUiMessage: {
         if (!options_.testHooks) return 0;
         const DWORD ms = std::min<DWORD>(kMaxTestUiStallMs, static_cast<DWORD>(w));
+        signalNamedTestEvent(kTestStallEnteredEventPrefix);
         Sleep(ms);
+        signalNamedTestEvent(kTestStallExitedEventPrefix);
         return 0;
     }
 

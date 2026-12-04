@@ -145,6 +145,7 @@ private:
     bool createGpuPipeline();
     bool createWinRtBackdropTree(IDXGIDevice* dxgiDevice);
     void resetWinRtCompTree();
+    [[nodiscard]] bool commitWinRtComposition();
     bool createLegacyDCompTree(IDXGIDevice* dxgiDevice);
     void rebuildWinRtOpticsBrushes(const GlassLayout& layout);
     [[nodiscard]] bool updateWinRtBackdropGeometry(const GlassViewModel& vm, const GlassLayout& layout, bool showBlur);

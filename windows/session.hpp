@@ -187,7 +187,7 @@ enum class SessionEndWindowAction { dismissToTray, showNoticeWindow, keepHidden 
         && (phase == Phase::preparing || phase == Phase::locked);
 }
 
-enum class SnapshotSyncMode { normal, beforeExplicitOpen, afterExplicitOpen };
+enum class SnapshotSyncMode { normal, beforeExplicitOpen, beforeSettingsOpen, afterExplicitOpen };
 enum class SessionWindowDecision { none, dismissToTray, stripHudWithoutHide, showNoticeWindow, dropTopmostOnly };
 
 struct SessionWindowSnapshot {
@@ -231,29 +231,36 @@ struct SessionWindowTracker {
             return SessionWindowDecision::none;
         }
 
+        const bool hadTrackedHud = (activeHudSessionId != 0);
         const bool ended = snap.sessionId != 0
             && snap.sessionId != lastHandledSessionEndId
-            && (activeHudSessionId == snap.sessionId || snap.sessionId != lastObservedSessionId);
+            && (activeHudSessionId == snap.sessionId
+                || snap.sessionId != lastObservedSessionId
+                || hadTrackedHud);
         if (snap.sessionId != 0) {
             lastObservedSessionId = snap.sessionId;
         }
+        // Whenever the latest worker snapshot is ready/draining, no preparing/locked HUD session is active;
+        // unconditionally clear any stale activeHudSessionId (e.g., if UI missed session A's end and observes ready(B)).
+        activeHudSessionId = 0;
         if (!ended) {
             return SessionWindowDecision::none;
         }
 
         lastHandledSessionEndId = snap.sessionId;
-        if (activeHudSessionId == snap.sessionId) {
-            activeHudSessionId = 0;
-        }
 
         switch (sessionEndWindowAction(snap.issue)) {
-        case SessionEndWindowAction::dismissToTray:
-            if (mode == SnapshotSyncMode::beforeExplicitOpen
+        case SessionEndWindowAction::dismissToTray: {
+            const bool explicitOpenAcceptsPhase =
+                (mode == SnapshotSyncMode::beforeExplicitOpen)
+                || (mode == SnapshotSyncMode::beforeSettingsOpen && snap.phase == Phase::ready);
+            if (explicitOpenAcceptsPhase
                 || (userOpenedWindow && snap.sessionId <= explicitOpenSessionFloor)) {
                 return SessionWindowDecision::stripHudWithoutHide;
             }
             userOpenedWindow = false;
             return SessionWindowDecision::dismissToTray;
+        }
 
         case SessionEndWindowAction::showNoticeWindow:
             if (!closeGate.allowsShowFromWorker(snap.ackedCancelToken)

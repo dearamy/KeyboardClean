@@ -625,6 +625,78 @@ void testSessionEndWindowActionsAndTracker() {
         expect(tracker.canRevealHud(7, newCloseTok, gate, newCloseTok, Phase::locked, 7),
                "canRevealHud must allow after matching entryCloseSeq is acked");
     }
+
+    // 6. Missed-session recovery (R2 Blocker 1): UI misses end of session A and start of B, then observes ready(B).
+    {
+        CloseGate gate{};
+        SessionWindowTracker tracker{};
+
+        // Locked session 5 -> UI misses end of 5 and start of 6 -> receives ready(6, renderFailed).
+        expect(tracker.onSnapshot({Phase::locked, Issue::none, 5, 0, 0}, gate, SnapshotSyncMode::normal)
+                   == SessionWindowDecision::none,
+               "Missed-session setup locked(5) must return none");
+        expect(tracker.activeHudSessionId == 5, "activeHudSessionId must track locked(5)");
+
+        expect(tracker.onSnapshot({Phase::ready, Issue::renderFailed, 6, 0, 0}, gate, SnapshotSyncMode::normal)
+                   == SessionWindowDecision::showNoticeWindow,
+               "Missed-session ready(6, renderFailed) must return showNoticeWindow");
+        expect(tracker.activeHudSessionId == 0 && tracker.lastHandledSessionEndId == 6,
+               "Missed-session ready(6, renderFailed) must clear stale activeHudSessionId and handle sid=6");
+        const auto openSeq1 = tracker.onExplicitOpenReadyOrDraining(6);
+        expect(tracker.canRevealInteractive(openSeq1, gate.cancelTokenSeq, gate, Phase::ready),
+               "Interactive reveal must succeed immediately after missed-session renderFailed recovery");
+
+        // Repeat: locked(6) -> UI misses end of 6 and start of 7 -> receives ready(7, timedOut).
+        expect(tracker.onSnapshot({Phase::locked, Issue::none, 6, 0, 0}, gate, SnapshotSyncMode::normal)
+                   == SessionWindowDecision::none,
+               "Missed-session setup locked(6) must return none");
+        expect(tracker.activeHudSessionId == 6, "activeHudSessionId must track locked(6)");
+
+        expect(tracker.onSnapshot({Phase::ready, Issue::timedOut, 7, 0, 0}, gate, SnapshotSyncMode::normal)
+                   == SessionWindowDecision::dismissToTray,
+               "Missed-session ready(7, timedOut) must return dismissToTray");
+        expect(tracker.activeHudSessionId == 0 && tracker.lastHandledSessionEndId == 7,
+               "Missed-session ready(7, timedOut) must clear stale activeHudSessionId and handle sid=7");
+        const auto openSeq2 = tracker.onExplicitOpenReadyOrDraining(7);
+        expect(tracker.canRevealInteractive(openSeq2, gate.cancelTokenSeq, gate, Phase::ready),
+               "Subsequent tray reopen / Settings open must succeed after missed-session timedOut recovery");
+        expect(tracker.canRevealInteractive(openSeq2, gate.cancelTokenSeq, gate, Phase::draining),
+               "Subsequent tray reopen during draining must also succeed when activeHudSessionId is cleared");
+    }
+
+    // 7. Queued openSettings during draining vs ready (R2 Blocker 2).
+    {
+        CloseGate gate{};
+        SessionWindowTracker tracker{};
+
+        // locked(10) -> beforeSettingsOpen observes draining(10, shortcutUnlock) -> must dismissToTray (NOT stripHudWithoutHide).
+        expect(tracker.onSnapshot({Phase::locked, Issue::none, 10, 0, 0}, gate, SnapshotSyncMode::normal)
+                   == SessionWindowDecision::none,
+               "beforeSettingsOpen draining setup locked(10) must return none");
+        expect(tracker.onSnapshot({Phase::draining, Issue::shortcutUnlock, 10, 0, 0}, gate,
+                                  SnapshotSyncMode::beforeSettingsOpen)
+                   == SessionWindowDecision::dismissToTray,
+               "beforeSettingsOpen on draining(10, shortcutUnlock) must return dismissToTray");
+        expect(tracker.activeHudSessionId == 0 && tracker.lastHandledSessionEndId == 10,
+               "beforeSettingsOpen draining(10) must clear activeHudSessionId and retire sid=10");
+        expect(tracker.onSnapshot({Phase::ready, Issue::shortcutUnlock, 10, 0, 0}, gate, SnapshotSyncMode::normal)
+                   == SessionWindowDecision::none,
+               "Follow-up ready(10) after beforeSettingsOpen dismissToTray must return none");
+
+        // locked(11) -> beforeSettingsOpen observes ready(11, timedOut) -> must stripHudWithoutHide so Settings opens cleanly.
+        expect(tracker.onSnapshot({Phase::locked, Issue::none, 11, 0, 0}, gate, SnapshotSyncMode::normal)
+                   == SessionWindowDecision::none,
+               "beforeSettingsOpen ready setup locked(11) must return none");
+        expect(tracker.onSnapshot({Phase::ready, Issue::timedOut, 11, 0, 0}, gate,
+                                  SnapshotSyncMode::beforeSettingsOpen)
+                   == SessionWindowDecision::stripHudWithoutHide,
+               "beforeSettingsOpen on ready(11, timedOut) must return stripHudWithoutHide");
+        expect(tracker.activeHudSessionId == 0 && tracker.lastHandledSessionEndId == 11,
+               "beforeSettingsOpen ready(11) must clear activeHudSessionId and retire sid=11");
+        const auto openSeq = tracker.onExplicitOpenReadyOrDraining(11);
+        expect(tracker.canRevealInteractive(openSeq, gate.cancelTokenSeq, gate, Phase::ready),
+               "Settings reveal after beforeSettingsOpen ready(11) must succeed");
+    }
 }
 
 void testAutoStart() {
