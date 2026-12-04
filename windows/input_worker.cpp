@@ -61,6 +61,7 @@ bool snapshotsEqual(const InputSnapshot& a, const InputSnapshot& b) {
         && a.sessionShortcut == b.sessionShortcut
         && a.issue == b.issue && a.seconds == b.seconds && a.hold == b.hold
         && a.sessionId == b.sessionId && a.sessionMonitor == b.sessionMonitor
+        && a.sessionStartCancelToken == b.sessionStartCancelToken
         && a.ackedCancelToken == b.ackedCancelToken
         && a.startShortcutAvailable == b.startShortcutAvailable
         && a.recordingActive == b.recordingActive
@@ -75,12 +76,18 @@ bool snapshotsEqual(const InputSnapshot& a, const InputSnapshot& b) {
 
 thread_local InputWorker* InputWorker::current_ = nullptr;
 
-bool InputWorker::launch(HWND window, AppSettings initialSettings) {
+bool InputWorker::launch(HWND window, AppSettings initialSettings,
+                         std::optional<std::chrono::milliseconds> testLockDuration) {
     window_ = window;
     configuredTargets_ = initialSettings.targets.any() ? initialSettings.targets : LockTargets::both();
     sessionTargets_ = configuredTargets_;
     configuredShortcut_ = initialSettings.lockShortcut.isValid() ? initialSettings.lockShortcut : Shortcut::defaultLock();
     sessionShortcut_ = configuredShortcut_;
+    if (testLockDuration) {
+        testLockDuration_ = std::clamp(*testLockDuration, kMinTestLockDuration, kMaxTestLockDuration);
+    } else {
+        testLockDuration_.reset();
+    }
 
     HANDLE ready = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (!ready) return false;
@@ -198,7 +205,7 @@ void InputWorker::run(HANDLE ready) {
             case cancelSessionMessage: {
                 const auto sid = static_cast<std::uint32_t>(message.wParam);
                 const auto issue = static_cast<Issue>(message.lParam);
-                if (sid != 0 && sid == currentSessionId_ && phase_ != Phase::ready) {
+                if (shouldAcceptSessionCancel(phase_, currentSessionId_, sid)) {
                     issue_ = issue == Issue::none ? Issue::cancelled : issue;
                     end(phase_ == Phase::locked);
                 }
@@ -401,6 +408,7 @@ void InputWorker::begin(LockTargets targets, HMONITOR preferredMonitor) {
     phase_ = Phase::preparing;
     currentSessionId_ = ++nextSessionId_;
     if (currentSessionId_ == 0) currentSessionId_ = ++nextSessionId_;
+    sessionStartCancelToken_ = lastCancelToken_;
     pendingVerifySeq_ = 0;
     confirmedVerifySeq_ = 0;
     limit_ = Clock::now() + kPrepareInputTimeout;
@@ -521,7 +529,7 @@ void InputWorker::tick() {
             end(false);
             break;
         }
-        timeline_.emplace(sessionTargets_, sessionShortcut_, lockNow);
+        timeline_.emplace(sessionTargets_, sessionShortcut_, lockNow, testLockDuration_);
         phase_ = Phase::locked;
         nextCountFlush_ = nextCountFlushBoundary(*timeline_, lockNow);
         SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
@@ -606,6 +614,7 @@ void InputWorker::publishAt(Clock::time_point now, bool force) {
     next.hold = timeline_ ? timeline_->progress(now) : 0;
     next.sessionId = currentSessionId_;
     next.sessionMonitor = (phase_ == Phase::ready) ? nullptr : sessionMonitor_;
+    next.sessionStartCancelToken = sessionStartCancelToken_;
     next.ackedCancelToken = lastCancelToken_;
     next.startShortcutAvailable = !startConflict_;
     next.recordingActive = recordingActive_ && !recordingPendingStop_;

@@ -510,6 +510,122 @@ void testSimulatedSteady60sAnd600sWakeCounts() {
     }
 }
 
+void testShouldAcceptSessionCancel() {
+    static_assert(!shouldAcceptSessionCancel(Phase::ready, 5, 5));
+    static_assert(shouldAcceptSessionCancel(Phase::preparing, 5, 5));
+    static_assert(shouldAcceptSessionCancel(Phase::locked, 5, 5));
+    static_assert(!shouldAcceptSessionCancel(Phase::draining, 5, 5));
+    static_assert(!shouldAcceptSessionCancel(Phase::locked, 0, 0));
+    static_assert(!shouldAcceptSessionCancel(Phase::locked, 5, 0));
+    static_assert(!shouldAcceptSessionCancel(Phase::locked, 5, 4));
+
+    const Phase phases[] = {Phase::ready, Phase::preparing, Phase::locked, Phase::draining};
+    const std::uint32_t activeIds[] = {0u, 1u, 5u};
+    const std::uint32_t requestedIds[] = {0u, 1u, 4u, 5u, 6u};
+
+    for (Phase phase : phases) {
+        for (std::uint32_t activeId : activeIds) {
+            for (std::uint32_t requestedId : requestedIds) {
+                const bool expected = requestedId != 0u
+                    && requestedId == activeId
+                    && (phase == Phase::preparing || phase == Phase::locked);
+                expect(shouldAcceptSessionCancel(phase, activeId, requestedId) == expected,
+                       "shouldAcceptSessionCancel mismatch across phase/sessionId matrix");
+            }
+        }
+    }
+}
+
+void testCustomTestLockDurationOverride() {
+    static_assert(kMinTestLockDuration == 200ms);
+    static_assert(kMaxTestLockDuration == 600000ms);
+
+    const Clock::time_point start{};
+    const Shortcut def = Shortcut::defaultLock();
+
+    // Custom 2000ms duration override expires at exact 2000ms with exact 1 Hz wakes across all target modes.
+    for (const auto targets : {LockTargets::both(), LockTargets::pointerOnly(), LockTargets::keyboardOnly()}) {
+        Timeline timeline(targets, def, start, 2000ms);
+        expect(timeline.deadline() == start + 2000ms, "Custom 2000ms override deadline mismatch");
+        expect(timeline.seconds(start) == 2, "Custom 2000ms override must start at 2 seconds");
+        expect(timeline.nextSecondBoundary(start) == start + 1s,
+               "Custom 2000ms override first second boundary must be start + 1s");
+        expect(!timeline.ended(start + 1999ms).has_value(), "Custom 2000ms lock must not end at 1999ms");
+        expect(!timeline.ended(start + 2000ms - 1ns).has_value(), "Custom 2000ms lock must not end 1ns early");
+        expect(timeline.ended(start + 2000ms) == End::timeout, "Custom 2000ms lock must expire at exact 2000ms");
+
+        Clock::time_point now = start;
+        Clock::time_point nextFlush = nextCountFlushBoundary(timeline, now);
+        int publishedSeconds = timeline.seconds(now);
+        int wakes = 0;
+        int flushes = 0;
+        std::vector<int> observedSeconds{publishedSeconds};
+
+        while (!timeline.ended(now).has_value()) {
+            const auto waitMs = computeWaitTimeoutMs(
+                makeLockedScheduleInput(timeline, now, false, nextFlush, publishedSeconds), now);
+            expect(waitMs == 1000u, "Custom 2000ms lock must schedule exact 1 Hz (1000ms) wakes");
+            now += std::chrono::milliseconds(waitMs);
+            ++wakes;
+            if (now >= nextFlush) {
+                ++flushes;
+                nextFlush = nextCountFlushBoundary(timeline, now);
+            }
+            const int sec = timeline.seconds(now);
+            if (sec != publishedSeconds) {
+                publishedSeconds = sec;
+                observedSeconds.push_back(sec);
+            }
+            expect(wakes <= 10, "Custom 2000ms lock wake count exceeded safety bound");
+        }
+
+        expect(timeline.ended(now) == End::timeout, "Custom 2000ms simulation must end with timeout");
+        expect(now == start + 2000ms, "Custom 2000ms simulation must end at exact 2000ms");
+        expect(wakes == 2, "Custom 2000ms lock must take exactly 2 wakes (1 Hz)");
+        expect(flushes == 2, "Custom 2000ms lock must coalesce exactly 2 diagnostics flush ticks");
+        expect((observedSeconds == std::vector<int>{2, 1, 0}),
+               "Custom 2000ms lock must observe countdown sequence 2 -> 1 -> 0");
+    }
+
+    // Sub-second kMinTestLockDuration (200ms) expires cleanly in a single 200ms wait.
+    {
+        Timeline minTimeline(LockTargets::both(), def, start, kMinTestLockDuration);
+        expect(minTimeline.deadline() == start + 200ms, "Min test lock deadline mismatch");
+        expect(minTimeline.seconds(start) == 1, "200ms timeline must report ceil 1s");
+        expect(minTimeline.nextSecondBoundary(start) == start + 200ms,
+               "200ms timeline nextSecondBoundary must equal exact deadline");
+        expect(computeWaitTimeoutMs(makeLockedScheduleInput(minTimeline, start), start) == 200u,
+               "200ms timeline must wait exact 200ms");
+        expect(!minTimeline.ended(start + 199ms).has_value(), "200ms timeline must not expire early");
+        expect(minTimeline.ended(start + 200ms) == End::timeout, "200ms timeline must expire at exact 200ms");
+    }
+
+    // Fractional duration (2500ms) aligns second boundaries to deadline (500ms, 1500ms, 2500ms).
+    {
+        Timeline fracTimeline(LockTargets::both(), def, start, 2500ms);
+        expect(fracTimeline.seconds(start) == 3, "2500ms timeline must report ceil 3s");
+        expect(fracTimeline.nextSecondBoundary(start) == start + 500ms,
+               "2500ms timeline first boundary must be +500ms");
+        expect(fracTimeline.seconds(start + 500ms) == 2, "2500ms timeline at +500ms must report 2s");
+        expect(fracTimeline.nextSecondBoundary(start + 500ms) == start + 1500ms,
+               "2500ms timeline second boundary must be +1500ms");
+        expect(fracTimeline.seconds(start + 1500ms) == 1, "2500ms timeline at +1500ms must report 1s");
+        expect(fracTimeline.nextSecondBoundary(start + 1500ms) == start + 2500ms,
+               "2500ms timeline final boundary must equal exact 2500ms deadline");
+        expect(fracTimeline.ended(start + 2500ms) == End::timeout, "2500ms timeline must expire at exact 2500ms");
+    }
+
+    // Non-positive overrides safely fall back to default timeLimit(targets).
+    {
+        Timeline zeroOverride(LockTargets::both(), def, start, 0ms);
+        expect(zeroOverride.deadline() == start + timeLimit(LockTargets::both()),
+               "0ms override must fall back to default timeLimit");
+        Timeline negativeOverride(LockTargets::keyboardOnly(), def, start, -500ms);
+        expect(negativeOverride.deadline() == start + timeLimit(LockTargets::keyboardOnly()),
+               "Negative override must fall back to default timeLimit");
+    }
+}
+
 }
 
 int main() {
@@ -523,6 +639,8 @@ int main() {
         testReadyIdleInfiniteReleaseWaitAndConflictRetry();
         testRecordingFocusAndSwallowDeadline();
         testSimulatedSteady60sAnd600sWakeCounts();
+        testShouldAcceptSessionCancel();
+        testCustomTestLockDurationOverride();
         std::cout << "All KeyboardClean input worker scheduling tests passed.\n";
         return 0;
     } catch (const std::exception& error) {

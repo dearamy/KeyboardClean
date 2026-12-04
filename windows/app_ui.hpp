@@ -21,9 +21,12 @@ inline constexpr int closeSettings = 113;
 inline constexpr int toggleLockKeyboard = 114;
 inline constexpr int toggleLockPointer = 115;
 inline constexpr int resetShortcut = 116;
+inline constexpr int trayEnd = 117;
 
 inline constexpr UINT trayMessage = WM_APP + 2;
 inline constexpr UINT queryTestStateMessage = WM_APP + 5;
+inline constexpr UINT testCancelSessionMessage = WM_APP + 8;
+inline constexpr UINT testStallUiMessage = WM_APP + 9;
 
 enum TestStateQuery : WPARAM {
     queryPendingCancelToken = 1,
@@ -47,6 +50,9 @@ enum TestStateQuery : WPARAM {
     queryLastPresentedGpuGeneration = 19,
     queryBackdropPixelDiscardCount = 20,
     queryPresentedFrameClearCount = 21,
-    queryHasPresentedFrame = 22
+    queryHasPresentedFrame = 22,
+    queryReadyFramePaintCount = 23,
+    queryWindowHasCapture = 24,
+    querySessionId = 25
 };
 }

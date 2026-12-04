@@ -325,6 +325,308 @@ void testCloseGate() {
     expect(gate.allowsShowFromWorker(41), "Genuine show 41 should pass");
 }
 
+void testSessionEndWindowActionsAndTracker() {
+    // 1. Exhaustive sessionEndWindowAction mapping for every single Issue enum value.
+    static_assert(sessionEndWindowAction(Issue::timedOut) == SessionEndWindowAction::dismissToTray);
+    static_assert(sessionEndWindowAction(Issue::shortcutUnlock) == SessionEndWindowAction::dismissToTray);
+    static_assert(sessionEndWindowAction(Issue::cancelled) == SessionEndWindowAction::dismissToTray);
+    static_assert(sessionEndWindowAction(Issue::sessionChanged) == SessionEndWindowAction::dismissToTray);
+    static_assert(sessionEndWindowAction(Issue::powerChanged) == SessionEndWindowAction::dismissToTray);
+    static_assert(sessionEndWindowAction(Issue::applicationExit) == SessionEndWindowAction::dismissToTray);
+
+    static_assert(sessionEndWindowAction(Issue::releaseInput) == SessionEndWindowAction::showNoticeWindow);
+    static_assert(sessionEndWindowAction(Issue::keyboardHook) == SessionEndWindowAction::showNoticeWindow);
+    static_assert(sessionEndWindowAction(Issue::mouseHook) == SessionEndWindowAction::showNoticeWindow);
+    static_assert(sessionEndWindowAction(Issue::cursor) == SessionEndWindowAction::showNoticeWindow);
+    static_assert(sessionEndWindowAction(Issue::displayChanged) == SessionEndWindowAction::showNoticeWindow);
+    static_assert(sessionEndWindowAction(Issue::renderFailed) == SessionEndWindowAction::showNoticeWindow);
+
+    static_assert(sessionEndWindowAction(Issue::desktopUnavailable) == SessionEndWindowAction::keepHidden);
+    static_assert(sessionEndWindowAction(Issue::none) == SessionEndWindowAction::keepHidden);
+    static_assert(sessionEndWindowAction(Issue::shortcutUnavailable) == SessionEndWindowAction::keepHidden);
+
+    expect(sessionEndWindowAction(Issue::none) == SessionEndWindowAction::keepHidden, "none action mismatch");
+    expect(sessionEndWindowAction(Issue::releaseInput) == SessionEndWindowAction::showNoticeWindow, "releaseInput action mismatch");
+    expect(sessionEndWindowAction(Issue::shortcutUnavailable) == SessionEndWindowAction::keepHidden, "shortcutUnavailable action mismatch");
+    expect(sessionEndWindowAction(Issue::desktopUnavailable) == SessionEndWindowAction::keepHidden, "desktopUnavailable action mismatch");
+    expect(sessionEndWindowAction(Issue::keyboardHook) == SessionEndWindowAction::showNoticeWindow, "keyboardHook action mismatch");
+    expect(sessionEndWindowAction(Issue::mouseHook) == SessionEndWindowAction::showNoticeWindow, "mouseHook action mismatch");
+    expect(sessionEndWindowAction(Issue::cursor) == SessionEndWindowAction::showNoticeWindow, "cursor action mismatch");
+    expect(sessionEndWindowAction(Issue::sessionChanged) == SessionEndWindowAction::dismissToTray, "sessionChanged action mismatch");
+    expect(sessionEndWindowAction(Issue::powerChanged) == SessionEndWindowAction::dismissToTray, "powerChanged action mismatch");
+    expect(sessionEndWindowAction(Issue::displayChanged) == SessionEndWindowAction::showNoticeWindow, "displayChanged action mismatch");
+    expect(sessionEndWindowAction(Issue::timedOut) == SessionEndWindowAction::dismissToTray, "timedOut action mismatch");
+    expect(sessionEndWindowAction(Issue::shortcutUnlock) == SessionEndWindowAction::dismissToTray, "shortcutUnlock action mismatch");
+    expect(sessionEndWindowAction(Issue::cancelled) == SessionEndWindowAction::dismissToTray, "cancelled action mismatch");
+    expect(sessionEndWindowAction(Issue::applicationExit) == SessionEndWindowAction::dismissToTray, "applicationExit action mismatch");
+    expect(sessionEndWindowAction(Issue::renderFailed) == SessionEndWindowAction::showNoticeWindow, "renderFailed action mismatch");
+
+    // 2. Normal session end transitions: single dismissal on draining, no double-dismiss on ready.
+    {
+        CloseGate gate{};
+        SessionWindowTracker tracker{};
+
+        // Initial idle ready snapshot with sessionId=0 produces no decision.
+        expect(tracker.onSnapshot({Phase::ready, Issue::none, 0, 0, 0}, gate, SnapshotSyncMode::normal)
+                   == SessionWindowDecision::none,
+               "Idle sessionId=0 ready snapshot must return none");
+
+        // preparing -> locked -> draining(shortcutUnlock) -> ready(shortcutUnlock)
+        expect(tracker.onSnapshot({Phase::preparing, Issue::none, 1, 0, 0}, gate, SnapshotSyncMode::normal)
+                   == SessionWindowDecision::none,
+               "preparing snapshot must return none");
+        expect(tracker.activeHudSessionId == 1, "activeHudSessionId must track active session");
+        expect(tracker.onSnapshot({Phase::locked, Issue::none, 1, 0, 0}, gate, SnapshotSyncMode::normal)
+                   == SessionWindowDecision::none,
+               "locked snapshot must return none");
+        expect(tracker.onSnapshot({Phase::draining, Issue::shortcutUnlock, 1, 0, 0}, gate, SnapshotSyncMode::normal)
+                   == SessionWindowDecision::dismissToTray,
+               "Normal shortcutUnlock entering draining must dismissToTray");
+        expect(tracker.activeHudSessionId == 0 && tracker.lastHandledSessionEndId == 1,
+               "draining end must clear activeHudSessionId and record lastHandledSessionEndId");
+        expect(tracker.onSnapshot({Phase::ready, Issue::shortcutUnlock, 1, 0, 0}, gate, SnapshotSyncMode::normal)
+                   == SessionWindowDecision::none,
+               "Subsequent draining -> ready for same session must NOT double-dismiss");
+        expect(tracker.onSnapshot({Phase::ready, Issue::shortcutUnlock, 1, 0, 0}, gate, SnapshotSyncMode::normal)
+                   == SessionWindowDecision::none,
+               "Repeated ready snapshot for same session must return none");
+
+        // All other dismissToTray end issues.
+        std::uint32_t sid = 10;
+        for (const Issue endIssue : {Issue::timedOut, Issue::cancelled, Issue::sessionChanged,
+                                     Issue::powerChanged, Issue::applicationExit}) {
+            ++sid;
+            expect(tracker.onSnapshot({Phase::locked, Issue::none, sid, 0, 0}, gate, SnapshotSyncMode::normal)
+                       == SessionWindowDecision::none,
+                   "Active locked snapshot must return none");
+            expect(tracker.onSnapshot({Phase::draining, endIssue, sid, 0, 0}, gate, SnapshotSyncMode::normal)
+                       == SessionWindowDecision::dismissToTray,
+                   "Dismissible session end must return dismissToTray");
+            expect(tracker.onSnapshot({Phase::ready, endIssue, sid, 0, 0}, gate, SnapshotSyncMode::normal)
+                       == SessionWindowDecision::none,
+                   "Follow-up ready after dismissible end must return none");
+        }
+
+        // keepHidden issues -> dropTopmostOnly (never double-fires).
+        for (const Issue hiddenIssue : {Issue::desktopUnavailable, Issue::none, Issue::shortcutUnavailable}) {
+            ++sid;
+            expect(tracker.onSnapshot({Phase::preparing, Issue::none, sid, 0, 0}, gate, SnapshotSyncMode::normal)
+                       == SessionWindowDecision::none,
+                   "Preparing before keepHidden end must return none");
+            expect(tracker.onSnapshot({Phase::ready, hiddenIssue, sid, 0, 0}, gate, SnapshotSyncMode::normal)
+                       == SessionWindowDecision::dropTopmostOnly,
+                   "keepHidden session end must return dropTopmostOnly");
+            expect(tracker.onSnapshot({Phase::ready, hiddenIssue, sid, 0, 0}, gate, SnapshotSyncMode::normal)
+                       == SessionWindowDecision::none,
+                   "Repeated ready after dropTopmostOnly must return none");
+        }
+
+        // Normal error notice issues without intervening close -> showNoticeWindow.
+        for (const Issue noticeIssue : {Issue::releaseInput, Issue::keyboardHook, Issue::mouseHook,
+                                        Issue::cursor, Issue::displayChanged, Issue::renderFailed}) {
+            ++sid;
+            expect(tracker.onSnapshot({Phase::preparing, Issue::none, sid, 0, 0}, gate, SnapshotSyncMode::normal)
+                       == SessionWindowDecision::none,
+                   "Preparing before notice end must return none");
+            expect(tracker.onSnapshot({Phase::ready, noticeIssue, sid, 0, 0}, gate, SnapshotSyncMode::normal)
+                       == SessionWindowDecision::showNoticeWindow,
+                   "Error issue without intervening close must return showNoticeWindow");
+            expect(tracker.onSnapshot({Phase::ready, noticeIssue, sid, 0, 0}, gate, SnapshotSyncMode::normal)
+                       == SessionWindowDecision::none,
+                   "Repeated ready after showNoticeWindow must return none");
+        }
+    }
+
+    // 3. Race A: Explicit reopen during/after draining vs queued completion.
+    {
+        CloseGate gate{};
+        SessionWindowTracker tracker{};
+
+        expect(tracker.onSnapshot({Phase::preparing, Issue::none, 5, 0, 0}, gate, SnapshotSyncMode::normal)
+                   == SessionWindowDecision::none,
+               "Race A preparing sid=5 must return none");
+        expect(tracker.onSnapshot({Phase::locked, Issue::none, 5, 0, 0}, gate, SnapshotSyncMode::normal)
+                   == SessionWindowDecision::none,
+               "Race A locked sid=5 must return none");
+
+        // openFromTray syncs beforeExplicitOpen when worker already entered draining (sid=5, shortcutUnlock).
+        expect(tracker.onSnapshot({Phase::draining, Issue::shortcutUnlock, 5, 0, 0}, gate,
+                                  SnapshotSyncMode::beforeExplicitOpen)
+                   == SessionWindowDecision::stripHudWithoutHide,
+               "Race A beforeExplicitOpen on draining sid=5 must return stripHudWithoutHide");
+        const auto openSeq = tracker.onExplicitOpenReadyOrDraining(5);
+        expect(openSeq == 1 && tracker.userOpenedWindow && tracker.explicitOpenSessionFloor == 5,
+               "Race A onExplicitOpenReadyOrDraining(5) must record open floor and userOpenedWindow");
+        expect(tracker.canRevealInteractive(openSeq, gate.cancelTokenSeq, gate, Phase::draining),
+               "Race A explicit reopen during draining must be allowed to reveal interactive window");
+
+        // Queued afterExplicitOpen (draining, sid=5) and later normal (ready, sid=5) must BOTH return none.
+        expect(tracker.onSnapshot({Phase::draining, Issue::shortcutUnlock, 5, 0, 0}, gate,
+                                  SnapshotSyncMode::afterExplicitOpen)
+                   == SessionWindowDecision::none,
+               "Race A queued afterExplicitOpen(draining, sid=5) must return none");
+        expect(tracker.onSnapshot({Phase::ready, Issue::shortcutUnlock, 5, 0, 0}, gate,
+                                  SnapshotSyncMode::normal)
+                   == SessionWindowDecision::none,
+               "Race A later normal(ready, sid=5) must return none");
+        expect(tracker.userOpenedWindow, "Race A window must remain marked user-opened after sid=5 drains");
+
+        // Also verify floor protection when a dismissible end for sid <= explicitOpenSessionFloor arrives in normal mode.
+        {
+            SessionWindowTracker floorTracker{};
+            floorTracker.activeHudSessionId = 5;
+            floorTracker.lastObservedSessionId = 5;
+            (void)floorTracker.onExplicitOpenReadyOrDraining(5);
+            expect(floorTracker.onSnapshot({Phase::draining, Issue::shortcutUnlock, 5, 0, 0}, gate,
+                                           SnapshotSyncMode::normal)
+                       == SessionWindowDecision::stripHudWithoutHide,
+                   "Race A normal end at or below explicitOpenSessionFloor must stripHudWithoutHide");
+            expect(floorTracker.userOpenedWindow, "Race A stripHudWithoutHide must keep userOpenedWindow true");
+        }
+
+        // Next session sid=6 clears userOpenedWindow and ends with dismissToTray.
+        expect(tracker.onSnapshot({Phase::preparing, Issue::none, 6, 0, 0}, gate, SnapshotSyncMode::normal)
+                   == SessionWindowDecision::none,
+               "Race A next session sid=6 preparing must return none");
+        expect(!tracker.userOpenedWindow && tracker.activeHudSessionId == 6,
+               "Race A new session sid=6 > floor(5) must clear userOpenedWindow");
+        expect(tracker.onSnapshot({Phase::ready, Issue::timedOut, 6, 0, 0}, gate, SnapshotSyncMode::normal)
+                   == SessionWindowDecision::dismissToTray,
+               "Race A normal end of next session sid=6 must return dismissToTray");
+    }
+
+    // 4. Race B: Coalesced renderFailed + WM_CLOSE ack suppresses stale session, allows subsequent fast-fail session.
+    {
+        CloseGate gate{};
+        SessionWindowTracker tracker{};
+
+        // sid=5 starts at sessionStartCancelToken=0.
+        expect(tracker.onSnapshot({Phase::preparing, Issue::none, 5, 0, 0}, gate, SnapshotSyncMode::normal)
+                   == SessionWindowDecision::none,
+               "Race B sid=5 preparing must return none");
+
+        // User closes window (WM_CLOSE).
+        const auto closeTok = gate.beginClose();
+        expect(closeTok == 1 && gate.cancelTokenSeq == 1 && gate.pendingCancelToken == 1,
+               "Race B beginClose must advance cancelTokenSeq and pendingCancelToken to 1");
+        tracker.onExplicitClose();
+
+        // Pre-ack unacked renderFailed snapshot must also be suppressed.
+        {
+            SessionWindowTracker unackedTracker = tracker;
+            expect(unackedTracker.onSnapshot({Phase::ready, Issue::renderFailed, 5, 0, 0}, gate,
+                                             SnapshotSyncMode::normal)
+                       == SessionWindowDecision::none,
+                   "Race B unacked renderFailed snapshot must be suppressed");
+        }
+
+        // Coalesced snapshot arrives carrying renderFailed for sid=5 (started at token 0) AND ackedCancelToken=1.
+        gate.onWorkerAck(1);
+        expect(gate.pendingCancelToken == 0 && gate.allowsShowFromWorker(1),
+               "Race B onWorkerAck(1) must clear pendingCancelToken");
+        expect(tracker.onSnapshot({Phase::ready, Issue::renderFailed, 5, 0, 1}, gate, SnapshotSyncMode::normal)
+                   == SessionWindowDecision::none,
+               "Race B coalesced renderFailed for pre-close sid=5 must NOT reopen closed window");
+        expect(tracker.lastHandledSessionEndId == 5 && tracker.activeHudSessionId == 0,
+               "Race B suppressed sid=5 end must still retire sid=5");
+
+        // Subsequent NEW session sid=6 starts AFTER close (sessionStartCancelToken=1) and fast-fails
+        // (coalescing preparing->ready before UI ever saw preparing).
+        expect(tracker.onSnapshot({Phase::ready, Issue::renderFailed, 6, 1, 1}, gate, SnapshotSyncMode::normal)
+                   == SessionWindowDecision::showNoticeWindow,
+               "Race B post-close fast-fail sid=6 must return showNoticeWindow");
+        expect(tracker.onSnapshot({Phase::ready, Issue::renderFailed, 6, 1, 1}, gate, SnapshotSyncMode::normal)
+                   == SessionWindowDecision::none,
+               "Race B duplicate fast-fail sid=6 snapshot must return none");
+    }
+
+    // 5. Race C: Nested lock HUD arrives during show(true) (R3 Blocker 2) + canRevealHud guards.
+    {
+        CloseGate gate{};
+        SessionWindowTracker tracker{};
+
+        // Previous sid=5 finished cleanly.
+        (void)tracker.onSnapshot({Phase::preparing, Issue::none, 5, 0, 0}, gate, SnapshotSyncMode::normal);
+        expect(tracker.onSnapshot({Phase::ready, Issue::timedOut, 5, 0, 0}, gate, SnapshotSyncMode::normal)
+                   == SessionWindowDecision::dismissToTray,
+               "Race C setup sid=5 must dismissToTray");
+
+        // openFromTray records entry tokens before entering show(true).
+        const auto openSeq = tracker.onExplicitOpenReadyOrDraining(5);
+        const auto closeSeq = gate.cancelTokenSeq;
+        expect(tracker.canRevealInteractive(openSeq, closeSeq, gate, Phase::ready),
+               "Race C interactive reveal should be allowed before nested HUD arrives");
+        expect(tracker.canRevealInteractive(openSeq, closeSeq, gate, Phase::draining),
+               "Race C interactive reveal should also be allowed in draining phase");
+
+        // Before reveal completes, nested snapshot {preparing, sid=6} arrives.
+        expect(tracker.onSnapshot({Phase::preparing, Issue::none, 6, 0, 0}, gate, SnapshotSyncMode::normal)
+                   == SessionWindowDecision::none,
+               "Race C nested preparing sid=6 must return none");
+        expect(!tracker.canRevealInteractive(openSeq, closeSeq, gate, Phase::preparing),
+               "Race C canRevealInteractive must return false once nested preparing sid=6 arrives");
+        expect(!tracker.canRevealInteractive(openSeq, closeSeq, gate, Phase::ready),
+               "Race C canRevealInteractive must remain false even with stale Phase::ready");
+
+        // Even if sid=6 also completes (timedOut) before show(true) resumes, userOpenedWindow stays false.
+        expect(tracker.onSnapshot({Phase::ready, Issue::timedOut, 6, 0, 0}, gate, SnapshotSyncMode::normal)
+                   == SessionWindowDecision::dismissToTray,
+               "Race C nested sid=6 timedOut must return dismissToTray");
+        expect(!tracker.userOpenedWindow, "Race C userOpenedWindow must remain false after sid=6 completes");
+        expect(!tracker.canRevealInteractive(openSeq, closeSeq, gate, Phase::ready),
+               "Race C canRevealInteractive must STILL return false after sid=6 completes");
+
+        // Additional canRevealInteractive rejection checks: superseded openSeq, closeGate bump, explicit close, locked phase.
+        const auto openSeq2 = tracker.onExplicitOpenReadyOrDraining(6);
+        const auto openSeq3 = tracker.onExplicitOpenReadyOrDraining(6);
+        expect(!tracker.canRevealInteractive(openSeq2, closeSeq, gate, Phase::ready),
+               "Superseded entryOpenSeq must be rejected by canRevealInteractive");
+        expect(!tracker.canRevealInteractive(openSeq3, closeSeq, gate, Phase::locked),
+               "Phase::locked must be rejected by canRevealInteractive");
+        expect(tracker.canRevealInteractive(openSeq3, closeSeq, gate, Phase::ready),
+               "Latest entryOpenSeq in Phase::ready must be accepted");
+        tracker.onExplicitClose();
+        expect(!tracker.canRevealInteractive(openSeq3, closeSeq, gate, Phase::ready),
+               "Explicit close must reject canRevealInteractive");
+        const auto openSeq4 = tracker.onExplicitOpenReadyOrDraining(6);
+        const auto closeSeq4 = gate.cancelTokenSeq;
+        (void)gate.beginClose();
+        expect(!tracker.canRevealInteractive(openSeq4, closeSeq4, gate, Phase::ready),
+               "Changed closeGate.cancelTokenSeq must reject canRevealInteractive");
+        gate.onWorkerAck(gate.cancelTokenSeq);
+
+        // canRevealHud guard checks.
+        const auto hudCloseSeq = gate.cancelTokenSeq;
+        const auto acked = gate.cancelTokenSeq;
+        expect(tracker.canRevealHud(7, hudCloseSeq, gate, acked, Phase::preparing, 7),
+               "canRevealHud must allow matching preparing session");
+        expect(tracker.canRevealHud(7, hudCloseSeq, gate, acked, Phase::locked, 7),
+               "canRevealHud must allow matching locked session");
+        expect(tracker.canRevealHud(0, hudCloseSeq, gate, acked, Phase::locked, 7),
+               "canRevealHud must allow wildcard expectedSessionId=0");
+        expect(!tracker.canRevealHud(7, hudCloseSeq, gate, acked, Phase::locked, 8),
+               "canRevealHud must reject stale expectedSessionId (7 != 8)");
+        expect(!tracker.canRevealHud(7, hudCloseSeq, gate, acked, Phase::locked, 0),
+               "canRevealHud must reject mismatched currentSessionId=0");
+        expect(!tracker.canRevealHud(7, hudCloseSeq, gate, acked, Phase::ready, 7),
+               "canRevealHud must reject Phase::ready");
+        expect(!tracker.canRevealHud(7, hudCloseSeq, gate, acked, Phase::draining, 7),
+               "canRevealHud must reject Phase::draining");
+
+        // CloseGate bump rejects both old entryCloseSeq and unacked new entryCloseSeq.
+        const auto newCloseTok = gate.beginClose();
+        expect(!tracker.canRevealHud(7, hudCloseSeq, gate, newCloseTok, Phase::locked, 7),
+               "canRevealHud must reject changed entryCloseSeq even if token acked");
+        expect(!tracker.canRevealHud(7, newCloseTok, gate, newCloseTok - 1, Phase::locked, 7),
+               "canRevealHud must reject unacked CloseGate");
+        gate.onWorkerAck(newCloseTok);
+        expect(!tracker.canRevealHud(7, hudCloseSeq, gate, newCloseTok, Phase::locked, 7),
+               "canRevealHud must still reject stale entryCloseSeq after ack");
+        expect(tracker.canRevealHud(7, newCloseTok, gate, newCloseTok, Phase::locked, 7),
+               "canRevealHud must allow after matching entryCloseSeq is acked");
+    }
+}
+
 void testAutoStart() {
     AutoStartError err = AutoStartError::none;
     const auto simple = AutoStart::formatCommand(L"E:\\pica\\键盘 清洁\\KeyboardClean.exe", &err);
@@ -1595,6 +1897,7 @@ int main() {
         testBluetoothKeyboardNotices();
         testSettings();
         testCloseGate();
+        testSessionEndWindowActionsAndTracker();
         testAutoStart();
         testLayoutAndContrast();
         testRenderedShaderCtaContrast();

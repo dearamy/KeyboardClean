@@ -130,11 +130,37 @@ void sendChord(const WORD (&chord)[N], bool down) {
 
 void shortcut(bool down) { sendChord(cleanChord, down); }
 
+template<size_t N>
+struct ChordReleaseGuard {
+    const WORD (&chord)[N];
+    bool active = false;
+    explicit ChordReleaseGuard(const WORD (&c)[N]) : chord(c) {}
+    ~ChordReleaseGuard() {
+        if (active) {
+            try { sendChord(chord, false); } catch (...) {}
+        }
+    }
+};
+
 struct ShortcutReleaseGuard {
     bool active = false;
     ~ShortcutReleaseGuard() {
         if (active) {
             try { shortcut(false); } catch (...) {}
+        }
+    }
+};
+
+struct MouseLeftUpGuard {
+    bool active = false;
+    ~MouseLeftUpGuard() {
+        if (active) {
+            try {
+                INPUT event{};
+                event.type = INPUT_MOUSE;
+                event.mi.dwFlags = MOUSEEVENTF_LEFTUP;
+                SendInput(1, &event, sizeof(event));
+            } catch (...) {}
         }
     }
 };
@@ -761,7 +787,9 @@ void testRenderFailureAndDeviceLoss(const wchar_t* exe) {
         setTargets(app.window, clean::LockTargets::both());
         command(app.window, clean::startButton);
         require(until([&] {
-            return hasText(app.window, clean::statusText, L"KeyboardClean could not display")
+            return IsWindowVisible(app.window)
+                && !isTopmost(app.window)
+                && hasText(app.window, clean::statusText, L"KeyboardClean could not display")
                 && ready(app.window);
         }, 4s), "Preparing render failure did not abort cleanly before lock");
         const RECT afterClip = clip();
@@ -775,7 +803,9 @@ void testRenderFailureAndDeviceLoss(const wchar_t* exe) {
         setTargets(app.window, clean::LockTargets::both());
         command(app.window, clean::startButton);
         require(until([&] {
-            return hasText(app.window, clean::statusText, L"KeyboardClean could not display")
+            return IsWindowVisible(app.window)
+                && !isTopmost(app.window)
+                && hasText(app.window, clean::statusText, L"KeyboardClean could not display")
                 && ready(app.window);
         }, 4s), "Locked render failure did not cancel lock immediately");
         const RECT afterClip = clip();
@@ -1335,16 +1365,56 @@ void testUiAutomationAndSettings(const wchar_t* exe, HWND probe) {
         require(until([&] { return IsWindowVisible(app.window) != FALSE && queryState(app.window, clean::querySettingsOpen) == 0; }, 2s),
                 "Reopen to Main View after hiding from Settings failed");
 
-        // Test new custom shortcut Ctrl+Shift+L locks and 2s-holds to unlock!
+        // Test new custom shortcut Ctrl+Shift+L locks and 2s-holds to unlock with immediate drain auto-hide!
         focus(probe);
         sendChord(customChord, true);
         sendChord(customChord, false);
-        require(until([&] { return locked(app.window); }, 4s), "Custom shortcut Ctrl+Shift+L did not start cleaning");
+        require(until([&] { return locked(app.window) && IsWindowVisible(app.window); }, 4s),
+                "Custom shortcut Ctrl+Shift+L did not start cleaning");
+        {
+            const int leakBefore = leakedK;
+            ChordReleaseGuard guard(customChord);
+            sendChord(customChord, true);
+            guard.active = true;
+            require(until([&] {
+                return !locked(app.window)
+                    && !IsWindowVisible(app.window)
+                    && queryState(app.window, clean::queryVeilVisible) == 0;
+            }, 3s), "Custom shortcut 2s hold did not hide HUD and veil immediately while draining");
+            for (int r = 0; r < 6; ++r) {
+                pause(60ms);
+                key('L', false);
+            }
+            require(leakedK == leakBefore, "Custom shortcut hold leaked L while draining");
+            guard.active = false;
+            sendChord(customChord, false);
+            require(until([&] { return ready(app.window); }, 2s) && !IsWindowVisible(app.window),
+                    "Custom shortcut release did not reach hidden ready state");
+            require(leakedK == leakBefore, "Custom shortcut release leaked L");
+        }
+
+        // Trigger custom shortcut a SECOND time from hidden, then cleanly end it BEFORE resetShortcut!
+        focus(probe);
         sendChord(customChord, true);
-        const bool customUnlocked = until([&] { return ready(app.window); }, 3s);
         sendChord(customChord, false);
-        require(customUnlocked && until([&] { return ready(app.window); }, 2s),
-                "Custom shortcut 2s hold did not unlock");
+        require(until([&] { return locked(app.window) && IsWindowVisible(app.window); }, 4s),
+                "Second custom shortcut Ctrl+Shift+L from hidden did not start cleaning");
+        {
+            const int leakBefore = leakedK;
+            ChordReleaseGuard guard(customChord);
+            sendChord(customChord, true);
+            guard.active = true;
+            require(until([&] {
+                return !locked(app.window)
+                    && !IsWindowVisible(app.window)
+                    && queryState(app.window, clean::queryVeilVisible) == 0;
+            }, 3s), "Second custom shortcut 2s hold did not hide HUD and veil immediately while draining");
+            guard.active = false;
+            sendChord(customChord, false);
+            require(until([&] { return ready(app.window); }, 2s) && !IsWindowVisible(app.window),
+                    "Second custom shortcut release did not reach hidden ready state");
+            require(leakedK == leakBefore, "Second custom shortcut unlock leaked L");
+        }
 
         // Reset shortcut back to default
         command(app.window, clean::resetShortcut);
@@ -1352,8 +1422,12 @@ void testUiAutomationAndSettings(const wchar_t* exe, HWND probe) {
             return queryState(app.window, clean::queryLockShortcutPacked)
                 == static_cast<LRESULT>(clean::Shortcut::defaultLock().pack());
         }, 3s), "Reset shortcut did not restore default");
+        require(!IsWindowVisible(app.window), "resetShortcut unexpectedly showed hidden window");
 
-        // Hide to tray -> invoking retained Start fragment must fail
+        // Reopen then hide to tray -> invoking retained Start fragment must fail
+        command(app.window, clean::trayOpen);
+        require(until([&] { return IsWindowVisible(app.window) != FALSE && ready(app.window); }, 2s),
+                "trayOpen after custom shortcut auto-hide failed");
         PostMessageW(app.window, WM_CLOSE, 0, 0);
         require(until([&] { return !IsWindowVisible(app.window); }, 2s), "UIA hide-to-tray failed");
         IUIAutomationInvokePattern* inv = nullptr;
@@ -1382,6 +1456,298 @@ void testUiAutomationAndSettings(const wchar_t* exe, HWND probe) {
     retainedStart->Release();
     uia->Release();
     std::cout << "PASS: UIA Settings toggles, empty-target guard, custom shortcut record/conflict/unlock, and lifecycle" << std::endl;
+}
+
+void testAutoHideAndSessionEdgeCases(const wchar_t* exe, HWND probe) {
+    const RECT original = clip();
+    constexpr WPARAM kTestUiStallMs = 2500;
+    constexpr auto kTestStallRecoveryBudget = 2600ms;
+
+    // (a) Held-chord Esc during Preparing cancels cleanly and auto-hides to tray
+    {
+        PrimaryProcess app(exe, L"");
+        require(until([&] { return IsWindowVisible(app.window) && ready(app.window); }, 3s),
+                "Esc-during-preparing app did not reach visible ready state");
+        setTargets(app.window, clean::LockTargets::both());
+        focus(app.window);
+        require(GetForegroundWindow() == app.window, "Could not focus app window before preparing Esc test");
+
+        ShortcutReleaseGuard releaseGuard;
+        shortcut(true);
+        releaseGuard.active = true;
+        require(until([&] {
+            return hasText(app.window, clean::statusText, L"Release ")
+                && IsWindowVisible(app.window)
+                && GetForegroundWindow() == app.window;
+        }, 2s), "Held shortcut did not enter preparing HUD while app window had focus");
+
+        key(VK_ESCAPE, false);
+        pause(30ms);
+        key(VK_ESCAPE, true);
+        require(until([&] {
+            return !IsWindowVisible(app.window) && ready(app.window);
+        }, 2s), "Physical Escape during preparing did not cancel and auto-hide to tray");
+        require(queryState(app.window, clean::queryVeilVisible) == 0,
+                "Veil unexpectedly visible after preparing Escape cancel");
+
+        releaseGuard.active = false;
+        shortcut(false);
+        pause(150ms);
+        require(!IsWindowVisible(app.window) && ready(app.window),
+                "Window unexpectedly reappeared after releasing chord post-Escape");
+    }
+    require(until([] { return FindWindowW(clean::windowClass, nullptr) == nullptr; }, 3s),
+            "Esc-during-preparing test instance did not exit cleanly");
+
+    // (b) Shortcut launched from hidden --background --test-fail-render-preparing shows non-topmost notice window
+    focus(probe);
+    {
+        PrimaryProcess app(exe, L"--background --test-fail-render-preparing");
+        pause(150ms);
+        require(!IsWindowVisible(app.window), "Hidden render-fail test unexpectedly showed window on launch");
+        shortcut(true);
+        shortcut(false);
+        require(until([&] {
+            return IsWindowVisible(app.window)
+                && !isTopmost(app.window)
+                && ready(app.window)
+                && hasText(app.window, clean::statusText, L"KeyboardClean could not display");
+        }, 4s), "Render failure from hidden background did not reveal non-topmost error notice window");
+        const RECT afterClip = clip();
+        require(EqualRect(&original, &afterClip), "Hidden preparing render failure left cursor confined");
+    }
+    require(until([] { return FindWindowW(clean::windowClass, nullptr) == nullptr; }, 3s),
+            "Hidden render-fail test instance did not exit cleanly");
+
+    // (c) Held mouse capture on HUD when session ends releases capture cleanly with ZERO Ready frame paints
+    focus(probe);
+    {
+        PrimaryProcess app(exe, L"");
+        require(until([&] { return IsWindowVisible(app.window) && ready(app.window); }, 3s),
+                "Mouse-capture test app did not reach visible ready state");
+        setTargets(app.window, clean::LockTargets::keyboardOnly());
+        focus(probe);
+        command(app.window, clean::startButton);
+        require(until([&] { return locked(app.window) && IsWindowVisible(app.window); }, 4s),
+                "Mouse-capture test did not enter keyboard-only locked HUD");
+
+        RECT button{};
+        require(GetWindowRect(GetDlgItem(app.window, clean::startButton), &button) != FALSE
+                && button.right > button.left && button.bottom > button.top,
+                "Could not query End Cleaning button rect for capture test");
+        require(SetCursorPos((button.left + button.right) / 2, (button.top + button.bottom) / 2) != FALSE,
+                "Could not position cursor on End Cleaning button");
+
+        MouseLeftUpGuard mouseGuard;
+        mouse(MOUSEEVENTF_LEFTDOWN);
+        mouseGuard.active = true;
+        require(until([&] {
+            return queryState(app.window, clean::queryWindowHasCapture) == 1;
+        }, 2s), "Holding left button on End Cleaning did not acquire window capture");
+
+        const DWORD appThreadId = GetWindowThreadProcessId(app.window, nullptr);
+        GUITHREADINFO gti{sizeof(gti)};
+        require(appThreadId != 0 && GetGUIThreadInfo(appThreadId, &gti) != FALSE
+                && gti.hwndCapture == app.window,
+                "GetGUIThreadInfo did not report HUD capture while mouse held down");
+
+        const LRESULT readyPaintsBefore = queryState(app.window, clean::queryReadyFramePaintCount);
+        command(app.window, clean::startButton);
+        require(until([&] {
+            return !IsWindowVisible(app.window) && ready(app.window);
+        }, 3s), "Ending keyboard-only session with held capture did not auto-hide to tray");
+        require(queryState(app.window, clean::queryWindowHasCapture) == 0,
+                "Window still held mouse capture after auto-hide");
+        GUITHREADINFO gtiAfter{sizeof(gtiAfter)};
+        require(GetGUIThreadInfo(appThreadId, &gtiAfter) != FALSE && gtiAfter.hwndCapture != app.window,
+                "GetGUIThreadInfo still reported capture on hidden HUD window");
+        require(queryState(app.window, clean::queryReadyFramePaintCount) == readyPaintsBefore,
+                "Auto-hide painted a Ready frame while dismissing captured HUD");
+        pause(150ms);
+        require(!IsWindowVisible(app.window)
+                && queryState(app.window, clean::queryReadyFramePaintCount) == readyPaintsBefore,
+                "Auto-hidden window painted a Ready frame or reappeared during settle window");
+
+        mouseGuard.active = false;
+        mouse(MOUSEEVENTF_LEFTUP);
+        pause(100ms);
+        require(!IsWindowVisible(app.window) && ready(app.window),
+                "Releasing mouse after auto-hide unexpectedly showed window or started lock");
+    }
+    require(until([] { return FindWindowW(clean::windowClass, nullptr) == nullptr; }, 3s),
+            "Mouse-capture test instance did not exit cleanly");
+
+    // (d) Stale trayEnd does NOT start a new session
+    // (e) Late cancelSession(sid, Issue::renderFailed) during draining preserves tail filtering & shortcutUnlock
+    // (f) Explicit trayOpen during draining stays open after draining -> ready
+    focus(probe);
+    {
+        PrimaryProcess app(exe, L"--test-hooks");
+        require(until([&] { return IsWindowVisible(app.window) && ready(app.window); }, 3s),
+                "Session edge-case app did not reach visible ready state");
+        setTargets(app.window, clean::LockTargets::keyboardOnly());
+        command(app.window, clean::startButton);
+        require(until([&] { return locked(app.window) && IsWindowVisible(app.window); }, 4s),
+                "Stale trayEnd setup did not lock");
+        const LRESULT staleSid = queryState(app.window, clean::querySessionId);
+        require(staleSid > 0, "Locked session did not report non-zero sessionId");
+
+        command(app.window, clean::startButton);
+        require(until([&] { return ready(app.window) && !IsWindowVisible(app.window); }, 3s),
+                "Stale trayEnd setup did not unlock and auto-hide");
+        sendMessageChecked(app.window, WM_COMMAND, static_cast<WPARAM>(clean::trayEnd),
+                           static_cast<LPARAM>(staleSid), "Window did not answer stale trayEnd");
+        pause(200ms);
+        require(ready(app.window) && !locked(app.window) && !IsWindowVisible(app.window),
+                "Stale trayEnd unexpectedly started a new session or showed window");
+
+        // (e) Late cancelSession(sid, Issue::renderFailed) during draining
+        setTargets(app.window, clean::LockTargets::both());
+        focus(probe);
+        shortcut(true);
+        shortcut(false);
+        require(until([&] { return locked(app.window) && IsWindowVisible(app.window); }, 4s),
+                "Draining cancelSession test did not lock");
+        const LRESULT drainingSid = queryState(app.window, clean::querySessionId);
+        require(drainingSid > staleSid, "New session did not advance sessionId");
+
+        const int leakBefore = leakedK;
+        {
+            ShortcutReleaseGuard releaseGuard;
+            shortcut(true);
+            releaseGuard.active = true;
+            require(until([&] {
+                return !locked(app.window)
+                    && !IsWindowVisible(app.window)
+                    && queryState(app.window, clean::queryVeilVisible) == 0;
+            }, 3s), "2s hold did not enter hidden draining state before late cancelSession");
+
+            sendMessageChecked(app.window, clean::testCancelSessionMessage,
+                               static_cast<WPARAM>(drainingSid),
+                               static_cast<LPARAM>(clean::Issue::renderFailed),
+                               "Window did not answer testCancelSessionMessage during draining");
+            for (int r = 0; r < 6; ++r) {
+                pause(60ms);
+                key('K', false);
+            }
+            require(leakedK == leakBefore, "Late cancelSession during draining broke tail key suppression");
+
+            releaseGuard.active = false;
+            shortcut(false);
+        }
+        require(until([&] { return ready(app.window); }, 2s),
+                "Draining did not reach ready after chord release");
+        require(!IsWindowVisible(app.window),
+                "Late renderFailed cancelSession during draining unexpectedly showed notice window");
+        require(!hasText(app.window, clean::statusText, L"KeyboardClean could not display")
+                && hasText(app.window, clean::statusText, L"Unlocked with "),
+                "Late renderFailed cancelSession during draining overwrote shortcutUnlock status");
+        require(leakedK == leakBefore, "Late cancelSession draining release leaked K");
+
+        // (f) Explicit trayOpen during draining stays open after draining -> ready
+        focus(probe);
+        shortcut(true);
+        shortcut(false);
+        require(until([&] { return locked(app.window) && IsWindowVisible(app.window); }, 4s),
+                "Draining trayOpen test did not lock");
+        {
+            ShortcutReleaseGuard releaseGuard;
+            shortcut(true);
+            releaseGuard.active = true;
+            require(until([&] {
+                return !locked(app.window)
+                    && !IsWindowVisible(app.window)
+                    && queryState(app.window, clean::queryVeilVisible) == 0;
+            }, 3s), "2s hold did not enter hidden draining state before trayOpen");
+
+            command(app.window, clean::trayOpen);
+            require(until([&] { return IsWindowVisible(app.window) != FALSE; }, 2s),
+                    "Explicit trayOpen during draining did not show window");
+
+            releaseGuard.active = false;
+            shortcut(false);
+        }
+        require(until([&] { return ready(app.window); }, 2s),
+                "Draining with open window did not finish reaching ready");
+        pause(200ms);
+        require(IsWindowVisible(app.window) != FALSE && !isTopmost(app.window) && ready(app.window),
+                "Explicit trayOpen during draining was unexpectedly auto-hidden on draining -> ready");
+    }
+    require(until([] { return FindWindowW(clean::windowClass, nullptr) == nullptr; }, 3s),
+            "Session edge-case test instance did not exit cleanly");
+
+    // (g) Nested lock HUD during openFromTray show(true) must NOT be demoted or lose focus
+    focus(probe);
+    {
+        PrimaryProcess app(exe, L"--background --test-hooks --test-inject-lock-during-open");
+        pause(150ms);
+        require(!IsWindowVisible(app.window) && GetForegroundWindow() == probe,
+                "Nested-lock test background instance unexpectedly showed window or stole focus");
+
+        command(app.window, clean::trayOpen);
+        require(until([&] {
+            return IsWindowVisible(app.window)
+                && (locked(app.window) || hasText(app.window, clean::statusText, L"Release "));
+        }, 3s), "Nested lock HUD during openFromTray did not appear");
+        pause(150ms);
+        require(locked(app.window) || hasText(app.window, clean::statusText, L"Release "),
+                "Nested lock HUD was cleared after openFromTray unwound");
+        require(isTopmost(app.window), "Nested lock HUD was demoted from HWND_TOPMOST by outer show(true)");
+        require(GetForegroundWindow() == probe, "Outer show(true) stole foreground focus from probe during nested lock HUD");
+
+        PostMessageW(app.window, WM_CLOSE, 0, 0);
+        require(until([&] { return ready(app.window) && !IsWindowVisible(app.window); }, 3s),
+                "WM_CLOSE did not cleanly dismiss nested lock HUD");
+    }
+    require(until([] { return FindWindowW(clean::windowClass, nullptr) == nullptr; }, 3s),
+            "Nested-lock test instance did not exit cleanly");
+
+    // (h) Worker-independent 2s lock deadline restores keyboard & cursor even while UI thread is stalled
+    focus(probe);
+    {
+        PrimaryProcess app(exe, L"--test-hooks --test-lock-duration-ms 2000");
+        require(until([&] { return IsWindowVisible(app.window) && ready(app.window); }, 3s),
+                "UI-stall deadline app did not reach ready");
+        setTargets(app.window, clean::LockTargets::both());
+        focus(probe);
+        POINT probePt{85, 65};
+        require(ClientToScreen(probe, &probePt) && SetCursorPos(probePt.x, probePt.y),
+                "Could not position cursor on probe before UI-stall test");
+
+        command(app.window, clean::startButton);
+        require(until([&] { return locked(app.window); }, 4s),
+                "UI-stall test did not lock");
+        const RECT confined = clip();
+        require(confined.right - confined.left == 1 && confined.bottom - confined.top == 1,
+                "UI-stall test did not confine cursor");
+        require(GetForegroundWindow() == probe, "UI-stall lock unexpectedly stole focus from probe");
+
+        const auto stallStart = Clock::now();
+        require(PostMessageW(app.window, clean::testStallUiMessage, kTestUiStallMs, 0) != FALSE,
+                "PostMessageW testStallUiMessage failed");
+
+        require(until([&] {
+            const RECT cur = clip();
+            return EqualRect(&original, &cur) != FALSE;
+        }, kTestStallRecoveryBudget),
+                "Worker-independent 2s deadline did not restore cursor bounds while UI thread was stalled");
+
+        const int keysBefore = keys;
+        const int clicksBefore = clicks;
+        sendProbe(probe);
+        require(keys > keysBefore && clicks > clicksBefore,
+                "Worker-independent 2s deadline did not restore keyboard and mouse input while UI thread was stalled");
+        const auto elapsed = Clock::now() - stallStart;
+        require(elapsed <= kTestStallRecoveryBudget,
+                "Cursor and keyboard recovery did not complete within 2.6s while UI thread was stalled");
+
+        require(until([&] { return ready(app.window) && !IsWindowVisible(app.window); }, 4s),
+                "UI thread did not finish auto-hiding after stall completed");
+    }
+    require(until([] { return FindWindowW(clean::windowClass, nullptr) == nullptr; }, 3s),
+            "UI-stall deadline test instance did not exit cleanly");
+
+    std::cout << "PASS: auto-hide & session edge cases (Esc preparing, hidden renderFailed notice, held capture zero-Ready-paint, stale trayEnd, draining cancelSession/trayOpen, nested show(true) HUD guard, worker-independent deadline during UI stall)" << std::endl;
 }
 
 void testMainFlows(const wchar_t* exe, HWND probe, bool recoveryOnly) {
@@ -1458,15 +1824,27 @@ void testMainFlows(const wchar_t* exe, HWND probe, bool recoveryOnly) {
                 "Locked hold progress unexpectedly called veil SetWindowPos");
         pause(130ms);
         const int leakBefore = leakedK;
-        shortcut(true);
-        const bool held = until([&] { return !locked(app.window); }, 3s);
-        // Simulate holding primary key with repeats for 1.3s past unlock (beyond old 1s cap)
-        for (int r = 0; r < 13; ++r) {
-            pause(100ms);
-            key('K', false);
+        {
+            ShortcutReleaseGuard releaseGuard;
+            shortcut(true);
+            releaseGuard.active = true;
+            require(until([&] {
+                return !locked(app.window)
+                    && !IsWindowVisible(app.window)
+                    && queryState(app.window, clean::queryVeilVisible) == 0;
+            }, 3s), "Two-second hold did not hide HUD and veil immediately while draining");
+            // Simulate holding primary key with repeats for 1.3s past unlock (beyond old 1s cap)
+            for (int r = 0; r < 13; ++r) {
+                pause(100ms);
+                key('K', false);
+            }
+            require(leakedK == leakBefore, "Holding unlock key past threshold leaked K while draining");
+            require(!IsWindowVisible(app.window), "Window unexpectedly reappeared while draining");
+            releaseGuard.active = false;
+            shortcut(false);
         }
-        shortcut(false);
-        require(held && until([&] { return ready(app.window); }, 2s), "Two-second hold did not unlock");
+        require(until([&] { return ready(app.window); }, 2s) && !IsWindowVisible(app.window),
+                "Two-second hold did not finish into hidden ready state");
         require(leakedK == leakBefore, "Holding unlock key past threshold leaked K to foreground");
         require(queryState(app.window, clean::queryVeilVisible) == 0, "Ambient veil stayed visible after unlock");
         const RECT restored = clip();
@@ -1474,7 +1852,7 @@ void testMainFlows(const wchar_t* exe, HWND probe, bool recoveryOnly) {
         SetCursorPos(x, y);
         sendProbe(probe);
         require(keys > initialKeys && clicks > initialClicks && rolls > initialRolls, "Input did not resume");
-        std::cout << "PASS: short hold ignored, 2s hold with tail drain, and input recovery" << std::endl;
+        std::cout << "PASS: short hold ignored, 2s hold with immediate drain auto-hide, and input recovery" << std::endl;
 
         // 2. Pointer-only lock: pointer frozen & blocked, NO veil, keyboard STILL types into probe, 2s hold unlocks without leaking K!
         setTargets(app.window, clean::LockTargets::pointerOnly());
@@ -1482,7 +1860,8 @@ void testMainFlows(const wchar_t* exe, HWND probe, bool recoveryOnly) {
         require(SetCursorPos(x, y), "Could not position cursor for pointer-only");
         shortcut(true);
         shortcut(false);
-        require(until([&] { return locked(app.window); }, 4s), "Pointer-only lock did not start");
+        require(until([&] { return locked(app.window) && IsWindowVisible(app.window); }, 4s),
+                "Pointer-only lock did not start");
         require(queryState(app.window, clean::queryVeilVisible) == 0, "Pointer-only must NOT show ambient veil");
         const auto ptrPinned = position();
         const int ptrKeysBefore = keys, ptrClicksBefore = clicks, ptrRollsBefore = rolls, ptrLeakBefore = leakedK;
@@ -1493,21 +1872,37 @@ void testMainFlows(const wchar_t* exe, HWND probe, bool recoveryOnly) {
         require(clicks == ptrClicksBefore && rolls == ptrRollsBefore, "Pointer-only lock leaked clicks or scroll");
         require(keys > ptrKeysBefore, "Pointer-only lock unexpectedly blocked normal typing!");
 
-        shortcut(true);
-        const bool ptrUnlocked = until([&] { return !locked(app.window); }, 3s);
-        pause(200ms);
-        shortcut(false);
-        require(ptrUnlocked && until([&] { return ready(app.window); }, 2s), "Pointer-only 2s hold did not unlock");
+        {
+            ShortcutReleaseGuard releaseGuard;
+            shortcut(true);
+            releaseGuard.active = true;
+            require(until([&] {
+                return !locked(app.window)
+                    && !IsWindowVisible(app.window)
+                    && queryState(app.window, clean::queryVeilVisible) == 0;
+            }, 3s), "Pointer-only 2s hold did not hide HUD immediately while draining");
+            pause(200ms);
+            key('K', false);
+            pause(80ms);
+            require(leakedK == ptrLeakBefore, "Pointer-only draining leaked K into foreground editor!");
+            releaseGuard.active = false;
+            shortcut(false);
+        }
+        require(until([&] { return ready(app.window); }, 2s) && !IsWindowVisible(app.window),
+                "Pointer-only 2s hold did not unlock into hidden ready state");
         require(leakedK == ptrLeakBefore, "Pointer-only unlock leaked K into foreground editor!");
-        std::cout << "PASS: pointer-only lock blocks mouse/cursor, allows typing, hides veil, and unlocks cleanly" << std::endl;
+        std::cout << "PASS: pointer-only lock blocks mouse/cursor, allows typing, hides veil, and auto-hides cleanly" << std::endl;
 
         // 3. 60-second automatic timeout
         setTargets(app.window, clean::LockTargets::both());
         command(app.window, clean::startButton);
-        require(until([&] { return locked(app.window); }, 4s), "Could not start the timer test");
+        require(until([&] { return locked(app.window) && IsWindowVisible(app.window); }, 4s),
+                "Could not start the timer test");
         const auto timerStart = Clock::now();
-        require(until([&] { return ready(app.window); }, 65s), "Lock did not auto-unlock after 60s");
+        require(until([&] { return ready(app.window) && !IsWindowVisible(app.window); }, 65s),
+                "Lock did not auto-unlock and auto-hide after 60s");
         require(IsWindow(app.window), "App exited before timeout verification");
+        require(!IsWindowVisible(app.window), "Window stayed visible after 60s timeout");
         const double elapsed = std::chrono::duration<double>(Clock::now() - timerStart).count();
         if (elapsed < 59.5 || elapsed > 61.5 || !hasText(app.window, clean::statusText, L"Timer finished")) {
             wchar_t status[256]{};
@@ -1519,13 +1914,14 @@ void testMainFlows(const wchar_t* exe, HWND probe, bool recoveryOnly) {
         const int timedKeys = keys, timedClicks = clicks;
         sendProbe(probe);
         require(keys > timedKeys && clicks > timedClicks, "Input did not resume after timeout");
-        std::cout << "PASS: automatic unlock and input recovery after " << elapsed << " seconds" << std::endl;
+        std::cout << "PASS: automatic unlock, auto-hide, and input recovery after " << elapsed << " seconds" << std::endl;
     }
 
     // 4. Keyboard-only target + non-activating click-to-unlock
     setTargets(app.window, clean::LockTargets::keyboardOnly());
     command(app.window, clean::startButton);
-    require(until([&] { return locked(app.window); }, 4s), "Could not start keyboard-only lock");
+    require(until([&] { return locked(app.window) && IsWindowVisible(app.window); }, 4s),
+            "Could not start keyboard-only lock");
     require(queryState(app.window, clean::queryVeilVisible) == 0, "Veil should stay hidden in keyboard-only lock");
     const RECT keyboardClip = clip();
     require(EqualRect(&original, &keyboardClip), "Keyboard-only lock confined the cursor");
@@ -1539,9 +1935,11 @@ void testMainFlows(const wchar_t* exe, HWND probe, bool recoveryOnly) {
     SetCursorPos((button.left + button.right) / 2, (button.top + button.bottom) / 2);
     mouse(MOUSEEVENTF_LEFTDOWN);
     mouse(MOUSEEVENTF_LEFTUP);
-    require(until([&] { return ready(app.window); }, 3s), "The mouse End Cleaning button did not work");
+    require(until([&] { return ready(app.window) && !IsWindowVisible(app.window); }, 3s),
+            "The mouse End Cleaning button did not unlock and auto-hide");
+    require(!IsWindowVisible(app.window) && ready(app.window), "Keyboard-only End Cleaning did not stay auto-hidden");
     require(GetForegroundWindow() == probe, "End Cleaning click stole foreground focus from probe");
-    std::cout << "PASS: keyboard-only lock preserves mouse clicks and non-activating click-to-unlock" << std::endl;
+    std::cout << "PASS: keyboard-only lock preserves mouse clicks and non-activating click-to-unlock auto-hide" << std::endl;
 
     // 5. Forced exit restores cursor bounds and input
     setTargets(app.window, clean::LockTargets::both());
@@ -1568,6 +1966,7 @@ void runAll(const wchar_t* exe, HWND probe, bool recoveryOnly) {
     testRenderFailureAndDeviceLoss(exe);
     testMultiMonitorAndVirtualDesktops(exe, probe);
     testUiAutomationAndSettings(exe, probe);
+    testAutoHideAndSessionEdgeCases(exe, probe);
     testMainFlows(exe, probe, recoveryOnly);
     const auto runAfter = snapshotRealRunValue();
     require(runBefore == runAfter, "Isolated --settings-key test modified real HKCU Run key");

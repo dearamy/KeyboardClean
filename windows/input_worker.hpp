@@ -5,8 +5,10 @@
 #include "input_worker_schedule.hpp"
 #include "session.hpp"
 #include "settings.hpp"
+#include <chrono>
 #include <cstdint>
 #include <mutex>
+#include <optional>
 #include <thread>
 
 namespace clean {
@@ -24,6 +26,7 @@ struct InputSnapshot {
     int hold = 0;
     std::uint32_t sessionId = 0;
     HMONITOR sessionMonitor = nullptr;
+    std::uint32_t sessionStartCancelToken = 0;
     std::uint32_t ackedCancelToken = 0;
     bool startShortcutAvailable = true;
 
@@ -42,7 +45,8 @@ public:
     InputWorker(Diagnostics& diagnostics, SettingsStore& settingsStore)
         : diagnostics_(diagnostics), settingsStore_(settingsStore) {}
     ~InputWorker() { shutdown(); }
-    bool launch(HWND window, AppSettings initialSettings = {});
+    bool launch(HWND window, AppSettings initialSettings = {},
+                std::optional<std::chrono::milliseconds> testLockDuration = std::nullopt);
     void shutdown();
     void start(LockTargets targets, HMONITOR preferredMonitor = nullptr);
     void setTargets(LockTargets targets);
@@ -140,10 +144,12 @@ private:
 
     std::uint32_t nextSessionId_ = 0;
     std::uint32_t currentSessionId_ = 0;
+    std::uint32_t sessionStartCancelToken_ = 0;
     std::uint32_t nextVerifySeq_ = 0;
     std::uint32_t pendingVerifySeq_ = 0;
     std::uint32_t confirmedVerifySeq_ = 0;
     std::uint32_t lastCancelToken_ = 0;
+    std::optional<std::chrono::milliseconds> testLockDuration_;
 
     mutable std::mutex snapshotMutex_;
     InputSnapshot published_{};

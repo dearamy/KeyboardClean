@@ -17,6 +17,8 @@
 #include <windowsx.h>
 #include <wtsapi32.h>
 #include <algorithm>
+#include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <cwchar>
@@ -43,14 +45,29 @@ constexpr wchar_t instanceName[] = L"Local\\KeyboardClean.Instance";
 constexpr wchar_t virtualDesktopsRegPath[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\VirtualDesktops";
 constexpr wchar_t currentVirtualDesktopRegValue[] = L"CurrentVirtualDesktop";
 constexpr std::size_t kWindowClassNameBufferLen = 64;
+constexpr DWORD kMaxTestUiStallMs = 4000;
+constexpr std::chrono::milliseconds kTestInjectLockPumpTimeout{1500};
+constexpr DWORD kTestInjectLockPollMs = 10;
+
+struct ScopedRenderSuppress {
+    bool& flag;
+    bool prev;
+    explicit ScopedRenderSuppress(bool& f) noexcept : flag(f), prev(f) { flag = true; }
+    ~ScopedRenderSuppress() noexcept { flag = prev; }
+    ScopedRenderSuppress(const ScopedRenderSuppress&) = delete;
+    ScopedRenderSuppress& operator=(const ScopedRenderSuppress&) = delete;
+};
 
 struct LaunchOptions {
     bool background = false;
     bool noAutoStart = false;
+    bool testHooks = false;
+    bool testInjectLockDuringOpen = false;
     bool testFailRenderPreparing = false;
     bool testFailRenderLocked = false;
     bool testSimulateDeviceLoss = false;
     bool testSimulateDeviceLossGdi = false;
+    std::optional<std::chrono::milliseconds> testLockDuration;
     std::wstring settingsKey;
     std::optional<GUID> testOverrideDesktopId;
 };
@@ -65,12 +82,24 @@ LaunchOptions parseOptions(const wchar_t* cmdLine) {
         const std::wstring_view arg(argv[i]);
         if (arg == L"--background") opts.background = true;
         else if (arg == L"--no-autostart") opts.noAutoStart = true;
+        else if (arg == L"--test-hooks") opts.testHooks = true;
+        else if (arg == L"--test-inject-lock-during-open") opts.testInjectLockDuringOpen = true;
         else if (arg == L"--test-fail-render-preparing") opts.testFailRenderPreparing = true;
         else if (arg == L"--test-fail-render-locked") opts.testFailRenderLocked = true;
         else if (arg == L"--test-simulate-device-loss") opts.testSimulateDeviceLoss = true;
         else if (arg == L"--test-simulate-device-loss-gdi") {
             opts.testSimulateDeviceLoss = true;
             opts.testSimulateDeviceLossGdi = true;
+        } else if (arg == L"--test-lock-duration-ms" && i + 1 < argc) {
+            const wchar_t* raw = argv[++i];
+            wchar_t* end = nullptr;
+            errno = 0;
+            const long long parsed = std::wcstoll(raw, &end, 10);
+            if (end != raw && *end == L'\0' && errno == 0) {
+                const long long clamped = std::clamp<long long>(
+                    parsed, kMinTestLockDuration.count(), kMaxTestLockDuration.count());
+                opts.testLockDuration = std::chrono::milliseconds(clamped);
+            }
         } else if (arg == L"--settings-key" && i + 1 < argc) {
             opts.settingsKey = argv[++i];
         } else if (arg == L"--test-override-desktop-id" && i + 1 < argc) {
@@ -305,6 +334,7 @@ private:
     struct TrayCommandPayload {
         UINT command = 0;
         HMONITOR monitor = nullptr;
+        std::uint32_t sessionId = 0;
     };
 
     enum class RendererState {
@@ -332,9 +362,12 @@ private:
                                             VirtualDesktopMoveSource* outSource = nullptr) const;
     bool isHwndVisibleOnActiveDesktop(HWND hwnd) const;
     bool isHudVisibleForPhase() const;
-    void show(bool activate, MonitorFollow follow = MonitorFollow::none, HMONITOR preferredMonitor = nullptr);
+    bool show(bool activate, MonitorFollow follow = MonitorFollow::none, HMONITOR preferredMonitor = nullptr,
+              std::uint32_t expectedSessionId = 0, std::uint64_t expectedOpenSeq = 0);
+    void applyWorkerSnapshot(SnapshotSyncMode mode);
     void openFromTray(HMONITOR preferredMonitor);
-    bool handleCommand(UINT command, HMONITOR preferredMonitor);
+    bool handleCommand(UINT command, HMONITOR preferredMonitor, std::uint32_t targetSessionId = 0);
+    void hideWindowSurface();
     void hideToTray();
     bool renderCurrentFrame();
     GlassViewModel buildViewModel() const;
@@ -419,6 +452,10 @@ private:
     bool hasLastPresentedDesktopId_ = false;
     bool shortcutAvailable_ = true;
     CloseGate closeGate_{};
+    SessionWindowTracker windowTracker_{};
+    bool suppressingRender_ = false;
+    std::uint32_t readyFramePaintCount_ = 0;
+    bool testInjectedLockDuringOpenOnce_ = false;
 
     ULONGLONG lastSecondTick_ = 0;
     ULONGLONG lastAnimTick_ = 0;
@@ -1156,8 +1193,24 @@ bool App::isHudVisibleForPhase() const {
     return true;
 }
 
-void App::show(bool activate, MonitorFollow follow, HMONITOR preferredMonitor) {
-    if (!window_ || destroying_) return;
+bool App::show(bool activate, MonitorFollow follow, HMONITOR preferredMonitor,
+               std::uint32_t expectedSessionId, std::uint64_t expectedOpenSeq) {
+    if (!window_ || destroying_) return false;
+    const std::uint32_t entryCloseSeq = closeGate_.cancelTokenSeq;
+    const auto stillValidToReveal = [&]() -> bool {
+        if (destroying_ || !window_) return false;
+        if (activate) {
+            if (expectedOpenSeq == 0) {
+                return closeGate_.cancelTokenSeq == entryCloseSeq
+                    && (phase_ == Phase::ready || phase_ == Phase::draining)
+                    && windowTracker_.activeHudSessionId == 0;
+            }
+            return windowTracker_.canRevealInteractive(expectedOpenSeq, entryCloseSeq, closeGate_, phase_);
+        }
+        return windowTracker_.canRevealHud(expectedSessionId, entryCloseSeq, closeGate_,
+                                           lastAckedCancelToken_, phase_, sessionId_);
+    };
+    if (!stillValidToReveal()) return false;
 
     const bool initialWasVisible = IsWindowVisible(window_) != FALSE;
     const bool initialWasCloaked = initialWasVisible ? isHwndCloaked(window_) : false;
@@ -1203,6 +1256,7 @@ void App::show(bool activate, MonitorFollow follow, HMONITOR preferredMonitor) {
             renderer_.clearPresentedFrame();
         }
         migrateHwndToCurrentVirtualDesktop(window_, &movedDesktop);
+        if (!stillValidToReveal()) return false;
     }
 
     const bool wasVisible = IsWindowVisible(window_) != FALSE;
@@ -1256,22 +1310,52 @@ void App::show(bool activate, MonitorFollow follow, HMONITOR preferredMonitor) {
         clampWindowToMonitor(mon, nullptr, false);
     }
 
+    if (!stillValidToReveal()) return false;
+
     // Resolve the monitor, DPI and client size before initializing on the first show.
     ensureRendererInitialized();
-    if (destroying_) return;
+
+    if (options_.testHooks && options_.testInjectLockDuringOpen && activate && !testInjectedLockDuringOpenOnce_) {
+        testInjectedLockDuringOpenOnce_ = true;
+        worker_.start(LockTargets::keyboardOnly());
+        const auto pumpDeadline = Clock::now() + kTestInjectLockPumpTimeout;
+        while (!destroying_ && Clock::now() < pumpDeadline
+               && phase_ != Phase::preparing && phase_ != Phase::locked) {
+            MSG msg{};
+            bool pumped = false;
+            while (PeekMessageW(&msg, window_, inputStateMessage, inputStateMessage, PM_REMOVE)) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+                pumped = true;
+            }
+            while (PeekMessageW(&msg, window_, verifyHudForLockMessage, verifyHudForLockMessage, PM_REMOVE)) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+                pumped = true;
+            }
+            if (phase_ == Phase::preparing || phase_ == Phase::locked) break;
+            if (!pumped) Sleep(kTestInjectLockPollMs);
+        }
+    }
+
+    if (!stillValidToReveal()) return false;
 
     if (activate) {
         isActive_ = true;
         if (IsIconic(window_) || IsZoomed(window_)) {
             ShowWindow(window_, SW_RESTORE);
+            if (!stillValidToReveal()) return false;
         }
         SetWindowPos(window_, HWND_NOTOPMOST, 0, 0, 0, 0,
                      SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+        if (!stillValidToReveal()) return false;
         SetForegroundWindow(window_);
     } else {
         SetWindowPos(window_, HWND_TOPMOST, 0, 0, 0, 0,
                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
     }
+
+    if (!stillValidToReveal()) return false;
 
     // Post-show safeguard: if Shell kept the window bound to a previous virtual desktop,
     // retire any stale composed frame first and move it onto the active desktop now.
@@ -1280,13 +1364,17 @@ void App::show(bool activate, MonitorFollow follow, HMONITOR preferredMonitor) {
             renderer_.clearPresentedFrame();
         }
         if (migrateHwndToCurrentVirtualDesktop(window_, &movedDesktop)) {
+            if (!stillValidToReveal()) return false;
             SetWindowPos(window_, activate ? HWND_NOTOPMOST : HWND_TOPMOST, 0, 0, 0, 0,
                          SWP_NOMOVE | SWP_NOSIZE | (activate ? 0 : SWP_NOACTIVATE) | SWP_SHOWWINDOW);
             if (activate) {
+                if (!stillValidToReveal()) return false;
                 SetForegroundWindow(window_);
             }
         }
     }
+
+    if (!stillValidToReveal()) return false;
 
     if (isHwndVisibleOnActiveDesktop(window_)) {
         GUID presentedDesktop{};
@@ -1308,28 +1396,79 @@ void App::show(bool activate, MonitorFollow follow, HMONITOR preferredMonitor) {
 
     syncVeil();
     syncAnimationTimer();
+    return stillValidToReveal();
 }
 
 void App::openFromTray(HMONITOR preferredMonitor) {
+    applyWorkerSnapshot(SnapshotSyncMode::beforeExplicitOpen);
     const bool hudLockActive = (phase_ == Phase::preparing || phase_ == Phase::locked);
     if (!hudLockActive) {
+        const std::uint32_t entryCloseSeq = closeGate_.cancelTokenSeq;
+        const std::uint64_t openSeq = windowTracker_.onExplicitOpenReadyOrDraining(sessionId_);
         refreshAutoStart(false);
         recomputeLayout();
-        show(true, MonitorFollow::always, preferredMonitor);
-        renderCurrentFrame();
+        if (!show(true, MonitorFollow::always, preferredMonitor, 0, openSeq)) {
+            return;
+        }
+        applyWorkerSnapshot(SnapshotSyncMode::afterExplicitOpen);
+        if (!destroying_ && closeGate_.cancelTokenSeq == entryCloseSeq
+            && (phase_ == Phase::ready || phase_ == Phase::draining)
+            && window_ && IsWindowVisible(window_)) {
+            renderCurrentFrame();
+        }
         return;
     }
     if (!closeGate_.allowsShowFromWorker(lastAckedCancelToken_)) {
         return;
     }
-    show(false, MonitorFollow::always, preferredMonitor);
-    const bool rendered = isHudVisibleForPhase() && renderCurrentFrame();
-    if (!rendered) {
-        worker_.cancelSession(sessionId_, Issue::renderFailed);
+    const std::uint32_t shownSid = sessionId_;
+    const std::uint32_t entryCloseSeq = closeGate_.cancelTokenSeq;
+    if (!show(false, MonitorFollow::always, preferredMonitor, shownSid, 0)) {
+        applyWorkerSnapshot(SnapshotSyncMode::normal);
+        return;
+    }
+    syncVeil();
+    if (!destroying_ && sessionId_ == shownSid && closeGate_.cancelTokenSeq == entryCloseSeq
+        && (phase_ == Phase::preparing || phase_ == Phase::locked)) {
+        const bool rendered = isHudVisibleForPhase() && renderCurrentFrame();
+        if (!rendered && !destroying_ && sessionId_ == shownSid
+            && closeGate_.cancelTokenSeq == entryCloseSeq
+            && (phase_ == Phase::preparing || phase_ == Phase::locked)) {
+            worker_.cancelSession(shownSid, Issue::renderFailed);
+        }
     }
 }
 
+void App::hideWindowSurface() {
+    ScopedRenderSuppress suppress(suppressingRender_);
+    isActive_ = false;
+    hovered_ = HitTarget::none;
+    pressed_ = HitTarget::none;
+    trackingMouse_ = false;
+    if (window_ && IsWindowVisible(window_)) {
+        GUID currentDesktop{};
+        if (queryHwndVirtualDesktopId(window_, currentDesktop)) {
+            lastPresentedDesktopId_ = currentDesktop;
+            hasLastPresentedDesktopId_ = true;
+        }
+    }
+    if (veil_) hideWindowNoActivate(veil_, false);
+    if (window_) hideWindowNoActivate(window_, true);
+    if (window_ && GetCapture() == window_) {
+        ReleaseCapture();
+    }
+    if (isRendererReady()) {
+        renderer_.setBackdropCaptureActive(false);
+        renderer_.invalidateBackdropCapture(true);
+        renderer_.invalidateWindowBackdrop();
+    }
+    clearStaleFocus();
+    syncAnimationTimer();
+}
+
 void App::hideToTray() {
+    ScopedRenderSuppress suppress(suppressingRender_);
+    windowTracker_.onExplicitClose();
     cancelShortcutRecording();
     if (page_ != AppPage::main) {
         page_ = AppPage::main;
@@ -1343,24 +1482,7 @@ void App::hideToTray() {
     }
     const auto token = closeGate_.beginClose();
     worker_.cancel(Issue::cancelled, token);
-    if (window_ && IsWindowVisible(window_)) {
-        GUID currentDesktop{};
-        if (queryHwndVirtualDesktopId(window_, currentDesktop)) {
-            lastPresentedDesktopId_ = currentDesktop;
-            hasLastPresentedDesktopId_ = true;
-        }
-    }
-    if (veil_) hideWindowNoActivate(veil_, false);
-    if (window_) hideWindowNoActivate(window_, true);
-    if (isRendererReady()) {
-        renderer_.setBackdropCaptureActive(false);
-        renderer_.invalidateWindowBackdrop();
-    }
-    isActive_ = false;
-    hovered_ = HitTarget::none;
-    pressed_ = HitTarget::none;
-    clearStaleFocus();
-    syncAnimationTimer();
+    hideWindowSurface();
 }
 
 std::wstring App::currentStatusText() const {
@@ -1511,7 +1633,7 @@ GlassViewModel App::buildViewModel() const {
 }
 
 bool App::renderCurrentFrame() {
-    if (destroying_ || !window_ || !IsWindowVisible(window_)) return false;
+    if (destroying_ || suppressingRender_ || !window_ || !IsWindowVisible(window_)) return false;
     if (rendererState_ == RendererState::initializing) return false;
     if (options_.testFailRenderPreparing && phase_ == Phase::preparing) {
         ++renderFailCount_;
@@ -1530,7 +1652,11 @@ bool App::renderCurrentFrame() {
         renderer_.simulateDeviceLoss(options_.testSimulateDeviceLossGdi);
     }
     const bool ok = renderer_.render(buildViewModel(), layout_);
-    if (!ok) ++renderFailCount_;
+    if (!ok) {
+        ++renderFailCount_;
+    } else if (phase_ == Phase::ready || phase_ == Phase::draining) {
+        ++readyFramePaintCount_;
+    }
     return ok;
 }
 
@@ -1709,8 +1835,11 @@ void App::invokeTarget(HitTarget target) {
         closeSettingsPage();
         break;
     case HitTarget::primaryAction:
-        if (phase_ == Phase::ready) worker_.start(settings_.targets);
-        else if (phase_ != Phase::draining) worker_.cancel();
+        if (phase_ == Phase::ready) {
+            worker_.start(settings_.targets);
+        } else if (phase_ == Phase::preparing || phase_ == Phase::locked) {
+            worker_.cancelSession(sessionId_, Issue::cancelled);
+        }
         break;
     case HitTarget::viewLog:
         openDiagnostics();
@@ -1850,14 +1979,19 @@ void App::updateTray() {
 }
 
 void App::trayMenu() {
+    applyWorkerSnapshot(SnapshotSyncMode::normal);
     refreshAutoStart(false);
+    const std::uint32_t menuSessionId = sessionId_;
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
     AppendMenuW(menu, MF_STRING, trayOpen, L"Open KeyboardClean");
-    const std::wstring start = L"Start Cleaning (" + escapeMenuAmpersands(targetsSummary(settings_.targets))
-                             + L")\t" + formatShortcut(settings_.lockShortcut);
-    AppendMenuW(menu, phase_ == Phase::draining ? MF_GRAYED : MF_STRING, trayStart,
-                phase_ == Phase::ready ? start.c_str() : L"End Cleaning");
+    if (phase_ == Phase::ready) {
+        const std::wstring start = L"Start Cleaning (" + escapeMenuAmpersands(targetsSummary(settings_.targets))
+                                 + L")\t" + formatShortcut(settings_.lockShortcut);
+        AppendMenuW(menu, MF_STRING, trayStart, start.c_str());
+    } else {
+        AppendMenuW(menu, phase_ == Phase::draining ? MF_GRAYED : MF_STRING, trayEnd, L"End Cleaning");
+    }
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING | (phase_ == Phase::ready ? MF_ENABLED : MF_GRAYED), openSettings, L"Settings...");
     AppendMenuW(menu, MF_STRING | (phase_ == Phase::ready && !diagnostics_.latestLog().empty() ? 0 : MF_GRAYED),
@@ -1872,7 +2006,7 @@ void App::trayMenu() {
     const auto choice = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pos.x, pos.y, 0, window_, nullptr);
     DestroyMenu(menu);
     if (choice) {
-        pendingTrayCommands_.push_back(TrayCommandPayload{static_cast<UINT>(choice), menuMon});
+        pendingTrayCommands_.push_back(TrayCommandPayload{static_cast<UINT>(choice), menuMon, menuSessionId});
         if (!PostMessageW(window_, trayCommandMessage, 0, 0)) {
             pendingTrayCommands_.pop_back();
         }
@@ -1880,25 +2014,46 @@ void App::trayMenu() {
     PostMessageW(window_, WM_NULL, 0, 0);
 }
 
-bool App::handleCommand(UINT command, HMONITOR preferredMonitor) {
+bool App::handleCommand(UINT command, HMONITOR preferredMonitor, std::uint32_t targetSessionId) {
     switch (command) {
     case startButton:
-    case trayStart:
         if (phase_ == Phase::ready) {
-            worker_.start(settings_.targets, command == trayStart ? preferredMonitor : nullptr);
-        } else if (phase_ != Phase::draining) {
-            worker_.cancel();
+            worker_.start(settings_.targets);
+        } else if (phase_ == Phase::preparing || phase_ == Phase::locked) {
+            worker_.cancelSession(sessionId_, Issue::cancelled);
         }
         return true;
+    case trayStart:
+        if (phase_ == Phase::ready) {
+            worker_.start(settings_.targets, preferredMonitor);
+        }
+        return true;
+    case trayEnd: {
+        const std::uint32_t sid = (targetSessionId != 0) ? targetSessionId : sessionId_;
+        if (sid != 0) {
+            worker_.cancelSession(sid, Issue::cancelled);
+        }
+        return true;
+    }
     case trayOpen:
         openFromTray(preferredMonitor);
         return true;
-    case openSettings:
+    case openSettings: {
+        applyWorkerSnapshot(SnapshotSyncMode::beforeExplicitOpen);
         if (phase_ != Phase::ready) return true;
+        const std::uint32_t entryCloseSeq = closeGate_.cancelTokenSeq;
+        const std::uint64_t openSeq = windowTracker_.onExplicitOpenReadyOrDraining(sessionId_);
         openSettingsPage();
-        show(true, MonitorFollow::always, preferredMonitor);
-        renderCurrentFrame();
+        if (!show(true, MonitorFollow::always, preferredMonitor, 0, openSeq)) {
+            return true;
+        }
+        applyWorkerSnapshot(SnapshotSyncMode::afterExplicitOpen);
+        if (!destroying_ && closeGate_.cancelTokenSeq == entryCloseSeq
+            && phase_ == Phase::ready && window_ && IsWindowVisible(window_)) {
+            renderCurrentFrame();
+        }
         return true;
+    }
     case closeSettings:
         if (phase_ != Phase::ready) return true;
         closeSettingsPage();
@@ -2120,6 +2275,280 @@ UiaNodeId App::uiaHitTestScreenPoint(int xPx, int yPx) const {
     return UiaNodeId::root;
 }
 
+void App::applyWorkerSnapshot(SnapshotSyncMode mode) {
+    const auto snap = worker_.snapshot();
+    const auto lastPhase = phase_;
+    const auto lastIssue = issue_;
+    const auto lastPage = page_;
+    const auto lastSessionId = sessionId_;
+    const auto lastActiveTargets = activeTargets_;
+    const auto lastConfiguredShortcut = settings_.lockShortcut;
+    const auto lastActiveShortcut = activeShortcut_;
+    const bool lastShortcutAvailable = shortcutAvailable_;
+    const bool lastRecordingShortcut = recordingShortcut_;
+    const auto lastRecordingPreviewParts = recordingPreviewParts_;
+    const auto lastShortcutStatus = lastShortcutStatus_;
+    const bool shortcutEventChanged = (snap.shortcutEventSeq != lastShortcutEventSeq_);
+    const std::uint32_t lastBtSession = (lastPhase == Phase::locked && lastActiveTargets.keyboard)
+        ? lastSessionId : 0;
+
+    lastAckedCancelToken_ = snap.ackedCancelToken;
+    closeGate_.onWorkerAck(snap.ackedCancelToken);
+
+    const SessionWindowDecision decision = windowTracker_.onSnapshot(
+        SessionWindowSnapshot{
+            snap.phase,
+            snap.issue,
+            snap.sessionId,
+            snap.sessionStartCancelToken,
+            snap.ackedCancelToken
+        },
+        closeGate_,
+        mode);
+
+    // Hide the surface FIRST under ScopedRenderSuppress before mutating Ready/Draining state,
+    // recomputing layout, updating proxy controls, or releasing mouse capture.
+    if (decision == SessionWindowDecision::dismissToTray) {
+        hideWindowSurface();
+    }
+
+    phase_ = snap.phase;
+    settings_.lockShortcut = snap.configuredShortcut;
+    activeTargets_ = snap.sessionTargets;
+    activeShortcut_ = snap.sessionShortcut;
+    issue_ = snap.issue;
+    shortcutAvailable_ = snap.startShortcutAvailable;
+    recordingShortcut_ = snap.recordingActive;
+    recordingPreviewParts_ = recordingShortcut_
+        ? formatModifierParts(snap.recordingPreviewMods)
+        : std::vector<std::wstring>{};
+    lastShortcutStatus_ = snap.shortcutStatus;
+
+    if (shortcutEventChanged) {
+        lastShortcutEventSeq_ = snap.shortcutEventSeq;
+        switch (snap.shortcutStatus) {
+        case ShortcutUpdateStatus::applied:
+            shortcutFeedback_ = (snap.shortcutFromReset ? L"Reset to " : L"Saved ")
+                + formatShortcut(snap.configuredShortcut) + L".";
+            shortcutFeedbackError_ = false;
+            break;
+        case ShortcutUpdateStatus::kept:
+            shortcutFeedback_ = L"Shortcut kept (" + formatShortcut(snap.configuredShortcut) + L").";
+            shortcutFeedbackError_ = false;
+            break;
+        case ShortcutUpdateStatus::inUse:
+            shortcutFeedback_ = snap.shortcutFromReset
+                ? (L"Default shortcut (" + formatShortcut(snap.shortcutCandidate) + L") is in use by another app.")
+                : (formatShortcut(snap.shortcutCandidate) + L" is already in use by another app.");
+            shortcutFeedbackError_ = true;
+            break;
+        case ShortcutUpdateStatus::saveFailed:
+            shortcutFeedback_ = L"Could not save shortcut preference. Previous shortcut kept.";
+            shortcutFeedbackError_ = true;
+            break;
+        case ShortcutUpdateStatus::invalid:
+            shortcutFeedback_ = validationMessage(snap.shortcutValidation);
+            shortcutFeedbackError_ = true;
+            break;
+        case ShortcutUpdateStatus::hookFailed:
+            shortcutFeedback_ = L"Windows could not start shortcut recording.";
+            shortcutFeedbackError_ = true;
+            break;
+        case ShortcutUpdateStatus::cancelled:
+            shortcutFeedback_.clear();
+            shortcutFeedbackError_ = false;
+            break;
+        case ShortcutUpdateStatus::none:
+        default:
+            break;
+        }
+    }
+
+    if (phase_ != Phase::ready) {
+        page_ = AppPage::main;
+    }
+
+    const bool secondsChanged = (snap.seconds != seconds_);
+    if (secondsChanged || lastPhase != phase_) {
+        lastSecondTick_ = GetTickCount64();
+        lastAnchorSeconds_ = snap.seconds;
+    }
+    seconds_ = snap.seconds;
+    hold_ = snap.hold;
+    sessionId_ = snap.sessionId;
+    const std::uint32_t nextBtSession = (phase_ == Phase::locked && activeTargets_.keyboard)
+        ? sessionId_ : 0;
+    bluetoothKeyboards_.setLockedSession(nextBtSession);
+    if (lastBtSession != nextBtSession) scheduleBluetoothNotice();
+
+    const bool hasLog = !diagnostics_.latestLog().empty();
+    const bool showStartupLink = autoStartStatus_.needsStartupSettingsLink();
+    const bool hasBtNotice = bluetoothKeyboards_.hasNotice();
+    bool btNoticeContentChanged = false;
+    if (phase_ == Phase::locked && activeTargets_.keyboard && hasBtNotice) {
+        const auto notice = bluetoothKeyboards_.notice();
+        btNoticeContentChanged = (notice.title != lastSyncedBtNoticeTitle_
+                                  || notice.reconnect != lastSyncedBtNoticeReconnect_);
+    } else {
+        btNoticeContentChanged = (!lastSyncedBtNoticeTitle_.empty()
+                                  || !lastSyncedBtNoticeReconnect_.empty());
+    }
+
+    const bool layoutInputsUnchanged = layoutValid_
+        && layoutPhase_ == phase_
+        && layoutTargets_ == activeTargets_
+        && layoutPage_ == page_
+        && layoutHasStartupLink_ == showStartupLink
+        && layoutHasLog_ == hasLog
+        && layoutHasBluetoothNotice_ == hasBtNotice;
+
+    const bool lockedSameSessionTickOnly =
+        lastPhase == Phase::locked
+        && phase_ == Phase::locked
+        && sessionId_ != 0
+        && sessionId_ == lastSessionId
+        && activeTargets_ == lastActiveTargets
+        && settings_.lockShortcut == lastConfiguredShortcut
+        && activeShortcut_ == lastActiveShortcut
+        && issue_ == lastIssue
+        && page_ == lastPage
+        && shortcutAvailable_ == lastShortcutAvailable
+        && recordingShortcut_ == lastRecordingShortcut
+        && recordingPreviewParts_ == lastRecordingPreviewParts
+        && !shortcutEventChanged
+        && lastShortcutStatus_ == lastShortcutStatus
+        && lastBtSession == nextBtSession
+        && layoutInputsUnchanged
+        && !btNoticeContentChanged;
+
+    if (lockedSameSessionTickOnly) {
+        if (secondsChanged) {
+            syncTimeProxy();
+        }
+    } else {
+        recomputeLayout();
+        clearStaleFocus();
+    }
+    if ((lastPhase == Phase::locked) != (phase_ == Phase::locked)) updateTray();
+
+    const bool allowedToShow = closeGate_.allowsShowFromWorker(snap.ackedCancelToken);
+    if (phase_ == Phase::preparing || phase_ == Phase::locked) {
+        if (allowedToShow) {
+            const std::uint32_t shownSid = sessionId_;
+            const std::uint32_t entryCloseSeq = closeGate_.cancelTokenSeq;
+            const bool isNewSessionForHud = (shownSid != 0 && shownSid != positionedSessionId_);
+            const bool needsShow = isNewSessionForHud
+                || (lastPhase != phase_)
+                || !isHudVisibleForPhase();
+            bool showAborted = false;
+            if (needsShow) {
+                const HMONITOR sessionMon = isNewSessionForHud ? snap.sessionMonitor : nullptr;
+                const bool shouldSelectMonitor = isNewSessionForHud
+                    || (shownSid == 0 && lastPhase == Phase::ready)
+                    || !IsWindowVisible(window_);
+                const MonitorFollow follow = sessionMon
+                    ? MonitorFollow::always
+                    : (shouldSelectMonitor ? MonitorFollow::ifInactive : MonitorFollow::none);
+                const bool shown = show(false, follow, sessionMon, shownSid, 0);
+                if (!shown) {
+                    showAborted = true;
+                } else {
+                    if (isNewSessionForHud) {
+                        positionedSessionId_ = shownSid;
+                    }
+                    if (isRendererReady()) renderer_.invalidateBackdropCapture();
+                }
+            } else if (phase_ == Phase::locked && secondsChanged) {
+                SetWindowPos(window_, HWND_TOPMOST, 0, 0, 0, 0,
+                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+
+            const auto stillSameHudSession = [&]() -> bool {
+                return !destroying_
+                    && closeGate_.cancelTokenSeq == entryCloseSeq
+                    && closeGate_.allowsShowFromWorker(lastAckedCancelToken_)
+                    && sessionId_ == shownSid
+                    && (phase_ == Phase::preparing || phase_ == Phase::locked);
+            };
+            if (stillSameHudSession()) {
+                syncVeil();
+                const bool rendered = !showAborted && isHudVisibleForPhase() && renderCurrentFrame();
+                if (!rendered && stillSameHudSession()) {
+                    worker_.cancelSession(shownSid, Issue::renderFailed);
+                }
+            }
+        } else {
+            syncVeil();
+        }
+    } else {
+        if (lastPhase == Phase::locked || lastPhase == Phase::preparing
+            || decision != SessionWindowDecision::none) {
+            simulatedLossFired_ = false;
+        }
+        if (decision == SessionWindowDecision::dismissToTray) {
+            // Surface was already hidden cleanly via hideWindowSurface(); do not paint a Ready frame.
+        } else if (decision == SessionWindowDecision::stripHudWithoutHide) {
+            if (veil_ && IsWindowVisible(veil_)) {
+                hideWindowNoActivate(veil_, false);
+            }
+            if (window_) {
+                SetWindowPos(window_, HWND_NOTOPMOST, 0, 0, 0, 0,
+                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+            if (isRendererReady()) {
+                renderer_.invalidateBackdropCapture(true);
+            }
+            if (window_ && IsWindowVisible(window_) && mode == SnapshotSyncMode::normal) {
+                renderCurrentFrame();
+            }
+        } else if (decision == SessionWindowDecision::showNoticeWindow) {
+            if (veil_ && IsWindowVisible(veil_)) {
+                hideWindowNoActivate(veil_, false);
+            }
+            if (window_) {
+                SetWindowPos(window_, HWND_NOTOPMOST, 0, 0, 0, 0,
+                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+            if (isRendererReady()) {
+                renderer_.invalidateBackdropCapture(true);
+            }
+            const bool wasVis = window_ && IsWindowVisible(window_) != FALSE;
+            const std::uint64_t noticeOpenSeq = windowTracker_.onExplicitOpenReadyOrDraining(sessionId_);
+            if (show(true, wasVis ? MonitorFollow::none : MonitorFollow::always,
+                     snap.sessionMonitor, 0, noticeOpenSeq)) {
+                const auto postSnap = worker_.snapshot();
+                if (postSnap.sessionId != sessionId_ || postSnap.phase != phase_) {
+                    applyWorkerSnapshot(SnapshotSyncMode::afterExplicitOpen);
+                }
+                if (!destroying_ && (phase_ == Phase::ready || phase_ == Phase::draining)
+                    && window_ && IsWindowVisible(window_)) {
+                    renderCurrentFrame();
+                }
+            }
+        } else {
+            if (lastPhase == Phase::locked || lastPhase == Phase::preparing
+                || decision == SessionWindowDecision::dropTopmostOnly) {
+                if (window_) {
+                    SetWindowPos(window_, HWND_NOTOPMOST, 0, 0, 0, 0,
+                                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                }
+                if (isRendererReady()) {
+                    renderer_.invalidateBackdropCapture(true);
+                }
+            }
+            if (window_ && IsWindowVisible(window_) && mode == SnapshotSyncMode::normal) {
+                renderCurrentFrame();
+            }
+        }
+        syncVeil();
+    }
+
+    syncAnimationTimer();
+    if (lastPhase != phase_ || lastIssue != issue_ || lastPage != page_) {
+        uia_.notifyPhaseOrStatusChanged();
+    }
+}
+
 // --- Window Message Loop ---
 LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
     if (taskbarCreated_ && code == taskbarCreated_) {
@@ -2139,7 +2568,7 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
         WTSRegisterSessionNotification(window_, NOTIFY_FOR_THIS_SESSION);
         diagnostics_.launch(window_);
         bluetoothKeyboards_.attach(window_);
-        if (!worker_.launch(window_, settings_)) return -1;
+        if (!worker_.launch(window_, settings_, options_.testLockDuration)) return -1;
         return 0;
 
     case WM_GETOBJECT:
@@ -2151,7 +2580,7 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
         return 1;
 
     case WM_PAINT: {
-        if (destroying_ || !IsWindowVisible(window_) || rendererState_ == RendererState::initializing) {
+        if (destroying_ || suppressingRender_ || !IsWindowVisible(window_) || rendererState_ == RendererState::initializing) {
             if (rendererState_ == RendererState::initializing) {
                 reentrantPaintDuringInit_ = true;
             }
@@ -2163,14 +2592,17 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
         const bool rendererReady = ensureRendererInitialized();
         PAINTSTRUCT ps{};
         HDC dc = BeginPaint(window_, &ps);
-        if (dc && rendererReady) {
+        if (dc && rendererReady && !destroying_ && !suppressingRender_ && IsWindowVisible(window_)) {
             if (!renderer_.isUsingGdiFallback()) {
                 renderer_.paintGpuBackingZeroAlpha(dc);
                 EndPaint(window_, &ps);
                 renderCurrentFrame();
                 return 0;
             }
-            renderer_.paintFallbackGdi(dc, buildViewModel(), layout_);
+            if (renderer_.paintFallbackGdi(dc, buildViewModel(), layout_)
+                && (phase_ == Phase::ready || phase_ == Phase::draining)) {
+                ++readyFramePaintCount_;
+            }
         }
         EndPaint(window_, &ps);
         return 0;
@@ -2337,6 +2769,13 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
         break;
 
     case WM_SYSKEYDOWN:
+        if (recordingShortcut_) return 0;
+        if (w == VK_ESCAPE && phase_ == Phase::preparing) {
+            worker_.cancelSession(sessionId_, Issue::cancelled);
+            return 0;
+        }
+        break;
+
     case WM_SYSKEYUP:
     case WM_KEYUP:
     case WM_CHAR:
@@ -2350,7 +2789,7 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
         case VK_ESCAPE:
             if (phase_ == Phase::ready && page_ == AppPage::settings) closeSettingsPage();
             else if (phase_ == Phase::ready) hideToTray();
-            else if (phase_ == Phase::preparing) worker_.cancel();
+            else if (phase_ == Phase::preparing) worker_.cancelSession(sessionId_, Issue::cancelled);
             return 0;
         case VK_TAB:
             cycleFocus((GetKeyState(VK_SHIFT) & 0x8000) != 0);
@@ -2401,9 +2840,10 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
             togglePos_ += (target - togglePos_) * 0.30f;
             if (std::fabs(target - togglePos_) < 0.01f) togglePos_ = target;
 
-            if (rendererState_ != RendererState::initializing && IsWindowVisible(window_)) {
-                if (!renderCurrentFrame() && phase_ == Phase::locked) {
-                    worker_.cancelSession(sessionId_, Issue::renderFailed);
+            if (!suppressingRender_ && rendererState_ != RendererState::initializing && IsWindowVisible(window_)) {
+                const std::uint32_t animSid = sessionId_;
+                if (!renderCurrentFrame() && !destroying_ && phase_ == Phase::locked && animSid != 0 && sessionId_ == animSid) {
+                    worker_.cancelSession(animSid, Issue::renderFailed);
                 }
             }
             syncAnimationTimer();
@@ -2418,207 +2858,22 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
         if (rendererState_ != RendererState::initializing && IsWindowVisible(window_)) renderCurrentFrame();
         return 0;
 
-    case inputStateMessage: {
-        const auto snap = worker_.snapshot();
-        const auto lastPhase = phase_;
-        const auto lastIssue = issue_;
-        const auto lastPage = page_;
-        const auto lastSessionId = sessionId_;
-        const auto lastActiveTargets = activeTargets_;
-        const auto lastConfiguredShortcut = settings_.lockShortcut;
-        const auto lastActiveShortcut = activeShortcut_;
-        const bool lastShortcutAvailable = shortcutAvailable_;
-        const bool lastRecordingShortcut = recordingShortcut_;
-        const auto lastRecordingPreviewParts = recordingPreviewParts_;
-        const auto lastShortcutStatus = lastShortcutStatus_;
-        const bool shortcutEventChanged = (snap.shortcutEventSeq != lastShortcutEventSeq_);
-        const std::uint32_t lastBtSession = (lastPhase == Phase::locked && lastActiveTargets.keyboard)
-            ? lastSessionId : 0;
-
-        lastAckedCancelToken_ = snap.ackedCancelToken;
-        closeGate_.onWorkerAck(snap.ackedCancelToken);
-
-        phase_ = snap.phase;
-        settings_.lockShortcut = snap.configuredShortcut;
-        activeTargets_ = snap.sessionTargets;
-        activeShortcut_ = snap.sessionShortcut;
-        issue_ = snap.issue;
-        shortcutAvailable_ = snap.startShortcutAvailable;
-        recordingShortcut_ = snap.recordingActive;
-        recordingPreviewParts_ = recordingShortcut_
-            ? formatModifierParts(snap.recordingPreviewMods)
-            : std::vector<std::wstring>{};
-        lastShortcutStatus_ = snap.shortcutStatus;
-
-        if (shortcutEventChanged) {
-            lastShortcutEventSeq_ = snap.shortcutEventSeq;
-            switch (snap.shortcutStatus) {
-            case ShortcutUpdateStatus::applied:
-                shortcutFeedback_ = (snap.shortcutFromReset ? L"Reset to " : L"Saved ")
-                    + formatShortcut(snap.configuredShortcut) + L".";
-                shortcutFeedbackError_ = false;
-                break;
-            case ShortcutUpdateStatus::kept:
-                shortcutFeedback_ = L"Shortcut kept (" + formatShortcut(snap.configuredShortcut) + L").";
-                shortcutFeedbackError_ = false;
-                break;
-            case ShortcutUpdateStatus::inUse:
-                shortcutFeedback_ = snap.shortcutFromReset
-                    ? (L"Default shortcut (" + formatShortcut(snap.shortcutCandidate) + L") is in use by another app.")
-                    : (formatShortcut(snap.shortcutCandidate) + L" is already in use by another app.");
-                shortcutFeedbackError_ = true;
-                break;
-            case ShortcutUpdateStatus::saveFailed:
-                shortcutFeedback_ = L"Could not save shortcut preference. Previous shortcut kept.";
-                shortcutFeedbackError_ = true;
-                break;
-            case ShortcutUpdateStatus::invalid:
-                shortcutFeedback_ = validationMessage(snap.shortcutValidation);
-                shortcutFeedbackError_ = true;
-                break;
-            case ShortcutUpdateStatus::hookFailed:
-                shortcutFeedback_ = L"Windows could not start shortcut recording.";
-                shortcutFeedbackError_ = true;
-                break;
-            case ShortcutUpdateStatus::cancelled:
-                shortcutFeedback_.clear();
-                shortcutFeedbackError_ = false;
-                break;
-            case ShortcutUpdateStatus::none:
-            default:
-                break;
-            }
-        }
-
-        if (phase_ != Phase::ready) {
-            page_ = AppPage::main;
-        }
-
-        const bool secondsChanged = (snap.seconds != seconds_);
-        if (secondsChanged || lastPhase != phase_) {
-            lastSecondTick_ = GetTickCount64();
-            lastAnchorSeconds_ = snap.seconds;
-        }
-        seconds_ = snap.seconds;
-        hold_ = snap.hold;
-        sessionId_ = snap.sessionId;
-        const std::uint32_t nextBtSession = (phase_ == Phase::locked && activeTargets_.keyboard)
-            ? sessionId_ : 0;
-        bluetoothKeyboards_.setLockedSession(nextBtSession);
-        if (lastBtSession != nextBtSession) scheduleBluetoothNotice();
-
-        const bool hasLog = !diagnostics_.latestLog().empty();
-        const bool showStartupLink = autoStartStatus_.needsStartupSettingsLink();
-        const bool hasBtNotice = bluetoothKeyboards_.hasNotice();
-        bool btNoticeContentChanged = false;
-        if (phase_ == Phase::locked && activeTargets_.keyboard && hasBtNotice) {
-            const auto notice = bluetoothKeyboards_.notice();
-            btNoticeContentChanged = (notice.title != lastSyncedBtNoticeTitle_
-                                      || notice.reconnect != lastSyncedBtNoticeReconnect_);
-        } else {
-            btNoticeContentChanged = (!lastSyncedBtNoticeTitle_.empty()
-                                      || !lastSyncedBtNoticeReconnect_.empty());
-        }
-
-        const bool layoutInputsUnchanged = layoutValid_
-            && layoutPhase_ == phase_
-            && layoutTargets_ == activeTargets_
-            && layoutPage_ == page_
-            && layoutHasStartupLink_ == showStartupLink
-            && layoutHasLog_ == hasLog
-            && layoutHasBluetoothNotice_ == hasBtNotice;
-
-        const bool lockedSameSessionTickOnly =
-            lastPhase == Phase::locked
-            && phase_ == Phase::locked
-            && sessionId_ != 0
-            && sessionId_ == lastSessionId
-            && activeTargets_ == lastActiveTargets
-            && settings_.lockShortcut == lastConfiguredShortcut
-            && activeShortcut_ == lastActiveShortcut
-            && issue_ == lastIssue
-            && page_ == lastPage
-            && shortcutAvailable_ == lastShortcutAvailable
-            && recordingShortcut_ == lastRecordingShortcut
-            && recordingPreviewParts_ == lastRecordingPreviewParts
-            && !shortcutEventChanged
-            && lastShortcutStatus_ == lastShortcutStatus
-            && lastBtSession == nextBtSession
-            && layoutInputsUnchanged
-            && !btNoticeContentChanged;
-
-        if (lockedSameSessionTickOnly) {
-            if (secondsChanged) {
-                syncTimeProxy();
-            }
-        } else {
-            recomputeLayout();
-            clearStaleFocus();
-        }
-        if ((lastPhase == Phase::locked) != (phase_ == Phase::locked)) updateTray();
-
-        const bool allowedToShow = closeGate_.allowsShowFromWorker(snap.ackedCancelToken);
-        if (phase_ == Phase::preparing || phase_ == Phase::locked) {
-            if (allowedToShow) {
-                const bool isNewSessionForHud = (sessionId_ != 0 && sessionId_ != positionedSessionId_);
-                const bool needsShow = isNewSessionForHud
-                    || (lastPhase != phase_)
-                    || !isHudVisibleForPhase();
-                if (needsShow) {
-                    const HMONITOR sessionMon = isNewSessionForHud ? snap.sessionMonitor : nullptr;
-                    const bool shouldSelectMonitor = isNewSessionForHud
-                        || (sessionId_ == 0 && lastPhase == Phase::ready)
-                        || !IsWindowVisible(window_);
-                    const MonitorFollow follow = sessionMon
-                        ? MonitorFollow::always
-                        : (shouldSelectMonitor ? MonitorFollow::ifInactive : MonitorFollow::none);
-                    show(false, follow, sessionMon);
-                    if (isNewSessionForHud) {
-                        positionedSessionId_ = sessionId_;
-                    }
-                    if (isRendererReady()) renderer_.invalidateBackdropCapture();
-                } else {
-                    if (phase_ == Phase::locked && secondsChanged) {
-                        SetWindowPos(window_, HWND_TOPMOST, 0, 0, 0, 0,
-                                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-                    }
-                    syncVeil();
-                }
-                const bool rendered = isHudVisibleForPhase() && renderCurrentFrame();
-                if (!rendered) {
-                    worker_.cancelSession(sessionId_, Issue::renderFailed);
-                }
-            } else {
-                syncVeil();
-            }
-        } else {
-            if (lastPhase == Phase::locked || lastPhase == Phase::preparing) {
-                SetWindowPos(window_, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-                simulatedLossFired_ = false;
-                if (isRendererReady()) renderer_.invalidateBackdropCapture(true);
-            }
-            if (IsWindowVisible(window_)) renderCurrentFrame();
-            syncVeil();
-        }
-
-        syncAnimationTimer();
-        if (lastPhase != phase_ || lastIssue != issue_ || lastPage != page_) {
-            uia_.notifyPhaseOrStatusChanged();
-        }
+    case inputStateMessage:
+        applyWorkerSnapshot(SnapshotSyncMode::normal);
         return 0;
-    }
 
     case verifyHudForLockMessage: {
         const auto sid = static_cast<std::uint32_t>(w);
         const auto verifySeq = static_cast<std::uint32_t>(l);
-        if (destroying_ || phase_ != Phase::preparing || sid == 0 || sid != sessionId_ || verifySeq == 0
+        if (destroying_ || suppressingRender_ || phase_ != Phase::preparing || sid == 0 || sid != sessionId_ || verifySeq == 0
             || !closeGate_.allowsShowFromWorker(lastAckedCancelToken_)) {
             return 0;
         }
         const bool rendered = isHudVisibleForPhase() && renderCurrentFrame();
         if (rendered) {
             worker_.confirmHudRendered(sid, verifySeq);
-        } else {
+        } else if (!destroying_ && phase_ == Phase::preparing && sid == sessionId_
+                   && closeGate_.allowsShowFromWorker(lastAckedCancelToken_)) {
             worker_.cancelSession(sid, Issue::renderFailed);
         }
         return 0;
@@ -2657,8 +2912,23 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
         case queryBackdropPixelDiscardCount: return static_cast<LRESULT>(renderer_.backdropPixelDiscardCount());
         case queryPresentedFrameClearCount: return static_cast<LRESULT>(renderer_.presentedFrameClearCount());
         case queryHasPresentedFrame: return (isRendererReady() && renderer_.hasPresentedFrame()) ? 1 : 0;
+        case queryReadyFramePaintCount: return static_cast<LRESULT>(readyFramePaintCount_);
+        case queryWindowHasCapture: return (window_ && GetCapture() == window_) ? 1 : 0;
+        case querySessionId: return static_cast<LRESULT>(sessionId_);
         default: return 0;
         }
+
+    case testCancelSessionMessage:
+        if (!options_.testHooks) return 0;
+        worker_.cancelSession(static_cast<std::uint32_t>(w), static_cast<Issue>(l));
+        return 0;
+
+    case testStallUiMessage: {
+        if (!options_.testHooks) return 0;
+        const DWORD ms = std::min<DWORD>(kMaxTestUiStallMs, static_cast<DWORD>(w));
+        Sleep(ms);
+        return 0;
+    }
 
     case WM_INPUT:
         diagnostics_.rawInput(reinterpret_cast<HRAWINPUT>(l));
@@ -2688,14 +2958,17 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
         const TrayCommandPayload payload = pendingTrayCommands_.front();
         pendingTrayCommands_.pop_front();
         if (!destroying_) {
-            handleCommand(payload.command, payload.monitor);
+            handleCommand(payload.command, payload.monitor, payload.sessionId);
         }
         return 0;
     }
 
-    case WM_COMMAND:
-        if (handleCommand(LOWORD(w), nullptr)) return 0;
+    case WM_COMMAND: {
+        const UINT cmdId = LOWORD(w);
+        const std::uint32_t targetSid = (cmdId == trayEnd) ? static_cast<std::uint32_t>(l) : 0u;
+        if (handleCommand(cmdId, nullptr, targetSid)) return 0;
         break;
+    }
 
     case trayMessage:
         if (l == WM_LBUTTONUP) {

@@ -44,6 +44,8 @@ inline constexpr unsigned leftShift      = 0xA0u, rightShift   = 0xA1u;
 inline constexpr unsigned leftControl    = 0xA2u, rightControl = 0xA3u;
 inline constexpr unsigned leftAlt        = 0xA4u, rightAlt     = 0xA5u;
 inline constexpr auto holdTime = 2s;
+inline constexpr std::chrono::milliseconds kMinTestLockDuration{200};
+inline constexpr std::chrono::milliseconds kMaxTestLockDuration{600000};
 
 struct LockTargets {
     bool keyboard = true;
@@ -151,12 +153,155 @@ struct CloseGate {
     }
 };
 
+enum class SessionEndWindowAction { dismissToTray, showNoticeWindow, keepHidden };
+
+[[nodiscard]] constexpr SessionEndWindowAction sessionEndWindowAction(Issue issue) noexcept {
+    switch (issue) {
+    case Issue::timedOut:
+    case Issue::shortcutUnlock:
+    case Issue::cancelled:
+    case Issue::sessionChanged:
+    case Issue::powerChanged:
+    case Issue::applicationExit:
+        return SessionEndWindowAction::dismissToTray;
+    case Issue::releaseInput:
+    case Issue::keyboardHook:
+    case Issue::mouseHook:
+    case Issue::cursor:
+    case Issue::displayChanged:
+    case Issue::renderFailed:
+        return SessionEndWindowAction::showNoticeWindow;
+    case Issue::desktopUnavailable:
+    case Issue::none:
+    case Issue::shortcutUnavailable:
+    default:
+        return SessionEndWindowAction::keepHidden;
+    }
+}
+
+[[nodiscard]] constexpr bool shouldAcceptSessionCancel(Phase phase,
+                                                       std::uint32_t activeSessionId,
+                                                       std::uint32_t requestedSessionId) noexcept {
+    return requestedSessionId != 0
+        && requestedSessionId == activeSessionId
+        && (phase == Phase::preparing || phase == Phase::locked);
+}
+
+enum class SnapshotSyncMode { normal, beforeExplicitOpen, afterExplicitOpen };
+enum class SessionWindowDecision { none, dismissToTray, stripHudWithoutHide, showNoticeWindow, dropTopmostOnly };
+
+struct SessionWindowSnapshot {
+    Phase phase = Phase::ready;
+    Issue issue = Issue::none;
+    std::uint32_t sessionId = 0;
+    std::uint32_t sessionStartCancelToken = 0;
+    std::uint32_t ackedCancelToken = 0;
+};
+
+struct SessionWindowTracker {
+    std::uint32_t activeHudSessionId = 0;
+    std::uint32_t lastHandledSessionEndId = 0;
+    std::uint32_t lastObservedSessionId = 0;
+    std::uint64_t explicitOpenSeq = 0;
+    std::uint32_t explicitOpenSessionFloor = 0;
+    bool userOpenedWindow = false;
+
+    std::uint64_t onExplicitOpenReadyOrDraining(std::uint32_t currentSessionId) noexcept {
+        ++explicitOpenSeq;
+        userOpenedWindow = true;
+        explicitOpenSessionFloor = currentSessionId;
+        return explicitOpenSeq;
+    }
+
+    void onExplicitClose() noexcept {
+        userOpenedWindow = false;
+    }
+
+    [[nodiscard]] SessionWindowDecision onSnapshot(const SessionWindowSnapshot& snap,
+                                                   const CloseGate& closeGate,
+                                                   SnapshotSyncMode mode) noexcept {
+        if (snap.phase == Phase::preparing || snap.phase == Phase::locked) {
+            if (snap.sessionId != 0) {
+                activeHudSessionId = snap.sessionId;
+                lastObservedSessionId = snap.sessionId;
+                if (snap.sessionId > explicitOpenSessionFloor) {
+                    userOpenedWindow = false;
+                }
+            }
+            return SessionWindowDecision::none;
+        }
+
+        const bool ended = snap.sessionId != 0
+            && snap.sessionId != lastHandledSessionEndId
+            && (activeHudSessionId == snap.sessionId || snap.sessionId != lastObservedSessionId);
+        if (snap.sessionId != 0) {
+            lastObservedSessionId = snap.sessionId;
+        }
+        if (!ended) {
+            return SessionWindowDecision::none;
+        }
+
+        lastHandledSessionEndId = snap.sessionId;
+        if (activeHudSessionId == snap.sessionId) {
+            activeHudSessionId = 0;
+        }
+
+        switch (sessionEndWindowAction(snap.issue)) {
+        case SessionEndWindowAction::dismissToTray:
+            if (mode == SnapshotSyncMode::beforeExplicitOpen
+                || (userOpenedWindow && snap.sessionId <= explicitOpenSessionFloor)) {
+                return SessionWindowDecision::stripHudWithoutHide;
+            }
+            userOpenedWindow = false;
+            return SessionWindowDecision::dismissToTray;
+
+        case SessionEndWindowAction::showNoticeWindow:
+            if (!closeGate.allowsShowFromWorker(snap.ackedCancelToken)
+                || snap.sessionStartCancelToken < closeGate.cancelTokenSeq) {
+                return SessionWindowDecision::none;
+            }
+            userOpenedWindow = false;
+            return SessionWindowDecision::showNoticeWindow;
+
+        case SessionEndWindowAction::keepHidden:
+        default:
+            return SessionWindowDecision::dropTopmostOnly;
+        }
+    }
+
+    [[nodiscard]] bool canRevealInteractive(std::uint64_t entryOpenSeq,
+                                            std::uint32_t entryCloseSeq,
+                                            const CloseGate& closeGate,
+                                            Phase currentPhase) const noexcept {
+        return userOpenedWindow
+            && explicitOpenSeq == entryOpenSeq
+            && closeGate.cancelTokenSeq == entryCloseSeq
+            && (currentPhase == Phase::ready || currentPhase == Phase::draining)
+            && activeHudSessionId == 0;
+    }
+
+    [[nodiscard]] bool canRevealHud(std::uint32_t expectedSessionId,
+                                    std::uint32_t entryCloseSeq,
+                                    const CloseGate& closeGate,
+                                    std::uint32_t lastAckedCancelToken,
+                                    Phase currentPhase,
+                                    std::uint32_t currentSessionId) const noexcept {
+        return closeGate.cancelTokenSeq == entryCloseSeq
+            && closeGate.allowsShowFromWorker(lastAckedCancelToken)
+            && (currentPhase == Phase::preparing || currentPhase == Phase::locked)
+            && (expectedSessionId == 0 || currentSessionId == expectedSessionId);
+    }
+};
+
 class Timeline {
 public:
-    Timeline(LockTargets targets, Shortcut shortcut, Clock::time_point now)
+    Timeline(LockTargets targets, Shortcut shortcut, Clock::time_point now,
+             std::optional<std::chrono::milliseconds> durationOverride = std::nullopt)
         : targets_(targets),
           shortcut_(shortcut.isValid() ? shortcut : Shortcut::defaultLock()),
-          deadline_(now + timeLimit(targets)) {}
+          deadline_(now + ((durationOverride && *durationOverride > std::chrono::milliseconds::zero())
+                           ? *durationOverride
+                           : std::chrono::duration_cast<std::chrono::milliseconds>(timeLimit(targets)))) {}
 
     // Returns true if this key event should be suppressed (swallowed) by the hook.
     bool key(unsigned vk, bool down, Clock::time_point now) {

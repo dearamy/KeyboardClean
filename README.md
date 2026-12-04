@@ -121,10 +121,10 @@ Use **Quit KeyboardClean** from the menu bar icon to exit. Sleep, screen lock, a
 
 ## Windows
 
-Open `KeyboardClean.exe` from the desktop you want to clean. KeyboardClean shows a frameless optical liquid-glass overlay with a **Start Cleaning** button and a liquid-filled countdown sphere while locked.
+Open `KeyboardClean.exe` from the desktop you want to clean. On Windows 11, KeyboardClean renders a frosted macOS-aligned Liquid Glass overlay with a **Start Cleaning** button and a liquid-filled countdown sphere while locked, automatically following your active monitor and virtual desktop.
 
-- **Lock & Unlock**: Click **Start Cleaning** or press and release **`Ctrl+Alt+Shift+K`** to start immediately; hold the same shortcut for **2 seconds** to unlock early.
-- **System Tray**: Closing the window hides KeyboardClean to the system tray so your global shortcut stays ready. Click the tray icon anytime or use **Exit** in the tray menu to quit.
+- **Lock & Unlock**: Click **Start Cleaning** or press and release **`Ctrl+Alt+Shift+K`** to start immediately; hold the same shortcut for **2 seconds** to unlock early (or press **Esc** while preparing).
+- **System Tray & Auto-Hide**: Closing the window hides KeyboardClean to the system tray so your global shortcut stays ready. When a cleaning session ends normally (timeout, 2-second shortcut hold, **End Cleaning**, **Esc** during preparation, or Windows session/power lock), the overlay automatically returns to the system tray; if an interruption or permission/display error occurs, a non-topmost notice window stays visible. Click the tray icon anytime to reopen, or use **Exit** in the tray menu to quit.
 - **Settings** (gear icon, clicking the lock summary card, or **Settings…** in the tray menu):
   - **What to Lock**: Toggle **Keyboard** and **Mouse & Trackpad** independently (`60s` auto-unlock with pointer locked; `10m` keyboard-only with non-focus-stealing **End Cleaning**; pointer-only freezes the cursor without dimming the screen).
   - **Lock & Unlock Shortcut**: Click **Change** to record **Ctrl** + another modifier + a letter, number, or Space, or **Reset** to restore `Ctrl+Alt+Shift+K`.
