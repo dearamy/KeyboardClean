@@ -27,6 +27,7 @@ inline constexpr UINT trayMessage = WM_APP + 2;
 inline constexpr UINT queryTestStateMessage = WM_APP + 5;
 inline constexpr UINT testCancelSessionMessage = WM_APP + 8;
 inline constexpr UINT testStallUiMessage = WM_APP + 9;
+inline constexpr UINT testEnqueueTrayCommandMessage = WM_APP + 10;
 
 enum TestStateQuery : WPARAM {
     queryPendingCancelToken = 1,

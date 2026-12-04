@@ -1014,9 +1014,9 @@ void testRenderedShaderCtaContrast() {
                 data.slabRect[2] = layout.slabRect.right;
                 data.slabRect[3] = layout.slabRect.bottom;
                 data.slabParams[0] = layout.slabRadius;
-                data.slabParams[1] = layout.slabThickness;
-                data.slabParams[2] = 0.0f; // Light mode over pure white!
-                data.slabParams[3] = 1.0f; // Real backdrop active!
+                data.slabParams[1] = 0.0f; // Light mode over pure white!
+                data.slabParams[2] = 1.0f; // Real backdrop active!
+                data.slabParams[3] = 0.0f;
                 data.ctaRect[0] = layout.primaryActionRect.left;
                 data.ctaRect[1] = layout.primaryActionRect.top;
                 data.ctaRect[2] = layout.primaryActionRect.right;
@@ -1286,14 +1286,15 @@ void testRenderedShaderOrbAndFrostedBlur() {
                         cb.slabRect[1] = layoutLocked.slabRect.top;
                         cb.slabRect[2] = layoutLocked.slabRect.right;
                         cb.slabRect[3] = layoutLocked.slabRect.bottom;
+                        const OrbRingMetrics orbRing = computeOrbRingMetrics(layoutLocked.dialOuterRadius, layoutLocked.micro);
                         cb.slabParams[0] = layoutLocked.slabRadius;
-                        cb.slabParams[1] = layoutLocked.slabThickness;
-                        cb.slabParams[2] = isDark ? 1.0f : 0.0f;
-                        cb.slabParams[3] = hasBackdropTex ? 1.0f : 0.0f;
+                        cb.slabParams[1] = isDark ? 1.0f : 0.0f;
+                        cb.slabParams[2] = hasBackdropTex ? 1.0f : 0.0f;
+                        cb.slabParams[3] = 0.0f;
                         cb.orbGeom[0] = layoutLocked.dialCenterX;
                         cb.orbGeom[1] = layoutLocked.dialCenterY;
                         cb.orbGeom[2] = layoutLocked.dialOuterRadius;
-                        cb.orbGeom[3] = layoutLocked.dialInnerRadius;
+                        cb.orbGeom[3] = orbRing.strokeWidth;
                         cb.orbState[0] = 0.0f; // locked (isPreparing = 0)
                         cb.orbState[1] = orbCase.remainingQ;
                         cb.orbState[2] = orbCase.urgencyMix;
@@ -1364,9 +1365,9 @@ void testRenderedShaderOrbAndFrostedBlur() {
         slabCb.slabRect[2] = layoutReady.slabRect.right;
         slabCb.slabRect[3] = layoutReady.slabRect.bottom;
         slabCb.slabParams[0] = layoutReady.slabRadius;
-        slabCb.slabParams[1] = layoutReady.slabThickness;
-        slabCb.slabParams[2] = 1.0f; // Dark mode
-        slabCb.slabParams[3] = 1.0f;
+        slabCb.slabParams[1] = 1.0f; // Dark mode
+        slabCb.slabParams[2] = 1.0f; // Real backdrop active
+        slabCb.slabParams[3] = 0.0f;
 
         const auto checkBanding = [&](ID3D11ShaderResourceView* srv, const char* errMsg) {
             std::vector<std::uint8_t> frame;
@@ -1861,7 +1862,7 @@ void testProductionTextFitAndHighContrast() {
             }
         }
 
-        // 3. High Contrast palette exact Win32 system color verification (both light & dark flags)
+        // 3. High Contrast palette exact Win32 system color surface/foreground pairing verification
         const auto colorEq = [](ColorRgba a, ColorRgba b) {
             return std::fabs(a.r - b.r) < 1e-5f && std::fabs(a.g - b.g) < 1e-5f
                 && std::fabs(a.b - b.b) < 1e-5f && std::fabs(a.a - b.a) < 1e-5f
@@ -1869,19 +1870,65 @@ void testProductionTextFitAndHighContrast() {
         };
         const auto sysWin = ColorRgba::fromColorRef(GetSysColor(COLOR_WINDOW));
         const auto sysWinText = ColorRgba::fromColorRef(GetSysColor(COLOR_WINDOWTEXT));
+        const auto sysBtnFace = ColorRgba::fromColorRef(GetSysColor(COLOR_BTNFACE));
+        const auto sysBtnText = ColorRgba::fromColorRef(GetSysColor(COLOR_BTNTEXT));
         const auto sysHighlight = ColorRgba::fromColorRef(GetSysColor(COLOR_HIGHLIGHT));
         const auto sysHighlightText = ColorRgba::fromColorRef(GetSysColor(COLOR_HIGHLIGHTTEXT));
         for (bool darkFlag : {false, true}) {
             const auto hc = GlassPalette::make(darkFlag, false, true);
             expect(hc.highContrast && !hc.transparent, "High Contrast palette flags mismatch");
+
+            // Window / Orb surface (COLOR_WINDOW) <-> textPrimary / textSecondary (COLOR_WINDOWTEXT)
+            expect(colorEq(hc.slabWashMid, sysWin), "HC slabWashMid must equal COLOR_WINDOW");
             expect(colorEq(hc.sphereCavity, sysWin), "HC sphereCavity must equal COLOR_WINDOW");
             expect(colorEq(hc.textPrimary, sysWinText), "HC textPrimary must equal COLOR_WINDOWTEXT");
             expect(colorEq(hc.textSecondary, sysWinText), "HC textSecondary must equal COLOR_WINDOWTEXT");
+
+            // Settings card / idle control / idle keycap surface (COLOR_BTNFACE) <-> COLOR_BTNTEXT
+            expect(colorEq(hc.controlFill, sysBtnFace), "HC controlFill must equal COLOR_BTNFACE");
+            expect(colorEq(hc.controlHoverFill, sysBtnFace), "HC controlHoverFill must equal COLOR_BTNFACE");
+            expect(colorEq(hc.modeIdleFill, sysBtnFace), "HC modeIdleFill must equal COLOR_BTNFACE");
+            expect(colorEq(hc.textOnControl, sysBtnText), "HC textOnControl must equal COLOR_BTNTEXT");
+            expect(colorEq(hc.textSecondaryOnControl, sysBtnText),
+                   "HC textSecondaryOnControl must equal COLOR_BTNTEXT");
+            expect(colorEq(controlForegroundColor(hc, false), sysBtnText),
+                   "HC controlForegroundColor(primary) must equal COLOR_BTNTEXT");
+            expect(colorEq(controlForegroundColor(hc, true), sysBtnText),
+                   "HC controlForegroundColor(secondary) must equal COLOR_BTNTEXT");
+            expect(colorEq(keycapForegroundColor(hc, false), sysBtnText),
+                   "HC idle keycapForegroundColor must equal COLOR_BTNTEXT");
+
+            // Selected summary / CTA / glowing held keycap surface (COLOR_HIGHLIGHT) <-> COLOR_HIGHLIGHTTEXT
+            expect(colorEq(hc.modeSelectedFill, sysHighlight), "HC modeSelectedFill must equal COLOR_HIGHLIGHT");
+            expect(colorEq(hc.modeHoverFill, sysHighlight), "HC modeHoverFill must equal COLOR_HIGHLIGHT");
+            expect(colorEq(hc.ctaGlassFill, sysHighlight), "HC ctaGlassFill must equal COLOR_HIGHLIGHT");
+            expect(colorEq(hc.ctaGlassHoverFill, sysHighlight), "HC ctaGlassHoverFill must equal COLOR_HIGHLIGHT");
+            expect(colorEq(selectedCardForegroundColor(hc, false), sysHighlightText),
+                   "HC selectedCardForegroundColor(primary) must equal COLOR_HIGHLIGHTTEXT");
+            expect(colorEq(selectedCardForegroundColor(hc, true), sysHighlightText),
+                   "HC selectedCardForegroundColor(secondary) must equal COLOR_HIGHLIGHTTEXT");
+            expect(colorEq(keycapForegroundColor(hc, true), sysHighlightText),
+                   "HC glowing keycapForegroundColor must equal COLOR_HIGHLIGHTTEXT");
+            expect(colorEq(hc.textOnAccent, sysHighlightText), "HC textOnAccent must equal COLOR_HIGHLIGHTTEXT");
+
+            // Progress arc and hold bar accents
             expect(colorEq(hc.progressArcNormal, sysHighlight), "HC progressArcNormal must equal COLOR_HIGHLIGHT");
             expect(colorEq(hc.progressArcUrgent, sysHighlight), "HC progressArcUrgent must equal COLOR_HIGHLIGHT");
             expect(colorEq(hc.holdStart, sysHighlight), "HC holdStart must equal COLOR_HIGHLIGHT");
             expect(colorEq(hc.holdEnd, sysHighlight), "HC holdEnd must equal COLOR_HIGHLIGHT");
-            expect(colorEq(hc.textOnAccent, sysHighlightText), "HC textOnAccent must equal COLOR_HIGHLIGHTTEXT");
+
+            // Non-High-Contrast pairing invariants (control/keycap/selected card map to primary/secondary)
+            const auto normal = GlassPalette::make(darkFlag, true, false);
+            expect(colorEq(controlForegroundColor(normal, false), normal.textPrimary),
+                   "Non-HC controlForegroundColor(primary) must match textPrimary");
+            expect(colorEq(controlForegroundColor(normal, true), normal.textSecondary),
+                   "Non-HC controlForegroundColor(secondary) must match textSecondary");
+            expect(colorEq(keycapForegroundColor(normal, false), normal.textPrimary)
+                   && colorEq(keycapForegroundColor(normal, true), normal.textPrimary),
+                   "Non-HC keycapForegroundColor must match textPrimary");
+            expect(colorEq(selectedCardForegroundColor(normal, false), normal.textPrimary)
+                   && colorEq(selectedCardForegroundColor(normal, true), normal.textSecondary),
+                   "Non-HC selectedCardForegroundColor must match textPrimary/textSecondary");
         }
     } catch (...) {
         cleanup();

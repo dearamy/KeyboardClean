@@ -116,7 +116,7 @@ public:
 
     void invalidateBackdropCapture(bool dropExisting = false);
     void invalidateWindowBackdrop();
-    void clearPresentedFrame();
+    [[nodiscard]] bool clearPresentedFrame();
     void setBackdropFrameNotificationMessage(UINT msg) { backdropFrameMsg_ = msg; }
     void setBackdropCaptureActive(bool active);
     bool setExternalBackdropTexture(ID3D11Texture2D* tex, int originX, int originY, int texW, int texH);
@@ -147,7 +147,7 @@ private:
     void resetWinRtCompTree();
     bool createLegacyDCompTree(IDXGIDevice* dxgiDevice);
     void rebuildWinRtOpticsBrushes(const GlassLayout& layout);
-    void updateWinRtBackdropGeometry(const GlassViewModel& vm, const GlassLayout& layout, bool showBlur);
+    [[nodiscard]] bool updateWinRtBackdropGeometry(const GlassViewModel& vm, const GlassLayout& layout, bool showBlur);
     bool createSwapChainTarget();
     bool createLiquidShaderPipeline();
     [[nodiscard]] bool isLiquidShaderReady() const;
@@ -166,7 +166,7 @@ private:
     bool renderGpuFrame(const GlassViewModel& vm, const GlassLayout& layout);
 
     void drawCrystalSlab(const GlassLayout& layout, const GlassPalette& p);
-    void drawThickGlassPanel(const DipRect& baseRect, float radius, float bevelWidth,
+    void drawThickGlassPanel(const DipRect& baseRect, float radius,
                              bool hovered, bool pressed, bool accentGlow, const GlassPalette& p);
     void drawMiniAppKeycapEmblem(const DipRect& r, bool locked, const GlassPalette& p);
     void drawOpticalText(const wchar_t* str, IDWriteTextFormat* fmt, const DipRect& rect,
@@ -174,10 +174,10 @@ private:
     void drawFittedSingleLineText(std::wstring_view text, const DipRect& rect, float startFontDip,
                                   DWRITE_FONT_WEIGHT weight, ID2D1Brush* fg, const GlassPalette& p);
     void drawLockSummaryCard(const GlassViewModel& vm, const GlassLayout& layout, const GlassPalette& p,
-                             ID2D1Brush* textPrimaryB, ID2D1Brush* textSecondaryB, ID2D1Brush* textOnAccentB);
+                             ID2D1Brush* cardPrimaryB, ID2D1Brush* cardSecondaryB, ID2D1Brush* controlTextB);
     void drawSettingsView(const GlassViewModel& vm, const GlassLayout& layout, const GlassPalette& p,
-                          ID2D1Brush* textPrimaryB, ID2D1Brush* textSecondaryB, ID2D1Brush* textMutedB,
-                          ID2D1Brush* warnB);
+                          ID2D1Brush* controlPrimaryB, ID2D1Brush* controlSecondaryB, ID2D1Brush* textMutedB,
+                          ID2D1Brush* selectedPrimaryB, ID2D1Brush* warnB);
     void drawCrystalSwitch(const DipRect& swR, bool on, bool indeterminate, float pos, bool hovered,
                            bool focused, const GlassPalette& p);
     void drawTranslucentButton(const DipRect& baseRect, float radius, bool enabled, bool hovered, bool pressed,

@@ -96,6 +96,7 @@ constexpr float kHoldLabelMicroFontDip = 10.5f;
 constexpr float kLockedFooterNominalFontDip = 11.5f;
 constexpr float kLockedFooterMicroFontDip = 9.5f;
 constexpr float kCountdownCacheToleranceDip = 0.25f;
+constexpr float kPreparingCircleShrinkFactor = 0.90f;
 
 D2D1_COLOR_F toD2D(const ColorRgba& c) {
     return D2D1::ColorF(c.r, c.g, c.b, c.a);
@@ -291,6 +292,18 @@ ComPtr<WUC::ICompositionBrush> createVibrantHostBackdropBrush(
         effBrush->QueryInterface(IID_PPV_ARGS(out.put()));
     }
     return out;
+}
+
+float computeMiniKeycapWidths(const std::vector<std::wstring>& keys, std::vector<float>& outWidths) {
+    outWidths.resize(keys.size());
+    float totalW = 0.0f;
+    for (std::size_t i = 0; i < keys.size(); ++i) {
+        const float w = std::max(kMiniKeycapMinWidthDip,
+                                 static_cast<float>(keys[i].size()) * kMiniKeycapCharWidthDip + kMiniKeycapPadDip);
+        outWidths[i] = w;
+        totalW += w + (i > 0 ? kMiniKeycapGapDip : 0.0f);
+    }
+    return totalW;
 }
 
 } // namespace
@@ -707,8 +720,9 @@ bool GlassRenderer::createLegacyDCompTree(IDXGIDevice* dxgiDevice) {
     return true;
 }
 
-void GlassRenderer::updateWinRtBackdropGeometry(const GlassViewModel& /*vm*/, const GlassLayout& layout, bool showBlur) {
-    if (!useWinRtComp_ || !backdropGroup_ || !backdropVisual_ || !backdropGeom_ || !surfaceVisual_ || !rootContainer_) return;
+bool GlassRenderer::updateWinRtBackdropGeometry(const GlassViewModel& /*vm*/, const GlassLayout& layout, bool showBlur) {
+    if (!useWinRtComp_) return true;
+    if (!backdropGroup_ || !backdropVisual_ || !backdropGeom_ || !surfaceVisual_ || !rootContainer_) return false;
 
     const float scale = static_cast<float>(dpi_) / 96.0f;
     const float wPx = static_cast<float>(widthPx_);
@@ -718,27 +732,34 @@ void GlassRenderer::updateWinRtBackdropGeometry(const GlassViewModel& /*vm*/, co
         rebuildWinRtOpticsBrushes(layout);
     }
 
-    const auto setVisSize = [&](IUnknown* unk) {
-        if (!unk) return;
+    const auto setVisSize = [&](IUnknown* unk) -> bool {
+        if (!unk) return false;
         ComPtr<WUC::IVisual> v;
-        if (SUCCEEDED(unk->QueryInterface(IID_PPV_ARGS(v.put()))) && v) v->put_Size({wPx, hPx});
+        return SUCCEEDED(unk->QueryInterface(IID_PPV_ARGS(v.put()))) && v
+            && SUCCEEDED(v->put_Size({wPx, hPx}));
     };
-    setVisSize(rootContainer_.get());
-    setVisSize(backdropGroup_.get());
-    setVisSize(surfaceVisual_.get());
-    setVisSize(backdropVisual_.get());
+    if (!setVisSize(rootContainer_.get())
+        || !setVisSize(backdropGroup_.get())
+        || !setVisSize(surfaceVisual_.get())
+        || !setVisSize(backdropVisual_.get())) {
+        return false;
+    }
 
     ComPtr<WUC::IVisual> bgGroupVis;
-    if (SUCCEEDED(backdropGroup_->QueryInterface(IID_PPV_ARGS(bgGroupVis.put()))) && bgGroupVis) {
-        bgGroupVis->put_Opacity(showBlur ? 1.0f : 0.0f);
+    if (FAILED(backdropGroup_->QueryInterface(IID_PPV_ARGS(bgGroupVis.put()))) || !bgGroupVis
+        || FAILED(bgGroupVis->put_Opacity(showBlur ? 1.0f : 0.0f))) {
+        return false;
     }
 
     // Clip single uniform frosted HostBackdropBrush directly to the full slabRect (zero bevel inset)
     const float rr = std::max(2.0f, layout.slabRadius);
-    backdropGeom_->put_Offset({layout.slabRect.left * scale, layout.slabRect.top * scale});
-    backdropGeom_->put_Size({std::max(1.0f, layout.slabRect.width()) * scale,
-                             std::max(1.0f, layout.slabRect.height()) * scale});
-    backdropGeom_->put_CornerRadius({rr * scale, rr * scale});
+    if (FAILED(backdropGeom_->put_Offset({layout.slabRect.left * scale, layout.slabRect.top * scale}))
+        || FAILED(backdropGeom_->put_Size({std::max(1.0f, layout.slabRect.width()) * scale,
+                                           std::max(1.0f, layout.slabRect.height()) * scale}))
+        || FAILED(backdropGeom_->put_CornerRadius({rr * scale, rr * scale}))) {
+        return false;
+    }
+    return true;
 }
 
 bool GlassRenderer::createGpuPipeline() {
@@ -843,39 +864,63 @@ void GlassRenderer::invalidateWindowBackdrop() {
     backdropApplied_ = false;
 }
 
-void GlassRenderer::clearPresentedFrame() {
+bool GlassRenderer::clearPresentedFrame() {
     setBackdropCaptureActive(false);
     invalidateBackdropCapture(true);
     invalidateWindowBackdrop();
 
-    if (!useGdiFallback_ && d3dContext_ && backBufferRTV_ && swapChain_) {
-        d3dContext_->ClearRenderTargetView(backBufferRTV_.get(), kTransparentClearColor);
-        swapChain_->Present(0, 0);
-
-        if (useWinRtComp_) {
-            const auto hideVisual = [](IUnknown* unk) {
-                if (!unk) return;
-                ComPtr<WUC::IVisual> vis;
-                if (SUCCEEDED(unk->QueryInterface(IID_PPV_ARGS(vis.put()))) && vis) {
-                    vis->put_Opacity(0.0f);
-                }
-            };
-            hideVisual(backdropGroup_.get());
-            hideVisual(surfaceVisual_.get());
-            surfaceVisualHidden_ = true;
-        } else if (dcompVisual_ && dcompDevice_) {
-            dcompVisual_->SetContent(nullptr);
-            BOOL valid = FALSE;
-            if (SUCCEEDED(dcompDevice_->CheckDeviceState(&valid)) && valid) {
-                dcompDevice_->Commit();
-                dcompDevice_->WaitForCommitCompletion();
+    bool retired = true;
+    if (!useGdiFallback_) {
+        if (!d3dContext_ || !backBufferRTV_ || !swapChain_) {
+            retired = false;
+        } else {
+            d3dContext_->ClearRenderTargetView(backBufferRTV_.get(), kTransparentClearColor);
+            if (FAILED(swapChain_->Present(0, 0))) {
+                retired = false;
             }
-            dcompContentAttached_ = false;
+
+            if (retired && useWinRtComp_) {
+                const auto hideVisual = [](IUnknown* unk) -> bool {
+                    if (!unk) return false;
+                    ComPtr<WUC::IVisual> vis;
+                    return SUCCEEDED(unk->QueryInterface(IID_PPV_ARGS(vis.put()))) && vis
+                        && SUCCEEDED(vis->put_Opacity(0.0f));
+                };
+                const bool hidBackdrop = hideVisual(backdropGroup_.get());
+                const bool hidSurface = hideVisual(surfaceVisual_.get());
+                if (!hidBackdrop || !hidSurface || FAILED(DwmFlush())) {
+                    retired = false;
+                } else {
+                    surfaceVisualHidden_ = true;
+                }
+            } else if (retired && dcompVisual_ && dcompDevice_) {
+                BOOL valid = FALSE;
+                if (SUCCEEDED(dcompVisual_->SetContent(nullptr))
+                    && SUCCEEDED(dcompDevice_->CheckDeviceState(&valid)) && valid
+                    && SUCCEEDED(dcompDevice_->Commit())
+                    && SUCCEEDED(dcompDevice_->WaitForCommitCompletion())) {
+                    dcompContentAttached_ = false;
+                } else {
+                    retired = false;
+                }
+            } else if (retired) {
+                retired = false;
+            }
+        }
+
+        if (!retired && !forceGdiAfterLoss_) {
+            if (createGpuPipeline()) {
+                retired = true;
+            }
         }
     }
 
+    if (!retired) {
+        return false;
+    }
     hasPresentedFrame_ = false;
     ++presentedFrameClearCount_;
+    return true;
 }
 
 void GlassRenderer::setBackdropCaptureActive(bool active) {
@@ -1658,9 +1703,9 @@ bool GlassRenderer::renderLiquidGlassPass(const GlassViewModel& vm, const GlassL
     cb.slabRect[2] = layout.slabRect.right;
     cb.slabRect[3] = layout.slabRect.bottom;
     cb.slabParams[0] = layout.slabRadius;
-    cb.slabParams[1] = layout.slabThickness;
-    cb.slabParams[2] = vm.isDark ? 1.0f : 0.0f;
-    cb.slabParams[3] = (bgSrv && bgW > 0 && bgH > 0) ? 1.0f : 0.0f;
+    cb.slabParams[1] = vm.isDark ? 1.0f : 0.0f;
+    cb.slabParams[2] = (bgSrv && bgW > 0 && bgH > 0) ? 1.0f : 0.0f;
+    cb.slabParams[3] = 0.0f;
 
     const bool isLocked = (vm.phase == Phase::locked);
     const bool isPreparing = (vm.phase == Phase::preparing);
@@ -1669,10 +1714,11 @@ bool GlassRenderer::renderLiquidGlassPass(const GlassViewModel& vm, const GlassL
 
     if (isLocked || isPreparing) {
         const float q = isLocked ? std::clamp(vm.remainingRatio, 0.0f, 1.0f) : 1.0f;
+        const OrbRingMetrics ring = computeOrbRingMetrics(layout.dialOuterRadius, layout.micro);
         cb.orbGeom[0] = layout.dialCenterX;
         cb.orbGeom[1] = layout.dialCenterY;
         cb.orbGeom[2] = layout.dialOuterRadius;
-        cb.orbGeom[3] = layout.dialInnerRadius;
+        cb.orbGeom[3] = ring.strokeWidth;
         cb.orbState[0] = isPreparing ? 1.0f : 0.0f;
         cb.orbState[1] = q;
         cb.orbState[2] = vm.urgencyMix;
@@ -2247,7 +2293,7 @@ void GlassRenderer::drawCrystalSlab(const GlassLayout& layout, const GlassPalett
     }
 }
 
-void GlassRenderer::drawThickGlassPanel(const DipRect& baseRect, float radius, float /*bevelWidth*/,
+void GlassRenderer::drawThickGlassPanel(const DipRect& baseRect, float radius,
                                         bool hovered, bool pressed, bool accentGlow, const GlassPalette& p) {
     if (baseRect.empty() || !d2dContext_) return;
     const float travel = pressed ? 0.8f : 0.0f;
@@ -2451,10 +2497,15 @@ void GlassRenderer::drawCrystalSwitch(const DipRect& swR, bool on, bool indeterm
     const float clampedPos = std::clamp(pos, 0.0f, 1.0f);
     const float knobCx = swR.left + knobPad + knobR + travel * clampedPos;
     const float knobCy = swR.centerY();
-    if (p.highContrast || indeterminate) {
+    if (p.highContrast) {
         ComPtr<ID2D1SolidColorBrush> kb;
-        const ColorRgba kc = indeterminate ? p.warningAccent : p.textPrimary;
+        const ColorRgba kc = on ? p.textOnAccent : controlForegroundColor(p);
         if (SUCCEEDED(d2dContext_->CreateSolidColorBrush(toD2D(kc), kb.put()))) {
+            d2dContext_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(knobCx, knobCy), knobR, knobR), kb.get());
+        }
+    } else if (indeterminate) {
+        ComPtr<ID2D1SolidColorBrush> kb;
+        if (SUCCEEDED(d2dContext_->CreateSolidColorBrush(toD2D(p.warningAccent), kb.put()))) {
             d2dContext_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(knobCx, knobCy), knobR, knobR), kb.get());
         }
     } else {
@@ -2475,8 +2526,8 @@ void GlassRenderer::drawCrystalSwitch(const DipRect& swR, bool on, bool indeterm
 }
 
 void GlassRenderer::drawLockSummaryCard(const GlassViewModel& vm, const GlassLayout& layout,
-                                        const GlassPalette& p, ID2D1Brush* textPrimaryB,
-                                        ID2D1Brush* textSecondaryB, ID2D1Brush* textOnAccentB) {
+                                        const GlassPalette& p, ID2D1Brush* cardPrimaryB,
+                                        ID2D1Brush* cardSecondaryB, ID2D1Brush* controlTextB) {
     const DipRect& r = layout.lockSummaryRect;
     if (r.empty() || !d2dContext_) return;
     const float rad = layout.micro ? 8.0f : (layout.compact ? 16.0f : 26.0f);
@@ -2484,12 +2535,10 @@ void GlassRenderer::drawLockSummaryCard(const GlassViewModel& vm, const GlassLay
     const bool prs = (vm.pressed == HitTarget::lockSummaryCard);
     const float travel = prs ? 1.2f : 0.0f;
     DipRect card{r.left, r.top + travel, r.right, r.bottom + travel};
-    ID2D1Brush* const cardPrimaryB = (p.highContrast && textOnAccentB) ? textOnAccentB : textPrimaryB;
-    ID2D1Brush* const cardSecondaryB = (p.highContrast && textOnAccentB) ? textOnAccentB : textSecondaryB;
 
     // Sculpted pillowed thick-glass summary card (drawn by HLSL when shaderBacked_!)
     if (!shaderBacked_) {
-        drawThickGlassPanel(r, rad, layout.micro ? 4.0f : 11.5f, hov, prs, true, p);
+        drawThickGlassPanel(r, rad, hov, prs, true, p);
     }
 
     if (layout.micro) {
@@ -2504,7 +2553,7 @@ void GlassRenderer::drawLockSummaryCard(const GlassViewModel& vm, const GlassLay
     const float padX = layout.compact ? 16.0f : 26.0f;
     const float padTop = layout.compact ? 12.0f : 22.0f;
     const float iconY = card.top + padTop + 12.0f;
-    const ColorRgba iconCol = p.highContrast ? p.textOnAccent : p.accentIcon;
+    const ColorRgba iconCol = p.highContrast ? selectedCardForegroundColor(p) : p.accentIcon;
 
     float iconX = card.left + padX;
     if (vm.targets.keyboard) {
@@ -2515,11 +2564,11 @@ void GlassRenderer::drawLockSummaryCard(const GlassViewModel& vm, const GlassLay
         drawMouseIcon(iconX + 8.0f, iconY, layout.compact ? 15.0f : 18.0f, iconCol);
     }
 
-    // Top-right auto-unlock duration badge (uses controlFill -> textPrimaryB)
+    // Top-right auto-unlock duration badge (uses controlFill -> controlForegroundColor)
     const wchar_t* durText = vm.targets.pointer ? L"Auto-unlock 01:00" : L"Auto-unlock 10:00";
     DipRect durR{card.right - padX - 134.0f, card.top + padTop + 1.0f, card.right - padX, card.top + padTop + 23.0f};
     drawGlassPill(durR, 11.0f, false, false, p);
-    drawOpticalText(durText, fmtCaption_.get(), durR, textPrimaryB, p);
+    drawOpticalText(durText, fmtCaption_.get(), durR, controlTextB, p);
 
     const float titleY = iconY + (layout.compact ? 16.0f : 26.0f);
     DipRect titleR{card.left + padX, titleY, card.right - padX, std::min(card.bottom - 10.0f, titleY + 26.0f)};
@@ -2562,31 +2611,32 @@ void GlassRenderer::drawLockSummaryCard(const GlassViewModel& vm, const GlassLay
 }
 
 void GlassRenderer::drawSettingsView(const GlassViewModel& vm, const GlassLayout& layout,
-                                     const GlassPalette& p, ID2D1Brush* textPrimaryB,
-                                     ID2D1Brush* textSecondaryB, ID2D1Brush* textMutedB,
-                                     ID2D1Brush* warnB) {
+                                     const GlassPalette& p, ID2D1Brush* controlPrimaryB,
+                                     ID2D1Brush* controlSecondaryB, ID2D1Brush* textMutedB,
+                                     ID2D1Brush* selectedPrimaryB, ID2D1Brush* warnB) {
     if (layout.settingsViewportRect.empty() || !d2dContext_) return;
     const float rad = layout.micro ? 8.0f : (layout.compact ? 12.0f : 16.0f);
+    ID2D1Brush* const cardWarnB = (!p.highContrast && warnB) ? warnB : controlPrimaryB;
 
     d2dContext_->PushAxisAlignedClip(toD2D(layout.settingsViewportRect), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
     // Card 1: What to Lock
     drawGlassPill(layout.lockCardRect, rad, false, false, p);
     drawOpticalText(L"What to Lock", layout.micro ? fmtCaption_.get() : fmtCardTitle_.get(),
-                    layout.lockCardHeaderRect, textPrimaryB, p);
+                    layout.lockCardHeaderRect, controlPrimaryB, p);
 
     const auto drawLockRow = [&](const DipRect& textR, const DipRect& swR,
                                  const wchar_t* label, const wchar_t* desc,
                                  bool checked, HitTarget target) {
         if (layout.micro || layout.compact) {
-            drawOpticalText(label, layout.micro ? fmtCaption_.get() : fmtBody_.get(), textR, textPrimaryB, p);
+            drawOpticalText(label, layout.micro ? fmtCaption_.get() : fmtBody_.get(), textR, controlPrimaryB, p);
         } else {
             const float mid = textR.top + textR.height() * 0.50f;
             DipRect lblR{textR.left, textR.top + 1.0f, textR.right, mid + 2.0f};
             DipRect subR{textR.left, mid, textR.right, textR.bottom - 1.0f};
-            drawOpticalText(label, fmtBody_.get(), lblR, textPrimaryB, p);
+            drawOpticalText(label, fmtBody_.get(), lblR, controlPrimaryB, p);
             if (subR.height() >= 12.0f) {
-                drawOpticalText(desc, fmtBody_.get(), subR, textSecondaryB, p);
+                drawOpticalText(desc, fmtBody_.get(), subR, controlSecondaryB, p);
             }
         }
         drawCrystalSwitch(swR, checked, false, checked ? 1.0f : 0.0f,
@@ -2602,14 +2652,14 @@ void GlassRenderer::drawSettingsView(const GlassViewModel& vm, const GlassLayout
 
     if (!layout.lockNoteRect.empty() && !vm.lockNoteText.empty()) {
         drawOpticalText(vm.lockNoteText.c_str(), fmtBody_.get(), layout.lockNoteRect,
-                        (vm.lockNoteError && warnB) ? warnB : textSecondaryB, p);
+                        vm.lockNoteError ? cardWarnB : controlSecondaryB, p);
     }
 
     // Card 2: Lock & Unlock Shortcut
     drawGlassPill(layout.shortcutCardRect, rad, false, false, p);
     drawOpticalText(layout.micro ? L"Shortcut" : L"Lock & Unlock Shortcut (hold 2s to unlock)",
                     layout.micro ? fmtCaption_.get() : fmtCardTitle_.get(),
-                    layout.shortcutHeaderRect, textPrimaryB, p);
+                    layout.shortcutHeaderRect, controlPrimaryB, p);
 
     // Shortcut well
     {
@@ -2628,14 +2678,14 @@ void GlassRenderer::drawSettingsView(const GlassViewModel& vm, const GlassLayout
         if (vm.recordingShortcut && vm.recordingPreviewParts.empty()) {
             DipRect pr{layout.shortcutWellRect.left + 10.0f, layout.shortcutWellRect.top,
                        layout.shortcutWellRect.right - 10.0f, layout.shortcutWellRect.bottom};
-            drawOpticalText(L"Press shortcut...", fmtBody_.get(), pr, textSecondaryB, p);
+            drawOpticalText(L"Press shortcut...", fmtBody_.get(), pr, controlSecondaryB, p);
         } else if (!layout.micro && !displayParts.empty()) {
             const float kh = std::min(24.0f, std::max(16.0f, layout.shortcutWellRect.height() - 10.0f));
             drawMiniKeycapRow(layout.shortcutWellRect.left + 10.0f,
                               layout.shortcutWellRect.centerY() - kh * 0.5f,
                               kh, displayParts, p, false, vm.recordingShortcut);
         } else {
-            drawOpticalText(vm.shortcutLabel.c_str(), fmtCaption_.get(), layout.shortcutWellRect, textPrimaryB, p);
+            drawOpticalText(vm.shortcutLabel.c_str(), fmtCaption_.get(), layout.shortcutWellRect, controlPrimaryB, p);
         }
     }
 
@@ -2645,7 +2695,7 @@ void GlassRenderer::drawSettingsView(const GlassViewModel& vm, const GlassLayout
         const bool prs = (vm.pressed == HitTarget::shortcutRecordButton);
         drawGlassPill(layout.shortcutRecordRect, 10.0f, hov || vm.recordingShortcut, prs, p);
         drawOpticalText(vm.recordingShortcut ? L"Cancel" : (layout.micro ? L"Edit" : L"Change"),
-                        fmtCaption_.get(), layout.shortcutRecordRect, textPrimaryB, p);
+                        fmtCaption_.get(), layout.shortcutRecordRect, controlPrimaryB, p);
         if (vm.showFocusRing && vm.focused == HitTarget::shortcutRecordButton) {
             drawFocusOutline(layout.shortcutRecordRect, 10.0f, p);
         }
@@ -2658,7 +2708,7 @@ void GlassRenderer::drawSettingsView(const GlassViewModel& vm, const GlassLayout
         const bool prs = enabled && (vm.pressed == HitTarget::shortcutResetButton);
         drawGlassPill(layout.shortcutResetRect, 10.0f, hov, prs, p);
         drawOpticalText(L"Reset", fmtCaption_.get(), layout.shortcutResetRect,
-                        enabled ? textPrimaryB : textMutedB, p);
+                        enabled ? controlPrimaryB : textMutedB, p);
         if (vm.showFocusRing && vm.focused == HitTarget::shortcutResetButton) {
             drawFocusOutline(layout.shortcutResetRect, 10.0f, p);
         }
@@ -2666,7 +2716,7 @@ void GlassRenderer::drawSettingsView(const GlassViewModel& vm, const GlassLayout
 
     if (!layout.shortcutFeedbackRect.empty() && !vm.shortcutFeedback.empty()) {
         drawOpticalText(vm.shortcutFeedback.c_str(), fmtBody_.get(), layout.shortcutFeedbackRect,
-                        (vm.shortcutFeedbackError && warnB) ? warnB : textSecondaryB, p);
+                        vm.shortcutFeedbackError ? cardWarnB : controlSecondaryB, p);
     }
 
     // Card 3: Launch at Login
@@ -2677,17 +2727,17 @@ void GlassRenderer::drawSettingsView(const GlassViewModel& vm, const GlassLayout
             + std::max(0.0f, (layout.autoStartTextRect.height() - textBlockH) * 0.5f);
         DipRect lblR{layout.autoStartTextRect.left, textStartY,
                      layout.autoStartTextRect.right, textStartY + 20.0f};
-        drawOpticalText(L"Launch at Login", fmtCardTitle_.get(), lblR, textPrimaryB, p);
+        drawOpticalText(L"Launch at Login", fmtCardTitle_.get(), lblR, controlPrimaryB, p);
         DipRect subR{layout.autoStartTextRect.left, lblR.bottom + 2.0f,
                      layout.autoStartTextRect.right, std::min(layout.autoStartTextRect.bottom, lblR.bottom + 20.0f)};
         if (!subR.empty()) {
             const bool isAlert = (vm.autoStartState == AutoStartVisualState::disabledByWindows
                                || vm.autoStartState == AutoStartVisualState::indeterminate);
             drawOpticalText(vm.autoStartSubtext.c_str(), fmtBody_.get(), subR,
-                            (isAlert && warnB) ? warnB : textSecondaryB, p);
+                            isAlert ? cardWarnB : controlSecondaryB, p);
         }
     } else {
-        drawOpticalText(L"Startup", fmtCaption_.get(), layout.autoStartTextRect, textPrimaryB, p);
+        drawOpticalText(L"Startup", fmtCaption_.get(), layout.autoStartTextRect, controlPrimaryB, p);
     }
 
     const float targetPos = (vm.autoStartState == AutoStartVisualState::on) ? 1.0f
@@ -2701,9 +2751,11 @@ void GlassRenderer::drawSettingsView(const GlassViewModel& vm, const GlassLayout
 
     if (vm.showStartupLink && !layout.startupSettingsRect.empty()) {
         const bool hov = (vm.hovered == HitTarget::startupSettings);
-        drawGlassPill(layout.startupSettingsRect, 8.0f, hov, false, p);
+        if (!shaderBacked_) {
+            drawThickGlassPanel(layout.startupSettingsRect, 8.0f, hov, false, true, p);
+        }
         drawOpticalText(L"Open Startup Settings", fmtCaption_.get(), layout.startupSettingsRect,
-                        textPrimaryB, p);
+                        selectedPrimaryB, p);
         if (vm.showFocusRing && vm.focused == HitTarget::startupSettings) {
             drawFocusOutline(layout.startupSettingsRect, 8.0f, p);
         }
@@ -2794,7 +2846,7 @@ void GlassRenderer::drawTranslucentButton(const DipRect& baseRect, float radius,
 void GlassRenderer::drawGlassPill(const DipRect& baseRect, float radius, bool hovered, bool pressed,
                                   const GlassPalette& p) {
     if (shaderBacked_) return;
-    drawThickGlassPanel(baseRect, radius, std::min(8.5f, baseRect.height() * 0.26f), hovered, pressed, false, p);
+    drawThickGlassPanel(baseRect, radius, hovered, pressed, false, p);
 }
 
 void GlassRenderer::drawRoundGlassButton(const DipRect& baseRect, bool hovered, bool pressed,
@@ -3098,7 +3150,7 @@ void GlassRenderer::drawLiquidSphereForeground(const GlassViewModel& vm, const G
                     float scale = 1.0f;
                     if (usedW > boxW) scale = std::min(scale, (boxW / usedW) * kTextFitWidthSafetyFactor);
                     if (usedH > boxH) scale = std::min(scale, (boxH / usedH) * kTextFitHeightSafetyFactor);
-                    if (!fitsCircle) scale = std::min(scale, 0.90f);
+                    if (!fitsCircle) scale = std::min(scale, kPreparingCircleShrinkFactor);
                     if (scale < kTextFitScaleConvergence && prepSize > kMinCountdownFontDip) {
                         prepSize = std::max(kMinCountdownFontDip, prepSize * scale);
                         continue;
@@ -3207,34 +3259,23 @@ void GlassRenderer::drawBackArrowIcon(float cx, float cy, float size, const Colo
 }
 
 float GlassRenderer::measureMiniKeycapRow(const std::vector<std::wstring>& keys) const {
-    float totalW = 0.0f;
-    for (std::size_t i = 0; i < keys.size(); ++i) {
-        const float w = std::max(kMiniKeycapMinWidthDip,
-                                 static_cast<float>(keys[i].size()) * kMiniKeycapCharWidthDip + kMiniKeycapPadDip);
-        totalW += w + (i > 0 ? kMiniKeycapGapDip : 0.0f);
-    }
-    return totalW;
+    std::vector<float> widths;
+    return computeMiniKeycapWidths(keys, widths);
 }
 
 void GlassRenderer::drawMiniKeycapRow(float x, float y, float h, const std::vector<std::wstring>& keys,
                                       const GlassPalette& p, bool rightAlign, bool glowing) {
     if (!d2dContext_ || !fmtKeycap_ || keys.empty()) return;
-    std::vector<float> widths(keys.size(), 0.0f);
-    float totalW = 0.0f;
-    for (std::size_t i = 0; i < keys.size(); ++i) {
-        const float w = std::max(kMiniKeycapMinWidthDip,
-                                 static_cast<float>(keys[i].size()) * kMiniKeycapCharWidthDip + kMiniKeycapPadDip);
-        widths[i] = w;
-        totalW += w + (i > 0 ? kMiniKeycapGapDip : 0.0f);
-    }
+    std::vector<float> widths;
+    const float totalW = computeMiniKeycapWidths(keys, widths);
     float curX = rightAlign ? (x - totalW) : x;
     ComPtr<ID2D1SolidColorBrush> txtB;
-    d2dContext_->CreateSolidColorBrush(toD2D(p.textPrimary), txtB.put());
+    d2dContext_->CreateSolidColorBrush(toD2D(keycapForegroundColor(p, glowing)), txtB.put());
 
     for (std::size_t i = 0; i < keys.size(); ++i) {
         const float w = widths[i];
         DipRect kr{curX, y, curX + w, y + h};
-        drawThickGlassPanel(kr, 7.5f, 5.0f, false, false, glowing, p);
+        drawThickGlassPanel(kr, 7.5f, false, false, glowing, p);
         drawOpticalText(keys[i].c_str(), fmtKeycap_.get(), kr, txtB.get(), p);
         curX += w + kMiniKeycapGapDip;
     }
@@ -3313,11 +3354,15 @@ bool GlassRenderer::renderGpuFrame(const GlassViewModel& vm, const GlassLayout& 
     // 1. Ultra-Clear Single-Layer Optical Crystal Slab
     drawCrystalSlab(layout, p);
 
-    ComPtr<ID2D1SolidColorBrush> textPrimaryB, textSecondaryB, textMutedB, textOnAccentB, warnB;
+    ComPtr<ID2D1SolidColorBrush> textPrimaryB, textSecondaryB, textOnControlB, textSecondaryOnControlB;
+    ComPtr<ID2D1SolidColorBrush> selectedPrimaryB, selectedSecondaryB, textMutedB, warnB;
     d2dContext_->CreateSolidColorBrush(toD2D(p.textPrimary), textPrimaryB.put());
     d2dContext_->CreateSolidColorBrush(toD2D(p.textSecondary), textSecondaryB.put());
+    d2dContext_->CreateSolidColorBrush(toD2D(controlForegroundColor(p, false)), textOnControlB.put());
+    d2dContext_->CreateSolidColorBrush(toD2D(controlForegroundColor(p, true)), textSecondaryOnControlB.put());
+    d2dContext_->CreateSolidColorBrush(toD2D(selectedCardForegroundColor(p, false)), selectedPrimaryB.put());
+    d2dContext_->CreateSolidColorBrush(toD2D(selectedCardForegroundColor(p, true)), selectedSecondaryB.put());
     d2dContext_->CreateSolidColorBrush(toD2D(p.textMuted), textMutedB.put());
-    d2dContext_->CreateSolidColorBrush(toD2D(p.textOnAccent), textOnAccentB.put());
     d2dContext_->CreateSolidColorBrush(toD2D(p.warningAccent), warnB.put());
 
     // 2. Top Header
@@ -3329,7 +3374,7 @@ bool GlassRenderer::renderGpuFrame(const GlassViewModel& vm, const GlassLayout& 
             drawRoundGlassButton(layout.backButtonRect, hov, prs, p);
             drawBackArrowIcon(layout.backButtonRect.centerX(),
                               layout.backButtonRect.centerY() + (prs ? 1.0f : 0.0f),
-                              layout.backButtonRect.width() * 0.44f, p.textPrimary);
+                              layout.backButtonRect.width() * 0.44f, controlForegroundColor(p));
             if (vm.showFocusRing && vm.focused == HitTarget::backButton) {
                 drawFocusOutline(layout.backButtonRect, layout.backButtonRect.width() * 0.5f, p);
             }
@@ -3351,7 +3396,7 @@ bool GlassRenderer::renderGpuFrame(const GlassViewModel& vm, const GlassLayout& 
         drawRoundGlassButton(layout.settingsButtonRect, hov, prs, p);
         drawGearIcon(layout.settingsButtonRect.centerX(),
                      layout.settingsButtonRect.centerY() + (prs ? 1.0f : 0.0f),
-                     layout.settingsButtonRect.width() * 0.27f, p.textPrimary);
+                     layout.settingsButtonRect.width() * 0.27f, controlForegroundColor(p));
         if (vm.showFocusRing && vm.focused == HitTarget::settingsButton) {
             drawFocusOutline(layout.settingsButtonRect, layout.settingsButtonRect.width() * 0.5f, p);
         }
@@ -3365,11 +3410,11 @@ bool GlassRenderer::renderGpuFrame(const GlassViewModel& vm, const GlassLayout& 
         const float cx = layout.closeButtonRect.centerX();
         const float cy = layout.closeButtonRect.centerY() + travel;
         const float arm = layout.closeButtonRect.width() * 0.16f;
-        if (textPrimaryB) {
+        if (textOnControlB) {
             d2dContext_->DrawLine(D2D1::Point2F(cx - arm, cy - arm), D2D1::Point2F(cx + arm, cy + arm),
-                                  textPrimaryB.get(), 1.6f);
+                                  textOnControlB.get(), 1.6f);
             d2dContext_->DrawLine(D2D1::Point2F(cx + arm, cy - arm), D2D1::Point2F(cx - arm, cy + arm),
-                                  textPrimaryB.get(), 1.6f);
+                                  textOnControlB.get(), 1.6f);
         }
         if (vm.showFocusRing && vm.focused == HitTarget::closeButton) {
             drawFocusOutline(layout.closeButtonRect, layout.closeButtonRect.width() * 0.5f, p);
@@ -3377,10 +3422,11 @@ bool GlassRenderer::renderGpuFrame(const GlassViewModel& vm, const GlassLayout& 
     }
 
     if (isReady && isSettings) {
-        drawSettingsView(vm, layout, p, textPrimaryB.get(), textSecondaryB.get(), textMutedB.get(), warnB.get());
+        drawSettingsView(vm, layout, p, textOnControlB.get(), textSecondaryOnControlB.get(),
+                         textMutedB.get(), selectedPrimaryB.get(), warnB.get());
     } else if (isReady) {
         // 3A. Single Unified Lock Summary Card
-        drawLockSummaryCard(vm, layout, p, textPrimaryB.get(), textSecondaryB.get(), textOnAccentB.get());
+        drawLockSummaryCard(vm, layout, p, selectedPrimaryB.get(), selectedSecondaryB.get(), textOnControlB.get());
 
         // 3B. Primary Translucent CTA (left) + Borderless Floating Guidance / Error (right)
         const float ctaRadius = layout.primaryActionRect.height() * 0.5f;
@@ -3400,7 +3446,7 @@ bool GlassRenderer::renderGpuFrame(const GlassViewModel& vm, const GlassLayout& 
             drawOpticalText(vm.statusText.c_str(),
                             layout.micro ? fmtCaption_.get() : fmtBodyWrap_.get(),
                             layout.statusStripRect,
-                            (isWarn && warnB) ? warnB.get() : textSecondaryB.get(), p);
+                            (!p.highContrast && isWarn && warnB) ? warnB.get() : textSecondaryB.get(), p);
         }
 
         // 3C. Bottom Utility Row: Lock Shortcut Keycaps + View Last Log Pill
@@ -3426,7 +3472,7 @@ bool GlassRenderer::renderGpuFrame(const GlassViewModel& vm, const GlassLayout& 
             const wchar_t* logLbl = layout.micro ? L"Log"
                                   : (vm.diagnosticsIncomplete ? L"Last Log (!)" : L"View Last Log");
             drawOpticalText(logLbl, fmtCaption_.get(), layout.viewLogRect,
-                            enabled ? textPrimaryB.get() : textMutedB.get(), p);
+                            enabled ? textOnControlB.get() : textMutedB.get(), p);
             if (vm.showFocusRing && vm.focused == HitTarget::viewLog) {
                 drawFocusOutline(layout.viewLogRect, 10.0f, p);
             }
@@ -3561,11 +3607,15 @@ bool GlassRenderer::renderGpuFrame(const GlassViewModel& vm, const GlassLayout& 
     if (FAILED(presentHr)) return false;
 
     if (useWinRtComp_) {
-        updateWinRtBackdropGeometry(vm, layout, effectiveTransparent && !shaderHasLiveBg);
-        if (surfaceVisualHidden_ && surfaceVisual_) {
+        if (!updateWinRtBackdropGeometry(vm, layout, effectiveTransparent && !shaderHasLiveBg)) {
+            return false;
+        }
+        if (surfaceVisualHidden_) {
             ComPtr<WUC::IVisual> surfVis;
-            if (SUCCEEDED(surfaceVisual_->QueryInterface(IID_PPV_ARGS(surfVis.put()))) && surfVis) {
-                surfVis->put_Opacity(1.0f);
+            if (!surfaceVisual_
+                || FAILED(surfaceVisual_->QueryInterface(IID_PPV_ARGS(surfVis.put()))) || !surfVis
+                || FAILED(surfVis->put_Opacity(1.0f))) {
+                return false;
             }
             surfaceVisualHidden_ = false;
         }
@@ -3684,12 +3734,17 @@ bool GlassRenderer::paintFallbackGdi(HDC dc, const GlassViewModel& vm, const Gla
     const bool isReady = (vm.phase == Phase::ready || vm.phase == Phase::draining);
     const bool isSettings = isReady && (vm.page == AppPage::settings);
 
+    const COLORREF controlFg = controlForegroundColor(p, false).toColorRef();
+    const COLORREF controlSecFg = controlForegroundColor(p, true).toColorRef();
+    const COLORREF selectedFg = selectedCardForegroundColor(p, false).toColorRef();
+    const COLORREF cardWarnFg = p.highContrast ? controlFg : p.warningAccent.toColorRef();
+
     if (isSettings) {
         if (!layout.backButtonRect.empty()) {
             RECT br = px(layout.backButtonRect);
             drawBox(br, p.controlFill.toColorRef(), p.hairlineBorder.toColorRef());
             SelectObject(mem, fBody);
-            SetTextColor(mem, p.textPrimary.toColorRef());
+            SetTextColor(mem, controlFg);
             DrawTextW(mem, L"<", -1, &br, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             drawFocus(br, HitTarget::backButton);
         }
@@ -3713,6 +3768,7 @@ bool GlassRenderer::paintFallbackGdi(HDC dc, const GlassViewModel& vm, const Gla
         RECT gr = px(layout.settingsButtonRect);
         drawBox(gr, p.controlFill.toColorRef(), p.hairlineBorder.toColorRef());
         SelectObject(mem, fBody);
+        SetTextColor(mem, controlFg);
         DrawTextW(mem, L"*", -1, &gr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         drawFocus(gr, HitTarget::settingsButton);
     }
@@ -3721,6 +3777,7 @@ bool GlassRenderer::paintFallbackGdi(HDC dc, const GlassViewModel& vm, const Gla
         RECT cr = px(layout.closeButtonRect);
         drawBox(cr, p.controlFill.toColorRef(), p.hairlineBorder.toColorRef());
         SelectObject(mem, fBody);
+        SetTextColor(mem, controlFg);
         DrawTextW(mem, L"X", -1, &cr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         drawFocus(cr, HitTarget::closeButton);
     }
@@ -3732,7 +3789,7 @@ bool GlassRenderer::paintFallbackGdi(HDC dc, const GlassViewModel& vm, const Gla
 
         drawBox(px(layout.lockCardRect), p.controlFill.toColorRef(), p.hairlineBorder.toColorRef());
         SelectObject(mem, fBody);
-        SetTextColor(mem, p.textPrimary.toColorRef());
+        SetTextColor(mem, controlFg);
         RECT lh = px(layout.lockCardHeaderRect);
         DrawTextW(mem, L"What to Lock", -1, &lh, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         RECT kt = px(layout.lockKeyboardTextRect);
@@ -3749,9 +3806,9 @@ bool GlassRenderer::paintFallbackGdi(HDC dc, const GlassViewModel& vm, const Gla
         drawFocus(psw, HitTarget::lockPointerSwitch);
         if (!vm.lockNoteText.empty() && !layout.lockNoteRect.empty()) {
             RECT ln = px(layout.lockNoteRect);
-            SetTextColor(mem, vm.lockNoteError ? p.warningAccent.toColorRef() : p.textSecondary.toColorRef());
+            SetTextColor(mem, vm.lockNoteError ? cardWarnFg : controlSecFg);
             DrawTextW(mem, vm.lockNoteText.c_str(), -1, &ln, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-            SetTextColor(mem, p.textPrimary.toColorRef());
+            SetTextColor(mem, controlFg);
         }
 
         drawBox(px(layout.shortcutCardRect), p.controlFill.toColorRef(), p.hairlineBorder.toColorRef());
@@ -3776,20 +3833,21 @@ bool GlassRenderer::paintFallbackGdi(HDC dc, const GlassViewModel& vm, const Gla
         }
         DrawTextW(mem, wellLabel.c_str(), -1, &sw, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         RECT srec = px(layout.shortcutRecordRect);
-        drawBox(srec, p.modeSelectedFill.toColorRef(), p.hairlineBorder.toColorRef());
+        drawBox(srec, (vm.recordingShortcut ? p.controlHoverFill : p.controlFill).toColorRef(),
+                p.hairlineBorder.toColorRef());
         DrawTextW(mem, vm.recordingShortcut ? L"Cancel" : L"Change", -1, &srec, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         drawFocus(srec, HitTarget::shortcutRecordButton);
         RECT sres = px(layout.shortcutResetRect);
         drawBox(sres, p.controlFill.toColorRef(), p.hairlineBorder.toColorRef());
-        SetTextColor(mem, (vm.canResetShortcut && !vm.recordingShortcut) ? p.textPrimary.toColorRef() : p.textMuted.toColorRef());
+        SetTextColor(mem, (vm.canResetShortcut && !vm.recordingShortcut) ? controlFg : p.textMuted.toColorRef());
         DrawTextW(mem, L"Reset", -1, &sres, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        SetTextColor(mem, p.textPrimary.toColorRef());
+        SetTextColor(mem, controlFg);
         drawFocus(sres, HitTarget::shortcutResetButton);
         if (!vm.shortcutFeedback.empty() && !layout.shortcutFeedbackRect.empty()) {
             RECT sf = px(layout.shortcutFeedbackRect);
-            SetTextColor(mem, vm.shortcutFeedbackError ? p.warningAccent.toColorRef() : p.textSecondary.toColorRef());
+            SetTextColor(mem, vm.shortcutFeedbackError ? cardWarnFg : controlSecFg);
             DrawTextW(mem, vm.shortcutFeedback.c_str(), -1, &sf, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-            SetTextColor(mem, p.textPrimary.toColorRef());
+            SetTextColor(mem, controlFg);
         }
 
         RECT ar = px(layout.autoStartCardRect);
@@ -3804,9 +3862,9 @@ bool GlassRenderer::paintFallbackGdi(HDC dc, const GlassViewModel& vm, const Gla
         if (vm.showStartupLink && !layout.startupSettingsRect.empty()) {
             RECT lr = px(layout.startupSettingsRect);
             drawBox(lr, p.modeSelectedFill.toColorRef(), p.ctaGlassFill.toColorRef());
-            SetTextColor(mem, p.highContrast ? p.textOnAccent.toColorRef() : p.textPrimary.toColorRef());
+            SetTextColor(mem, selectedFg);
             DrawTextW(mem, L"Startup Settings", -1, &lr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-            SetTextColor(mem, p.textPrimary.toColorRef());
+            SetTextColor(mem, controlFg);
             drawFocus(lr, HitTarget::startupSettings);
         }
         RestoreDC(mem, saved);
@@ -3814,7 +3872,7 @@ bool GlassRenderer::paintFallbackGdi(HDC dc, const GlassViewModel& vm, const Gla
         RECT sumR = px(layout.lockSummaryRect);
         drawBox(sumR, p.modeSelectedFill.toColorRef(), p.innerSelectedRim.toColorRef(), 2);
         SelectObject(mem, fCta);
-        SetTextColor(mem, p.highContrast ? p.textOnAccent.toColorRef() : p.textPrimary.toColorRef());
+        SetTextColor(mem, selectedFg);
         const std::wstring sumTxt = std::wstring(targetsSummary(vm.targets))
             + (vm.targets.pointer ? L" (01:00)" : L" (10:00)");
         DrawTextW(mem, sumTxt.c_str(), -1, &sumR, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
@@ -3831,7 +3889,7 @@ bool GlassRenderer::paintFallbackGdi(HDC dc, const GlassViewModel& vm, const Gla
             RECT lr = px(layout.viewLogRect);
             drawBox(lr, p.controlFill.toColorRef(), p.hairlineBorder.toColorRef());
             SelectObject(mem, fBody);
-            SetTextColor(mem, (vm.hasLog && vm.phase == Phase::ready) ? p.textPrimary.toColorRef() : p.textMuted.toColorRef());
+            SetTextColor(mem, (vm.hasLog && vm.phase == Phase::ready) ? controlFg : p.textMuted.toColorRef());
             DrawTextW(mem, L"View Last Log", -1, &lr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             SetTextColor(mem, p.textPrimary.toColorRef());
             drawFocus(lr, HitTarget::viewLog);

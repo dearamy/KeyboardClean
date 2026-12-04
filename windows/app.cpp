@@ -46,7 +46,7 @@ constexpr wchar_t virtualDesktopsRegPath[] = L"Software\\Microsoft\\Windows\\Cur
 constexpr wchar_t currentVirtualDesktopRegValue[] = L"CurrentVirtualDesktop";
 constexpr std::size_t kWindowClassNameBufferLen = 64;
 constexpr DWORD kMaxTestUiStallMs = 4000;
-constexpr std::chrono::milliseconds kTestInjectLockPumpTimeout{1500};
+constexpr std::chrono::milliseconds kTestInjectLockWaitTimeout{1500};
 constexpr DWORD kTestInjectLockPollMs = 10;
 
 struct ScopedRenderSuppress {
@@ -331,6 +331,12 @@ private:
         always,
     };
 
+    enum class WindowRevealMode {
+        interactiveActivate,
+        noticeNoActivate,
+        hudTopmostNoActivate,
+    };
+
     struct TrayCommandPayload {
         UINT command = 0;
         HMONITOR monitor = nullptr;
@@ -362,8 +368,9 @@ private:
                                             VirtualDesktopMoveSource* outSource = nullptr) const;
     bool isHwndVisibleOnActiveDesktop(HWND hwnd) const;
     bool isHudVisibleForPhase() const;
-    bool show(bool activate, MonitorFollow follow = MonitorFollow::none, HMONITOR preferredMonitor = nullptr,
-              std::uint32_t expectedSessionId = 0, std::uint64_t expectedOpenSeq = 0);
+    bool show(WindowRevealMode revealMode, MonitorFollow follow = MonitorFollow::none,
+              HMONITOR preferredMonitor = nullptr, std::uint32_t expectedSessionId = 0,
+              std::uint64_t expectedOpenSeq = 0);
     void applyWorkerSnapshot(SnapshotSyncMode mode);
     void openFromTray(HMONITOR preferredMonitor);
     bool handleCommand(UINT command, HMONITOR preferredMonitor, std::uint32_t targetSessionId = 0);
@@ -582,7 +589,7 @@ int App::run() {
     }
 
     if (!options_.background) {
-        show(true);
+        show(WindowRevealMode::interactiveActivate);
     }
 
     MSG item{};
@@ -764,7 +771,7 @@ void App::syncVeil() {
     if (!veil_) return;
     const bool wantVeil = (phase_ == Phase::locked && showsVeil(activeTargets_)
                            && closeGate_.allowsShowFromWorker(lastAckedCancelToken_)
-                           && window_ && IsWindowVisible(window_));
+                           && isHwndVisibleOnActiveDesktop(window_));
     if (wantVeil) {
         bool veilOnDesktop = isHwndOnCurrentVirtualDesktop(veil_) && !isHwndCloaked(veil_);
         if (!veilOnDesktop) {
@@ -871,6 +878,7 @@ void App::clampWindowToMonitor(HMONITOR monitor, const RECT* suggestedPx, bool c
         return computeMonitorTargetRect(mi.rcWork, targetDpi, reference, center);
     };
 
+    const int initialDpi = dpi_;
     RECT target = targetRectForDpi(dpi_);
     RECT current{};
     GetWindowRect(window_, &current);
@@ -882,14 +890,18 @@ void App::clampWindowToMonitor(HMONITOR monitor, const RECT* suggestedPx, bool c
     }
 
     // Moving a hidden window across monitors with different DPIs may not deliver WM_DPICHANGED;
-    // sync DPI from the window's new monitor and recompute once if it changed.
+    // moving a visible window can deliver WM_DPICHANGED synchronously (updating dpi_ and placing
+    // at Windows' non-centered suggested rect). Sync DPI and re-apply the target rect if DPI changed.
     const int postMoveDpi = static_cast<int>(GetDpiForWindow(window_));
-    if (shouldRecomputeForPostMoveDpi(dpi_, postMoveDpi)) {
+    const bool postMoveDpiChanged = shouldRecomputeForPostMoveDpi(dpi_, postMoveDpi);
+    if (postMoveDpiChanged) {
         dpi_ = postMoveDpi;
         loadIconsForDpi(dpi_);
         SendMessageW(window_, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(iconBig_));
         SendMessageW(window_, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(iconSmall_));
         updateTray();
+    }
+    if (postMoveDpiChanged || (center && dpi_ != initialDpi)) {
         target = targetRectForDpi(dpi_);
         GetWindowRect(window_, &current);
         if (!EqualRect(&current, &target)) {
@@ -1193,22 +1205,38 @@ bool App::isHudVisibleForPhase() const {
     return true;
 }
 
-bool App::show(bool activate, MonitorFollow follow, HMONITOR preferredMonitor,
+bool App::show(WindowRevealMode revealMode, MonitorFollow follow, HMONITOR preferredMonitor,
                std::uint32_t expectedSessionId, std::uint64_t expectedOpenSeq) {
     if (!window_ || destroying_) return false;
+    const bool isInteractive = (revealMode == WindowRevealMode::interactiveActivate);
+    const bool isHud = (revealMode == WindowRevealMode::hudTopmostNoActivate);
     const std::uint32_t entryCloseSeq = closeGate_.cancelTokenSeq;
     const auto stillValidToReveal = [&]() -> bool {
         if (destroying_ || !window_) return false;
-        if (activate) {
+        const auto liveSnap = worker_.snapshot();
+        if (!isHud) {
+            if (liveSnap.phase != Phase::ready && liveSnap.phase != Phase::draining) {
+                return false;
+            }
             if (expectedOpenSeq == 0) {
                 return closeGate_.cancelTokenSeq == entryCloseSeq
                     && (phase_ == Phase::ready || phase_ == Phase::draining)
                     && windowTracker_.activeHudSessionId == 0;
             }
-            return windowTracker_.canRevealInteractive(expectedOpenSeq, entryCloseSeq, closeGate_, phase_);
+            return liveSnap.sessionId <= windowTracker_.explicitOpenSessionFloor
+                && windowTracker_.canRevealInteractive(expectedOpenSeq, entryCloseSeq, closeGate_, phase_);
         }
-        return windowTracker_.canRevealHud(expectedSessionId, entryCloseSeq, closeGate_,
+        return (liveSnap.phase == Phase::preparing || liveSnap.phase == Phase::locked)
+            && (expectedSessionId == 0 || liveSnap.sessionId == expectedSessionId)
+            && closeGate_.allowsShowFromWorker(liveSnap.ackedCancelToken)
+            && windowTracker_.canRevealHud(expectedSessionId, entryCloseSeq, closeGate_,
                                            lastAckedCancelToken_, phase_, sessionId_);
+    };
+    const auto hideBothAndFail = [&]() -> bool {
+        hideWindowNoActivate(veil_, false);
+        hideWindowNoActivate(window_, true);
+        syncAnimationTimer();
+        return false;
     };
     if (!stillValidToReveal()) return false;
 
@@ -1252,8 +1280,8 @@ bool App::show(bool activate, MonitorFollow follow, HMONITOR preferredMonitor,
         if (IsWindowVisible(window_)) {
             hideWindowNoActivate(window_, true);
         }
-        if (isRendererReady()) {
-            renderer_.clearPresentedFrame();
+        if (isRendererReady() && !renderer_.clearPresentedFrame()) {
+            return hideBothAndFail();
         }
         migrateHwndToCurrentVirtualDesktop(window_, &movedDesktop);
         if (!stillValidToReveal()) return false;
@@ -1273,20 +1301,20 @@ bool App::show(bool activate, MonitorFollow follow, HMONITOR preferredMonitor,
     }
     HMONITOR targetMon = nullptr;
     if (!wasVisible || shouldFollow) {
-        targetMon = preferredMonitor ? preferredMonitor : preferredActiveMonitor(!activate);
+        targetMon = preferredMonitor ? preferredMonitor : preferredActiveMonitor(!isInteractive);
     }
 
     // Complete restore from minimized and/or maximized (including minimized-from-maximized)
     // BEFORE positioning so SetWindowPos updates the live normal placement.
-    // Use SetWindowPlacement when !activate so STARTF_USESHOWWINDOW is never tripped.
+    // Use SetWindowPlacement when !isInteractive so STARTF_USESHOWWINDOW is never tripped.
     if (IsIconic(window_) || IsZoomed(window_)) {
         if (isRendererReady()) renderer_.invalidateWindowBackdrop();
         WINDOWPLACEMENT wp{sizeof(wp)};
         if (GetWindowPlacement(window_, &wp)) {
             wp.flags &= ~WPF_RESTORETOMAXIMIZED;
-            wp.showCmd = activate ? SW_SHOWNORMAL : SW_SHOWNOACTIVATE;
+            wp.showCmd = isInteractive ? SW_SHOWNORMAL : SW_SHOWNOACTIVATE;
             SetWindowPlacement(window_, &wp);
-        } else if (activate) {
+        } else if (isInteractive) {
             ShowWindow(window_, SW_RESTORE);
         }
     }
@@ -1315,32 +1343,23 @@ bool App::show(bool activate, MonitorFollow follow, HMONITOR preferredMonitor,
     // Resolve the monitor, DPI and client size before initializing on the first show.
     ensureRendererInitialized();
 
-    if (options_.testHooks && options_.testInjectLockDuringOpen && activate && !testInjectedLockDuringOpenOnce_) {
+    if (options_.testHooks && options_.testInjectLockDuringOpen && isInteractive && !testInjectedLockDuringOpenOnce_) {
         testInjectedLockDuringOpenOnce_ = true;
         worker_.start(LockTargets::keyboardOnly());
-        const auto pumpDeadline = Clock::now() + kTestInjectLockPumpTimeout;
-        while (!destroying_ && Clock::now() < pumpDeadline
-               && phase_ != Phase::preparing && phase_ != Phase::locked) {
-            MSG msg{};
-            bool pumped = false;
-            while (PeekMessageW(&msg, window_, inputStateMessage, inputStateMessage, PM_REMOVE)) {
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-                pumped = true;
+        const auto waitDeadline = Clock::now() + kTestInjectLockWaitTimeout;
+        while (!destroying_ && Clock::now() < waitDeadline) {
+            const auto liveSnap = worker_.snapshot();
+            if (liveSnap.phase == Phase::preparing || liveSnap.phase == Phase::locked) {
+                break;
             }
-            while (PeekMessageW(&msg, window_, verifyHudForLockMessage, verifyHudForLockMessage, PM_REMOVE)) {
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-                pumped = true;
-            }
-            if (phase_ == Phase::preparing || phase_ == Phase::locked) break;
-            if (!pumped) Sleep(kTestInjectLockPollMs);
+            Sleep(kTestInjectLockPollMs);
         }
     }
 
     if (!stillValidToReveal()) return false;
 
-    if (activate) {
+    const HWND zOrder = isHud ? HWND_TOPMOST : HWND_NOTOPMOST;
+    if (isInteractive) {
         isActive_ = true;
         if (IsIconic(window_) || IsZoomed(window_)) {
             ShowWindow(window_, SW_RESTORE);
@@ -1351,7 +1370,7 @@ bool App::show(bool activate, MonitorFollow follow, HMONITOR preferredMonitor,
         if (!stillValidToReveal()) return false;
         SetForegroundWindow(window_);
     } else {
-        SetWindowPos(window_, HWND_TOPMOST, 0, 0, 0, 0,
+        SetWindowPos(window_, zOrder, 0, 0, 0, 0,
                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
     }
 
@@ -1360,14 +1379,15 @@ bool App::show(bool activate, MonitorFollow follow, HMONITOR preferredMonitor,
     // Post-show safeguard: if Shell kept the window bound to a previous virtual desktop,
     // retire any stale composed frame first and move it onto the active desktop now.
     if (!isHwndOnCurrentVirtualDesktop(window_) || isHwndCloaked(window_)) {
-        if (isRendererReady() && renderer_.hasPresentedFrame()) {
-            renderer_.clearPresentedFrame();
+        if (isRendererReady() && renderer_.hasPresentedFrame() && !renderer_.clearPresentedFrame()) {
+            return hideBothAndFail();
         }
         if (migrateHwndToCurrentVirtualDesktop(window_, &movedDesktop)) {
             if (!stillValidToReveal()) return false;
-            SetWindowPos(window_, activate ? HWND_NOTOPMOST : HWND_TOPMOST, 0, 0, 0, 0,
-                         SWP_NOMOVE | SWP_NOSIZE | (activate ? 0 : SWP_NOACTIVATE) | SWP_SHOWWINDOW);
-            if (activate) {
+            const UINT swpFlags = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW
+                | (isInteractive ? 0u : SWP_NOACTIVATE);
+            SetWindowPos(window_, zOrder, 0, 0, 0, 0, swpFlags);
+            if (isInteractive) {
                 if (!stillValidToReveal()) return false;
                 SetForegroundWindow(window_);
             }
@@ -1376,18 +1396,21 @@ bool App::show(bool activate, MonitorFollow follow, HMONITOR preferredMonitor,
 
     if (!stillValidToReveal()) return false;
 
-    if (isHwndVisibleOnActiveDesktop(window_)) {
-        GUID presentedDesktop{};
-        if (queryHwndVirtualDesktopId(window_, presentedDesktop)) {
-            lastPresentedDesktopId_ = presentedDesktop;
-            hasLastPresentedDesktopId_ = true;
-        } else if (!isNullGuid(movedDesktop)) {
-            lastPresentedDesktopId_ = movedDesktop;
-            hasLastPresentedDesktopId_ = true;
-        } else if (activeDesktopTrusted && !isNullGuid(activeDesktop)) {
-            lastPresentedDesktopId_ = activeDesktop;
-            hasLastPresentedDesktopId_ = true;
-        }
+    const bool verifiedOnActiveDesktop = isHwndVisibleOnActiveDesktop(window_);
+    if (!verifiedOnActiveDesktop) {
+        return hideBothAndFail();
+    }
+
+    GUID presentedDesktop{};
+    if (queryHwndVirtualDesktopId(window_, presentedDesktop)) {
+        lastPresentedDesktopId_ = presentedDesktop;
+        hasLastPresentedDesktopId_ = true;
+    } else if (!isNullGuid(movedDesktop)) {
+        lastPresentedDesktopId_ = movedDesktop;
+        hasLastPresentedDesktopId_ = true;
+    } else if (activeDesktopTrusted && !isNullGuid(activeDesktop)) {
+        lastPresentedDesktopId_ = activeDesktop;
+        hasLastPresentedDesktopId_ = true;
     }
 
     if (retireBeforeShow || !wasVisible) {
@@ -1407,7 +1430,7 @@ void App::openFromTray(HMONITOR preferredMonitor) {
         const std::uint64_t openSeq = windowTracker_.onExplicitOpenReadyOrDraining(sessionId_);
         refreshAutoStart(false);
         recomputeLayout();
-        if (!show(true, MonitorFollow::always, preferredMonitor, 0, openSeq)) {
+        if (!show(WindowRevealMode::interactiveActivate, MonitorFollow::always, preferredMonitor, 0, openSeq)) {
             return;
         }
         applyWorkerSnapshot(SnapshotSyncMode::afterExplicitOpen);
@@ -1423,7 +1446,7 @@ void App::openFromTray(HMONITOR preferredMonitor) {
     }
     const std::uint32_t shownSid = sessionId_;
     const std::uint32_t entryCloseSeq = closeGate_.cancelTokenSeq;
-    if (!show(false, MonitorFollow::always, preferredMonitor, shownSid, 0)) {
+    if (!show(WindowRevealMode::hudTopmostNoActivate, MonitorFollow::always, preferredMonitor, shownSid, 0)) {
         applyWorkerSnapshot(SnapshotSyncMode::normal);
         return;
     }
@@ -2044,7 +2067,7 @@ bool App::handleCommand(UINT command, HMONITOR preferredMonitor, std::uint32_t t
         const std::uint32_t entryCloseSeq = closeGate_.cancelTokenSeq;
         const std::uint64_t openSeq = windowTracker_.onExplicitOpenReadyOrDraining(sessionId_);
         openSettingsPage();
-        if (!show(true, MonitorFollow::always, preferredMonitor, 0, openSeq)) {
+        if (!show(WindowRevealMode::interactiveActivate, MonitorFollow::always, preferredMonitor, 0, openSeq)) {
             return true;
         }
         applyWorkerSnapshot(SnapshotSyncMode::afterExplicitOpen);
@@ -2449,7 +2472,7 @@ void App::applyWorkerSnapshot(SnapshotSyncMode mode) {
                 const MonitorFollow follow = sessionMon
                     ? MonitorFollow::always
                     : (shouldSelectMonitor ? MonitorFollow::ifInactive : MonitorFollow::none);
-                const bool shown = show(false, follow, sessionMon, shownSid, 0);
+                const bool shown = show(WindowRevealMode::hudTopmostNoActivate, follow, sessionMon, shownSid, 0);
                 if (!shown) {
                     showAborted = true;
                 } else {
@@ -2514,7 +2537,7 @@ void App::applyWorkerSnapshot(SnapshotSyncMode mode) {
             }
             const bool wasVis = window_ && IsWindowVisible(window_) != FALSE;
             const std::uint64_t noticeOpenSeq = windowTracker_.onExplicitOpenReadyOrDraining(sessionId_);
-            if (show(true, wasVis ? MonitorFollow::none : MonitorFollow::always,
+            if (show(WindowRevealMode::noticeNoActivate, wasVis ? MonitorFollow::none : MonitorFollow::always,
                      snap.sessionMonitor, 0, noticeOpenSeq)) {
                 const auto postSnap = worker_.snapshot();
                 if (postSnap.sessionId != sessionId_ || postSnap.phase != phase_) {
@@ -2927,6 +2950,24 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
         if (!options_.testHooks) return 0;
         const DWORD ms = std::min<DWORD>(kMaxTestUiStallMs, static_cast<DWORD>(w));
         Sleep(ms);
+        return 0;
+    }
+
+    case testEnqueueTrayCommandMessage: {
+        if (!options_.testHooks || destroying_) return 0;
+        POINT pt{};
+        HMONITOR mon = nullptr;
+        if (GetCursorPos(&pt)) {
+            mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        }
+        pendingTrayCommands_.push_back(TrayCommandPayload{
+            static_cast<UINT>(w),
+            mon,
+            static_cast<std::uint32_t>(l)
+        });
+        if (!PostMessageW(window_, trayCommandMessage, 0, 0)) {
+            pendingTrayCommands_.pop_back();
+        }
         return 0;
     }
 

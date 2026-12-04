@@ -8,8 +8,8 @@ struct alignas(16) LiquidGlassCB {
     float windowMetrics[4];     // (winW_dip, winH_dip, dpiScale, timeSec)
     float backdropUV[4];        // (winOriginX_norm, winOriginY_norm, winScaleX_norm, winScaleY_norm)
     float slabRect[4];          // (left, top, right, bottom) in DIP
-    float slabParams[4];        // (radius, thickness, isDark, hasBackdropTex)
-    float orbGeom[4];           // (cx, cy, outerR, innerR) in DIP (outerR <= 0 when not locked/preparing)
+    float slabParams[4];        // (radius, isDark, hasBackdropTex, reserved0)
+    float orbGeom[4];           // (cx, cy, outerR, ringStrokeW) in DIP (outerR <= 0 when not locked/preparing)
     float orbState[4];          // (isPreparing, remainingQ, urgencyMix, holdFrac)
     float holdRect[4];          // (left, top, right, bottom) in DIP (right <= left when hidden)
     float ctaRect[4];           // (left, top, right, bottom) in DIP (right <= left when hidden)
@@ -46,8 +46,8 @@ cbuffer LiquidCB : register(b0) {
     float4 windowMetrics;      // winW, winH, dpiScale, timeSec
     float4 backdropUV;         // originX, originY, scaleX, scaleY
     float4 slabRect;           // l, t, r, b
-    float4 slabParams;         // radius, thickness, isDark, hasBackdropTex
-    float4 orbGeom;            // cx, cy, outerR, innerR
+    float4 slabParams;         // radius, isDark, hasBackdropTex, reserved0
+    float4 orbGeom;            // cx, cy, outerR, ringStrokeW
     float4 orbState;           // isPreparing, q, urgencyMix, holdFrac
     float4 holdRect;           // l, t, r, b
     float4 ctaRect;            // l, t, r, b
@@ -62,6 +62,9 @@ cbuffer LiquidCB : register(b0) {
 };
 
 static const float PI = 3.14159265359;
+static const float kPanelFrostedBlurDip = 18.5;
+static const float kPanelFrostedSatDark = 1.26;
+static const float kPanelFrostedSatLight = 1.20;
 static const float ORB_STROKE_RADIUS_FACTOR = 0.064;
 static const float ORB_STROKE_MIN = 5.0;
 static const float ORB_STROKE_MAX = 10.5;
@@ -204,8 +207,8 @@ void applyFrostedCard(
 float4 PSMain(float4 svPos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
     float2 winSize = windowMetrics.xy;
     float2 p = uv * winSize;
-    bool isDark = (slabParams.z > 0.5);
-    bool hasBg  = (slabParams.w > 0.5);
+    bool isDark = (slabParams.y > 0.5);
+    bool hasBg  = (slabParams.z > 0.5);
     float grain = frostedGrain(svPos.xy);
 
     float4 col = float4(0.0, 0.0, 0.0, 0.0);
@@ -238,7 +241,8 @@ float4 PSMain(float4 svPos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
 
         if (hasBg) {
             // Crisp macOS .hudWindow frosted blur + gentle Vibrancy saturation so wallpaper colors glow through
-            float3 blurred = sampleFrostedBackdrop(p, 18.5, isDark ? 1.26 : 1.20);
+            float3 blurred = sampleFrostedBackdrop(p, kPanelFrostedBlurDip,
+                                                   isDark ? kPanelFrostedSatDark : kPanelFrostedSatLight);
             col = float4(lerp(col.rgb, blurred, slabMask), max(col.a, slabMask));
         }
 
@@ -315,8 +319,10 @@ float4 PSMain(float4 svPos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
         float2 d = p - oc;
         float dist = length(d);
 
-        // Synchronized ring geometry (identical to clean::computeOrbRingMetrics in glass_theme.hpp)
-        float strokeW = clamp(R * ORB_STROKE_RADIUS_FACTOR, ORB_STROKE_MIN, ORB_STROKE_MAX);
+        // Synchronized ring geometry (strokeWidth supplied by clean::computeOrbRingMetrics in orbGeom.w)
+        float strokeW = (orbGeom.w > 0.0)
+            ? orbGeom.w
+            : clamp(R * ORB_STROKE_RADIUS_FACTOR, ORB_STROKE_MIN, ORB_STROKE_MAX);
         float halfW = strokeW * 0.5;
         float ringR = max(ORB_MIN_RING_RADIUS, R - halfW - ORB_RING_OUTER_MARGIN);
         float cavityR = max(1.0, ringR - halfW);

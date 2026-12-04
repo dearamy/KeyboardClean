@@ -109,13 +109,14 @@ struct GlassPalette {
     // Typography & localized optical edge backing
     ColorRgba textPrimary;
     ColorRgba textSecondary;
+    ColorRgba textOnControl;
+    ColorRgba textSecondaryOnControl;
     ColorRgba textMuted;
     ColorRgba textOnAccent;
     ColorRgba textBackplate;
 
     // Hero Liquid-Crystal Countdown Orb
     ColorRgba sphereCavity;
-    ColorRgba sphereCaustic;
     ColorRgba sphereFresnelEdge;
     ColorRgba progressArcNormal;
     ColorRgba progressArcUrgent;
@@ -138,6 +139,7 @@ struct GlassPalette {
             const auto winBg = ColorRgba::fromColorRef(GetSysColor(COLOR_WINDOW));
             const auto winFg = ColorRgba::fromColorRef(GetSysColor(COLOR_WINDOWTEXT));
             const auto btnBg = ColorRgba::fromColorRef(GetSysColor(COLOR_BTNFACE));
+            const auto btnFg = ColorRgba::fromColorRef(GetSysColor(COLOR_BTNTEXT));
             const auto hiBg = ColorRgba::fromColorRef(GetSysColor(COLOR_HIGHLIGHT));
             const auto hiFg = ColorRgba::fromColorRef(GetSysColor(COLOR_HIGHLIGHTTEXT));
             const auto grayFg = ColorRgba::fromColorRef(GetSysColor(COLOR_GRAYTEXT));
@@ -155,12 +157,13 @@ struct GlassPalette {
 
             p.textPrimary = winFg;
             p.textSecondary = winFg;
+            p.textOnControl = btnFg;
+            p.textSecondaryOnControl = btnFg;
             p.textMuted = grayFg;
             p.textOnAccent = hiFg;
             p.textBackplate = winBg;
 
             p.sphereCavity = winBg;
-            p.sphereCaustic = ColorRgba{0, 0, 0, 0};
             p.sphereFresnelEdge = winFg;
             p.progressArcNormal = hiBg;
             p.progressArcUrgent = hiBg;
@@ -200,12 +203,13 @@ struct GlassPalette {
 
             p.textPrimary = ColorRgba::fromHex(0x090D16, 1.0f);
             p.textSecondary = ColorRgba::fromHex(0x263042, 1.0f);
+            p.textOnControl = p.textPrimary;
+            p.textSecondaryOnControl = p.textSecondary;
             p.textMuted = ColorRgba::fromHex(0x525E70, 1.0f);
             p.textOnAccent = ColorRgba::fromHex(0xFFFFFF, 1.0f);
             p.textBackplate = ColorRgba::fromHex(0xF8FAFC, 0.88f);
 
             p.sphereCavity = ColorRgba::fromHex(0xFFFFFF, p.transparent ? 0.18f : 0.92f);
-            p.sphereCaustic = ColorRgba::fromHex(0x007AFF, 0.25f);
             p.sphereFresnelEdge = ColorRgba::fromHex(0x000000, 0.08f);
             p.progressArcNormal = ColorRgba::fromHex(0x007AFF, p.transparent ? 0.94f : 0.96f);
             p.progressArcUrgent = ColorRgba::fromHex(0xFF9500, p.transparent ? 0.94f : 0.96f);
@@ -243,12 +247,13 @@ struct GlassPalette {
 
             p.textPrimary = ColorRgba::fromHex(0xFAFCFF, 1.0f);
             p.textSecondary = ColorRgba::fromHex(0xE2E8F0, 1.0f);
+            p.textOnControl = p.textPrimary;
+            p.textSecondaryOnControl = p.textSecondary;
             p.textMuted = ColorRgba::fromHex(0xA8B3C4, 1.0f);
             p.textOnAccent = ColorRgba::fromHex(0xFFFFFF, 1.0f);
             p.textBackplate = ColorRgba::fromHex(0x0E1016, 0.88f);
 
             p.sphereCavity = ColorRgba::fromHex(0x0C0E14, p.transparent ? 0.22f : 0.92f);
-            p.sphereCaustic = ColorRgba::fromHex(0x0A84FF, 0.22f);
             p.sphereFresnelEdge = ColorRgba::fromHex(0xFFFFFF, 0.12f);
             p.progressArcNormal = ColorRgba::fromHex(0x0A84FF, p.transparent ? 0.94f : 0.96f);
             p.progressArcUrgent = ColorRgba::fromHex(0xFF9F0A, p.transparent ? 0.94f : 0.96f);
@@ -264,6 +269,18 @@ struct GlassPalette {
         return p;
     }
 };
+
+[[nodiscard]] inline ColorRgba controlForegroundColor(const GlassPalette& p, bool secondary = false) noexcept {
+    return secondary ? p.textSecondaryOnControl : p.textOnControl;
+}
+
+[[nodiscard]] inline ColorRgba keycapForegroundColor(const GlassPalette& p, bool glowing) noexcept {
+    return (p.highContrast && glowing) ? p.textOnAccent : p.textOnControl;
+}
+
+[[nodiscard]] inline ColorRgba selectedCardForegroundColor(const GlassPalette& p, bool secondary = false) noexcept {
+    return p.highContrast ? p.textOnAccent : (secondary ? p.textSecondary : p.textPrimary);
+}
 
 struct DipSize {
     float width = 680.0f;
@@ -412,7 +429,6 @@ struct GlassLayout {
 
     DipRect slabRect{};
     float slabRadius = 36.0f;
-    float slabThickness = 1.5f;
 
     DipRect headerRect{};
     DipRect iconBadgeRect{};
@@ -459,7 +475,6 @@ struct GlassLayout {
     float dialCenterX = 340.0f;
     float dialCenterY = 264.0f;
     float dialOuterRadius = 168.0f;
-    float dialInnerRadius = 162.0f;
     float dialInnerClearRadius = 151.5f;
     float dialSafeChordWidth = 258.0f;
     float dialTargetFontSize = 98.0f;
@@ -495,7 +510,6 @@ struct GlassLayout {
         const float gutterX = L.micro ? 3.0f : (L.compact ? 8.0f : 22.0f);
         const float gutterTop = L.micro ? 3.0f : (L.compact ? 6.0f : 16.0f);
         const float gutterBottom = L.micro ? 4.0f : (L.compact ? 8.0f : 24.0f);
-        L.slabThickness = L.micro ? 1.5f : (L.compact ? 3.5f : 5.5f);
         L.slabRadius = L.micro ? 12.0f : (L.compact ? 24.0f : 38.0f);
         L.slabRect = {
             gutterX,
@@ -734,7 +748,6 @@ struct GlassLayout {
             sphereDiam = std::max(kMicroNoticeSphereDiamDip, std::floor(sphereDiam));
 
             L.dialOuterRadius = sphereDiam * 0.5f;
-            L.dialInnerRadius = std::max(10.0f, L.dialOuterRadius - (L.micro ? 2.0f : 6.0f));
             const OrbRingMetrics ring = computeOrbRingMetrics(L.dialOuterRadius, L.micro);
             L.dialInnerClearRadius = ring.innerClearRadius;
             L.dialCenterX = left + contentW * 0.5f;

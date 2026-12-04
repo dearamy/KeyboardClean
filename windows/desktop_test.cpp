@@ -10,6 +10,8 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstdlib>
+#include <cstring>
 #include <cwchar>
 #include <iostream>
 #include <stdexcept>
@@ -166,6 +168,15 @@ struct MouseLeftUpGuard {
 };
 
 constexpr DWORD kWin11HostBackdropBuild = 22000;
+constexpr int kDefaultMonitorDpi = 96;
+constexpr int kMonitorDpiTypeEffective = 0; // MDT_EFFECTIVE_DPI
+constexpr int kMonitorRectTolerancePx = 2;
+constexpr wchar_t kVirtualDesktopsRegPath[] =
+    L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\VirtualDesktops";
+constexpr wchar_t kVirtualDesktopIdsRegValue[] = L"VirtualDesktopIDs";
+constexpr UINT kUiStallProbeTimeoutMs = 60;
+constexpr auto kUiStallEnterTimeout = 1000ms;
+constexpr DWORD kWrongDesktopGuidMask = 0x5A5A5A5Au;
 using RtlGetVersionFn = LONG(WINAPI*)(OSVERSIONINFOEXW*);
 
 bool isWin11Host() {
@@ -310,11 +321,78 @@ bool probeCurrentDesktopGuid(IVirtualDesktopManager* vdm, GUID& out) {
     return tryProbe(kStandardProbeExStyle, clean::kVirtualDesktopProbeFallbackAttempts);
 }
 
+std::vector<GUID> snapshotVirtualDesktopIds() {
+    std::vector<GUID> ids;
+    DWORD bytes = 0;
+    if (RegGetValueW(HKEY_CURRENT_USER,
+                     kVirtualDesktopsRegPath,
+                     kVirtualDesktopIdsRegValue,
+                     RRF_RT_REG_BINARY,
+                     nullptr,
+                     nullptr,
+                     &bytes) != ERROR_SUCCESS
+        || bytes == 0
+        || (bytes % sizeof(GUID)) != 0) {
+        return ids;
+    }
+    std::vector<BYTE> buf(bytes);
+    DWORD readBytes = bytes;
+    if (RegGetValueW(HKEY_CURRENT_USER,
+                     kVirtualDesktopsRegPath,
+                     kVirtualDesktopIdsRegValue,
+                     RRF_RT_REG_BINARY,
+                     nullptr,
+                     buf.data(),
+                     &readBytes) != ERROR_SUCCESS
+        || readBytes == 0
+        || (readBytes % sizeof(GUID)) != 0) {
+        return ids;
+    }
+    const std::size_t count = readBytes / sizeof(GUID);
+    ids.resize(count);
+    std::memcpy(ids.data(), buf.data(), readBytes);
+    return ids;
+}
+
+bool containsGuid(const std::vector<GUID>& list, const GUID& target) {
+    for (const auto& item : list) {
+        if (clean::guidsEqual(item, target)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+int queryMonitorEffectiveDpi(HMONITOR hMon) {
+    using GetDpiForMonitorFn = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
+    static const GetDpiForMonitorFn fn = []() -> GetDpiForMonitorFn {
+        HMODULE shcore = LoadLibraryW(L"Shcore.dll");
+        if (!shcore) return nullptr;
+        return reinterpret_cast<GetDpiForMonitorFn>(GetProcAddress(shcore, "GetDpiForMonitor"));
+    }();
+    if (fn) {
+        UINT dpiX = 0;
+        UINT dpiY = 0;
+        if (SUCCEEDED(fn(hMon, kMonitorDpiTypeEffective, &dpiX, &dpiY)) && dpiX >= 1u) {
+            return static_cast<int>(dpiX);
+        }
+    }
+    return kDefaultMonitorDpi;
+}
+
+bool rectMatchesWithin(const RECT& actual, const RECT& expected, int tolerancePx) {
+    return std::abs(actual.left - expected.left) <= tolerancePx
+        && std::abs(actual.top - expected.top) <= tolerancePx
+        && std::abs(actual.right - expected.right) <= tolerancePx
+        && std::abs(actual.bottom - expected.bottom) <= tolerancePx;
+}
+
 struct MonitorEntry {
     HMONITOR handle = nullptr;
     RECT work{};
     RECT monitor{};
     bool isPrimary = false;
+    int dpi = kDefaultMonitorDpi;
 };
 
 std::vector<MonitorEntry> enumerateMonitors() {
@@ -330,7 +408,8 @@ std::vector<MonitorEntry> enumerateMonitors() {
                     hMon,
                     mi.rcWork,
                     mi.rcMonitor,
-                    (mi.dwFlags & MONITORINFOF_PRIMARY) != 0
+                    (mi.dwFlags & MONITORINFOF_PRIMARY) != 0,
+                    queryMonitorEffectiveDpi(hMon)
                 });
             }
             return TRUE;
@@ -714,25 +793,20 @@ void testRenderFailureAndDeviceLoss(const wchar_t* exe) {
     const RECT original = clip();
     const bool win11 = isWin11Host();
 
-    // Native resize & DPI-change check: must keep WinRT Composition (on Win11), avoid GDI fallback, and render fresh frames
+    // Native resize check: must keep WinRT Composition (on Win11), avoid GDI fallback, and render fresh frames
     {
         PrimaryProcess app(exe, L"");
         require(until([&] {
             return IsWindowVisible(app.window)
                 && ready(app.window)
                 && queryState(app.window, clean::queryHasPresentedFrame) == 1;
-        }, 3s), "Native resize/DPI app did not become visible & presented");
+        }, 3s), "Native resize app did not become visible & presented");
         require(queryState(app.window, clean::queryUsingGdiFallback) == 0,
                 "Interactive launch unexpectedly entered GDI fallback");
         if (win11) {
             require(queryState(app.window, clean::queryUsingWinRtComp) == 1,
                     "Win11 interactive launch did not initialize WinRT Composition");
         }
-
-        RECT origRect{};
-        require(GetWindowRect(app.window, &origRect) != FALSE, "Could not query initial window rect");
-        const UINT origDpiRaw = GetDpiForWindow(app.window);
-        const WORD origDpi = static_cast<WORD>(origDpiRaw ? origDpiRaw : 96u);
 
         constexpr int kCompactWidthPx = 520;
         constexpr int kCompactHeightPx = 430;
@@ -742,10 +816,20 @@ void testRenderFailureAndDeviceLoss(const wchar_t* exe) {
         require(SetWindowPos(app.window, nullptr, 0, 0, kCompactWidthPx, kCompactHeightPx,
                              SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE) != FALSE,
                 "Compact SetWindowPos resize failed");
+        RECT compactRect{};
+        require(GetWindowRect(app.window, &compactRect) != FALSE
+                && (compactRect.right - compactRect.left) == kCompactWidthPx
+                && (compactRect.bottom - compactRect.top) == kCompactHeightPx,
+                "Compact native resize did not apply expected window dimensions");
         pause(80ms);
         require(SetWindowPos(app.window, nullptr, 0, 0, kNominalWidthPx, kNominalHeightPx,
                              SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE) != FALSE,
                 "Nominal SetWindowPos resize failed");
+        RECT nominalRect{};
+        require(GetWindowRect(app.window, &nominalRect) != FALSE
+                && (nominalRect.right - nominalRect.left) == kNominalWidthPx
+                && (nominalRect.bottom - nominalRect.top) == kNominalHeightPx,
+                "Nominal native resize did not apply expected window dimensions");
         require(until([&] {
             return queryState(app.window, clean::queryGpuFrameCount) > framesBeforeResize;
         }, 2s), "Native resize did not produce fresh GPU frames");
@@ -754,29 +838,6 @@ void testRenderFailureAndDeviceLoss(const wchar_t* exe) {
         if (win11) {
             require(queryState(app.window, clean::queryUsingWinRtComp) == 1,
                     "Native resize lost WinRT Composition on Win11");
-        }
-
-        constexpr WORD kAlternateDpi150 = 144;
-        constexpr WORD kAlternateDpi200 = 192;
-        const WORD targetDpi = (origDpi == kAlternateDpi150) ? kAlternateDpi200 : kAlternateDpi150;
-        const int scaledW = MulDiv(kNominalWidthPx, targetDpi, 96);
-        const int scaledH = MulDiv(kNominalHeightPx, targetDpi, 96);
-        RECT dpiRect{origRect.left, origRect.top, origRect.left + scaledW, origRect.top + scaledH};
-        const LRESULT framesBeforeDpi = queryState(app.window, clean::queryGpuFrameCount);
-        sendMessageChecked(app.window, WM_DPICHANGED, MAKEWPARAM(targetDpi, targetDpi),
-                           reinterpret_cast<LPARAM>(&dpiRect), "Window did not answer WM_DPICHANGED");
-        pause(80ms);
-        RECT restoreRect = origRect;
-        sendMessageChecked(app.window, WM_DPICHANGED, MAKEWPARAM(origDpi, origDpi),
-                           reinterpret_cast<LPARAM>(&restoreRect), "Window did not answer WM_DPICHANGED restore");
-        require(until([&] {
-            return queryState(app.window, clean::queryGpuFrameCount) > framesBeforeDpi;
-        }, 2s), "WM_DPICHANGED cycle did not produce fresh GPU frames");
-        require(queryState(app.window, clean::queryUsingGdiFallback) == 0,
-                "WM_DPICHANGED cycle unexpectedly entered GDI fallback");
-        if (win11) {
-            require(queryState(app.window, clean::queryUsingWinRtComp) == 1,
-                    "WM_DPICHANGED cycle lost WinRT Composition on Win11");
         }
     }
     require(until([] { return FindWindowW(clean::windowClass, nullptr) == nullptr; }, 3s), "Cleanup wait failed");
@@ -864,7 +925,7 @@ void testRenderFailureAndDeviceLoss(const wchar_t* exe) {
         require(until([&] { return ready(app.window); }, 3s), "Could not unlock in GDI fallback");
     }
     require(until([] { return FindWindowW(clean::windowClass, nullptr) == nullptr; }, 3s), "Cleanup wait failed");
-    std::cout << "PASS: native WinRT resize/DPI, render failure gate (preparing & locked), and device-loss recovery/GDI fallback" << std::endl;
+    std::cout << "PASS: native WinRT resize, render failure gate (preparing & locked), and device-loss recovery/GDI fallback" << std::endl;
 }
 
 class TempVirtualDesktopGuard {
@@ -883,19 +944,29 @@ public:
     TempVirtualDesktopGuard& operator=(const TempVirtualDesktopGuard&) = delete;
 
     GUID createTempDesktop() {
+        preExistingDesktops_ = snapshotVirtualDesktopIds();
+        require(!preExistingDesktops_.empty(),
+                "Could not snapshot pre-existing VirtualDesktopIDs before Win+Ctrl+D");
         tapWinCtrlKey('D');
         GUID candidate{};
-        const bool switched = until([&] {
+        const bool createdAndOwned = until([&] {
             GUID cur{};
-            if (probeCurrentDesktopGuid(vdm_, cur)
-                && !clean::isNullGuid(cur)
-                && !clean::guidsEqual(cur, originalDesktop_)) {
-                candidate = cur;
-                return true;
+            if (!probeCurrentDesktopGuid(vdm_, cur)
+                || clean::isNullGuid(cur)
+                || clean::guidsEqual(cur, originalDesktop_)
+                || containsGuid(preExistingDesktops_, cur)) {
+                return false;
             }
-            return false;
+            const auto afterIds = snapshotVirtualDesktopIds();
+            if (afterIds.size() != preExistingDesktops_.size() + 1
+                || !containsGuid(afterIds, cur)) {
+                return false;
+            }
+            candidate = cur;
+            return true;
         }, 3s);
-        require(switched, "Win+Ctrl+D did not create and switch to a temporary Desktop 2");
+        require(createdAndOwned,
+                "Win+Ctrl+D did not positively create and switch to a newly owned temporary Desktop 2");
         tempDesktop_ = candidate;
         created_ = true;
         pause(150ms);
@@ -955,18 +1026,24 @@ private:
         if (probe_ && vdm_ && !clean::isNullGuid(originalDesktop_)) {
             vdm_->MoveWindowToDesktop(probe_, originalDesktop_);
         }
-        // Navigate strictly to tempDesktop_ and verify current == tempDesktop_ (NEVER close originalDesktop_!)
+        // Navigate strictly to tempDesktop_ and re-verify positive ownership before sending Win+Ctrl+F4.
         if (navigateToDesktop(tempDesktop_, true)) {
             GUID cur{};
             if (probeCurrentDesktopGuid(vdm_, cur)
+                && !clean::isNullGuid(cur)
+                && !containsGuid(preExistingDesktops_, cur)
                 && clean::guidsEqual(cur, tempDesktop_)
                 && !clean::guidsEqual(cur, originalDesktop_)) {
                 if (tryTapWinCtrlKey(VK_F4)) {
                     const bool leftTemp = until([&] {
                         GUID now{};
-                        return probeCurrentDesktopGuid(vdm_, now)
-                            && !clean::isNullGuid(now)
-                            && !clean::guidsEqual(now, tempDesktop_);
+                        if (!probeCurrentDesktopGuid(vdm_, now)
+                            || clean::isNullGuid(now)
+                            || clean::guidsEqual(now, tempDesktop_)) {
+                            return false;
+                        }
+                        const auto remainingIds = snapshotVirtualDesktopIds();
+                        return !containsGuid(remainingIds, tempDesktop_);
                     }, 3s);
                     if (leftTemp) {
                         created_ = false;
@@ -993,18 +1070,20 @@ private:
     IVirtualDesktopManager* vdm_ = nullptr;
     GUID originalDesktop_{};
     GUID tempDesktop_{};
+    std::vector<GUID> preExistingDesktops_;
     HWND probe_ = nullptr;
     bool created_ = false;
 };
 
-void testMultiMonitorAndVirtualDesktops(const wchar_t* exe, HWND probe) {
+void testMultiMonitorAndVirtualDesktops(const wchar_t* exe, HWND probe, bool allowVirtualDesktopShortcuts) {
     const auto monitors = enumerateMonitors();
     require(!monitors.empty(), "EnumDisplayMonitors returned no monitors");
+    const bool win11 = isWin11Host();
 
-    MonitorEntry mon1 = monitors.front();
+    MonitorEntry primaryMon = monitors.front();
     for (const auto& m : monitors) {
         if (m.isPrimary) {
-            mon1 = m;
+            primaryMon = m;
             break;
         }
     }
@@ -1028,32 +1107,71 @@ void testMultiMonitorAndVirtualDesktops(const wchar_t* exe, HWND probe) {
         }
     } probeRestore{probe, savedProbeRect, savedCursor};
 
-    // 1. Multi-monitor placement & virtual-screen veil coverage (when >= 2 monitors exist)
+    const int probeW = std::max(1L, savedProbeRect.right - savedProbeRect.left);
+    const int probeH = std::max(1L, savedProbeRect.bottom - savedProbeRect.top);
+    const auto placeProbeOnMonitor = [&](const MonitorEntry& mon, const char* errMsg) {
+        const int x = mon.work.left + std::max(0, static_cast<int>((mon.work.right - mon.work.left) - probeW) / 2);
+        const int y = mon.work.top + std::max(0, static_cast<int>((mon.work.bottom - mon.work.top) - probeH) / 2);
+        require(SetWindowPos(probe, HWND_TOPMOST, x, y, probeW, probeH, SWP_NOACTIVATE) != FALSE, errMsg);
+        focus(probe);
+        require(MonitorFromWindow(probe, MONITOR_DEFAULTTONEAREST) == mon.handle, errMsg);
+    };
+
+    // 1. Multi-monitor placement, real per-monitor DPI transitions, and virtual-screen veil coverage
     if (monitors.size() >= 2) {
+        MonitorEntry mon1 = primaryMon;
         MonitorEntry mon2{};
+        bool foundMixedDpi = false;
         for (const auto& m : monitors) {
-            if (m.handle != mon1.handle) {
+            if (m.handle != primaryMon.handle && m.dpi != primaryMon.dpi) {
+                mon1 = primaryMon;
                 mon2 = m;
+                foundMixedDpi = true;
                 break;
+            }
+        }
+        if (!foundMixedDpi) {
+            for (std::size_t i = 0; i < monitors.size() && !foundMixedDpi; ++i) {
+                for (std::size_t j = i + 1; j < monitors.size(); ++j) {
+                    if (monitors[i].dpi != monitors[j].dpi) {
+                        mon1 = monitors[i];
+                        mon2 = monitors[j];
+                        foundMixedDpi = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!foundMixedDpi) {
+            for (const auto& m : monitors) {
+                if (m.handle != mon1.handle) {
+                    mon2 = m;
+                    break;
+                }
             }
         }
         require(mon2.handle != nullptr, "Could not select secondary monitor");
 
+        const int mon1CenterX = (mon1.work.left + mon1.work.right) / 2;
+        const int mon1CenterY = (mon1.work.top + mon1.work.bottom) / 2;
+        placeProbeOnMonitor(mon1, "Could not place probe onto Monitor 1 before multi-monitor test");
+        require(SetCursorPos(mon1CenterX, mon1CenterY) != FALSE, "Could not move cursor to Monitor 1");
+
         {
             PrimaryProcess app(exe, L"");
-            require(until([&] { return IsWindowVisible(app.window) && ready(app.window); }, 3s),
-                    "Multi-monitor test app did not reach ready");
+            require(until([&] {
+                return IsWindowVisible(app.window)
+                    && ready(app.window)
+                    && queryState(app.window, clean::queryHasPresentedFrame) == 1;
+            }, 3s), "Multi-monitor test app did not reach visible presented ready state");
+            require(MonitorFromWindow(app.window, MONITOR_DEFAULTTONEAREST) == mon1.handle,
+                    "Multi-monitor test app did not deterministically start on Monitor 1");
+            require(static_cast<int>(GetDpiForWindow(app.window)) == mon1.dpi,
+                    "Multi-monitor test app did not start at Monitor 1 native DPI");
             setTargets(app.window, clean::LockTargets::both());
 
-            const int probeW = std::max(1L, savedProbeRect.right - savedProbeRect.left);
-            const int probeH = std::max(1L, savedProbeRect.bottom - savedProbeRect.top);
-            const int mon2X = mon2.work.left + std::max(0, static_cast<int>((mon2.work.right - mon2.work.left) - probeW) / 2);
-            const int mon2Y = mon2.work.top + std::max(0, static_cast<int>((mon2.work.bottom - mon2.work.top) - probeH) / 2);
-            require(SetWindowPos(probe, HWND_TOPMOST, mon2X, mon2Y, probeW, probeH, SWP_NOACTIVATE) != FALSE,
-                    "Could not move probe to Monitor 2");
-            focus(probe);
-            require(MonitorFromWindow(probe, MONITOR_DEFAULTTONEAREST) == mon2.handle,
-                    "Probe did not land on Monitor 2");
+            const LRESULT framesBeforeMon2 = queryState(app.window, clean::queryGpuFrameCount);
+            placeProbeOnMonitor(mon2, "Could not move probe to Monitor 2");
 
             shortcut(true);
             shortcut(false);
@@ -1062,10 +1180,22 @@ void testMultiMonitorAndVirtualDesktops(const wchar_t* exe, HWND probe) {
 
             RECT hudRect{};
             require(GetWindowRect(app.window, &hudRect) != FALSE, "Could not query HUD rect on Monitor 2");
-            const POINT hudCenter{(hudRect.left + hudRect.right) / 2, (hudRect.top + hudRect.bottom) / 2};
-            require(MonitorFromWindow(app.window, MONITOR_DEFAULTTONEAREST) == mon2.handle
-                    && PtInRect(&mon2.work, hudCenter) != FALSE,
-                    "Locked HUD did not open centered inside Monitor 2 work area");
+            const RECT expectedMon2Rect = clean::computeMonitorTargetRect(mon2.work, mon2.dpi, nullptr, true);
+            require(MonitorFromWindow(app.window, MONITOR_DEFAULTTONEAREST) == mon2.handle,
+                    "Locked HUD did not land on Monitor 2");
+            require(static_cast<int>(GetDpiForWindow(app.window)) == mon2.dpi,
+                    "Locked HUD did not adopt Monitor 2 native DPI");
+            require(rectMatchesWithin(hudRect, expectedMon2Rect, kMonitorRectTolerancePx),
+                    "Locked HUD rect on Monitor 2 did not match DPI-scaled centered target within 2px");
+            require(until([&] {
+                return queryState(app.window, clean::queryGpuFrameCount) > framesBeforeMon2;
+            }, 2s), "Locked HUD did not render fresh GPU frame on Monitor 2");
+            require(queryState(app.window, clean::queryUsingGdiFallback) == 0,
+                    "Monitor 2 lock unexpectedly entered GDI fallback");
+            if (win11) {
+                require(queryState(app.window, clean::queryUsingWinRtComp) == 1,
+                        "Monitor 2 lock lost WinRT Composition on Win11");
+            }
 
             HWND veil = FindWindowW(clean::veilWindowClass, nullptr);
             require(veil != nullptr && IsWindowVisible(veil),
@@ -1085,29 +1215,48 @@ void testMultiMonitorAndVirtualDesktops(const wchar_t* exe, HWND probe) {
             require(until([&] { return ready(app.window) && !IsWindowVisible(app.window); }, 3s),
                     "WM_CLOSE did not unlock and hide multi-monitor lock");
 
-            const int mon1CenterX = (mon1.work.left + mon1.work.right) / 2;
-            const int mon1CenterY = (mon1.work.top + mon1.work.bottom) / 2;
+            const LRESULT framesBeforeMon1 = queryState(app.window, clean::queryGpuFrameCount);
             require(SetCursorPos(mon1CenterX, mon1CenterY) != FALSE, "Could not move cursor to Monitor 1");
             command(app.window, clean::trayOpen);
             require(until([&] { return IsWindowVisible(app.window) && ready(app.window); }, 3s),
                     "trayOpen did not reopen Ready window on Monitor 1");
             require(MonitorFromWindow(app.window, MONITOR_DEFAULTTONEAREST) == mon1.handle,
                     "Ready window did not open on Monitor 1 where cursor is located");
+            require(static_cast<int>(GetDpiForWindow(app.window)) == mon1.dpi,
+                    "Ready window did not adopt Monitor 1 native DPI on return");
+            RECT mon1Rect{};
+            require(GetWindowRect(app.window, &mon1Rect) != FALSE, "Could not query Ready rect on Monitor 1");
+            const RECT expectedMon1Rect = clean::computeMonitorTargetRect(mon1.work, mon1.dpi, nullptr, true);
+            require(rectMatchesWithin(mon1Rect, expectedMon1Rect, kMonitorRectTolerancePx),
+                    "Ready window rect on Monitor 1 did not match DPI-scaled centered target within 2px");
+            require(until([&] {
+                return queryState(app.window, clean::queryGpuFrameCount) > framesBeforeMon1;
+            }, 2s), "trayOpen return to Monitor 1 did not render a fresh GPU frame");
+            require(queryState(app.window, clean::queryUsingGdiFallback) == 0,
+                    "Monitor 1 trayOpen unexpectedly entered GDI fallback");
+            if (win11) {
+                require(queryState(app.window, clean::queryUsingWinRtComp) == 1,
+                        "Monitor 1 trayOpen lost WinRT Composition on Win11");
+            }
         }
         require(until([] { return FindWindowW(clean::windowClass, nullptr) == nullptr; }, 3s),
                 "Multi-monitor test instance did not exit cleanly");
 
-        // Restore probe back to Monitor 1 before virtual-desktop check
+        // Restore probe back to primary monitor before virtual-desktop check
         SetWindowPos(probe, HWND_TOPMOST, savedProbeRect.left, savedProbeRect.top,
-                     std::max(1L, savedProbeRect.right - savedProbeRect.left),
-                     std::max(1L, savedProbeRect.bottom - savedProbeRect.top),
-                     SWP_NOACTIVATE);
-        std::cout << "PASS: multi-monitor HUD placement, virtual-screen veil, and trayOpen Monitor 1 return" << std::endl;
+                     probeW, probeH, SWP_NOACTIVATE);
+        std::cout << "PASS: multi-monitor HUD placement, real DPI verification, virtual-screen veil, and trayOpen Monitor 1 return" << std::endl;
+        if (mon1.dpi == mon2.dpi) {
+            std::cout << "INFO: attached monitors share the same DPI (" << mon1.dpi
+                      << " dpi); mixed-DPI placement math is additionally verified deterministically in CleaningSession"
+                      << std::endl;
+        }
     } else {
         std::cout << "INFO: single-monitor host detected; multi-monitor placement assertions skipped" << std::endl;
     }
 
-    // 2. Two virtual desktops on the SAME physical Monitor 1 with wrong-desktop GUID override
+    // 2. Virtual-desktop verification on Monitor 1 (default: non-mutating Desktop 1 check;
+    //    opt-in --allow-virtual-desktop-shortcuts: full 2-desktop Win+Ctrl+D / Win+Ctrl+F4 round-trip)
     IVirtualDesktopManager* vdm = nullptr;
     require(SUCCEEDED(CoCreateInstance(CLSID_VirtualDesktopManager, nullptr, CLSCTX_INPROC_SERVER,
                                        IID_PPV_ARGS(&vdm))) && vdm,
@@ -1118,18 +1267,12 @@ void testMultiMonitorAndVirtualDesktops(const wchar_t* exe, HWND probe) {
     } vdmGuard{vdm};
 
     focus(probe);
-    if (MonitorFromWindow(probe, MONITOR_DEFAULTTONEAREST) != mon1.handle) {
-        const int probeW = std::max(1L, savedProbeRect.right - savedProbeRect.left);
-        const int probeH = std::max(1L, savedProbeRect.bottom - savedProbeRect.top);
-        const int mon1X = mon1.work.left + std::max(0, static_cast<int>((mon1.work.right - mon1.work.left) - probeW) / 2);
-        const int mon1Y = mon1.work.top + std::max(0, static_cast<int>((mon1.work.bottom - mon1.work.top) - probeH) / 2);
-        require(SetWindowPos(probe, HWND_TOPMOST, mon1X, mon1Y, probeW, probeH, SWP_NOACTIVATE) != FALSE,
-                "Could not move probe onto Monitor 1 before virtual-desktop test");
-        focus(probe);
+    if (MonitorFromWindow(probe, MONITOR_DEFAULTTONEAREST) != primaryMon.handle) {
+        placeProbeOnMonitor(primaryMon, "Could not move probe onto Monitor 1 before virtual-desktop test");
     }
-    const int mon1CenterX = (mon1.work.left + mon1.work.right) / 2;
-    const int mon1CenterY = (mon1.work.top + mon1.work.bottom) / 2;
-    SetCursorPos(mon1CenterX, mon1CenterY);
+    const int primaryCenterX = (primaryMon.work.left + primaryMon.work.right) / 2;
+    const int primaryCenterY = (primaryMon.work.top + primaryMon.work.bottom) / 2;
+    SetCursorPos(primaryCenterX, primaryCenterY);
 
     GUID desktop1Guid{};
     require(until([&] {
@@ -1142,6 +1285,65 @@ void testMultiMonitorAndVirtualDesktops(const wchar_t* exe, HWND probe) {
     }, 2s), "Could not query Desktop 1 GUID from probe window");
     const std::wstring desktop1GuidStr = formatGuidBraced(desktop1Guid);
     const HMONITOR probeMon1 = MonitorFromWindow(probe, MONITOR_DEFAULTTONEAREST);
+
+    if (!allowVirtualDesktopShortcuts) {
+        GUID wrongDesktopGuid = desktop1Guid;
+        wrongDesktopGuid.Data1 ^= kWrongDesktopGuidMask;
+        if (clean::isNullGuid(wrongDesktopGuid)) {
+            wrongDesktopGuid.Data1 = 1u;
+        }
+        {
+            PrimaryProcess app(exe, L"--test-override-desktop-id " + formatGuidBraced(wrongDesktopGuid));
+            require(until([&] {
+                return IsWindowVisible(app.window)
+                    && ready(app.window)
+                    && isHwndOnCurrentDesktopIndependent(vdm, app.window)
+                    && !isHwndCloakedIndependent(app.window)
+                    && queryState(app.window, clean::queryHasPresentedFrame) == 1
+                    && queryState(app.window, clean::queryGpuFrameCount) > 0;
+            }, 4s), "Virtual-desktop safety test app did not present visibly & uncloaked on Desktop 1");
+            setTargets(app.window, clean::LockTargets::both());
+
+            focus(probe);
+            SetCursorPos(primaryCenterX, primaryCenterY);
+            shortcut(true);
+            shortcut(false);
+            require(until([&] { return locked(app.window) && IsWindowVisible(app.window); }, 4s),
+                    "Lock shortcut on Desktop 1 did not produce visible locked HUD under wrong-desktop override");
+            require(isHwndOnCurrentDesktopIndependent(vdm, app.window) && !isHwndCloakedIndependent(app.window),
+                    "Locked HUD was cloaked or off-desktop on Desktop 1");
+
+            HWND veil = FindWindowW(clean::veilWindowClass, nullptr);
+            require(veil != nullptr && IsWindowVisible(veil)
+                    && isHwndOnCurrentDesktopIndependent(vdm, veil)
+                    && !isHwndCloakedIndependent(veil),
+                    "Fullscreen veil was not visible and uncloaked on Desktop 1");
+            require(queryState(app.window, clean::queryVeilVisible) == 1,
+                    "App did not report veil visible on Desktop 1");
+
+            PostMessageW(app.window, WM_CLOSE, 0, 0);
+            require(until([&] {
+                return ready(app.window)
+                    && !IsWindowVisible(app.window)
+                    && queryState(app.window, clean::queryPendingCancelToken) == 0;
+            }, 3s), "WM_CLOSE on Desktop 1 did not unlock and hide");
+
+            command(app.window, clean::trayOpen);
+            require(until([&] {
+                return IsWindowVisible(app.window)
+                    && ready(app.window)
+                    && isHwndOnCurrentDesktopIndependent(vdm, app.window)
+                    && !isHwndCloakedIndependent(app.window)
+                    && queryState(app.window, clean::queryHasPresentedFrame) == 1;
+            }, 4s), "trayOpen on Desktop 1 did not reopen Ready window visibly and uncloaked");
+        }
+        require(until([] { return FindWindowW(clean::windowClass, nullptr) == nullptr; }, 3s),
+                "Desktop 1 virtual-desktop test instance did not exit cleanly");
+        focus(probe);
+        std::cout << "PASS: Desktop 1 uncloaked HUD/veil/trayOpen membership with wrong-desktop GUID override" << std::endl;
+        std::cout << "INFO: pass --allow-virtual-desktop-shortcuts to enable the disposable 2-desktop Win+Ctrl+D / Win+Ctrl+F4 round-trip" << std::endl;
+        return;
+    }
 
     TempVirtualDesktopGuard desktopGuard(vdm, desktop1Guid, probe);
     {
@@ -1176,7 +1378,7 @@ void testMultiMonitorAndVirtualDesktops(const wchar_t* exe, HWND probe) {
         focus(probe);
         require(MonitorFromWindow(probe, MONITOR_DEFAULTTONEAREST) == monBefore,
                 "Probe window changed physical monitor when moved to Desktop 2");
-        SetCursorPos(mon1CenterX, mon1CenterY);
+        SetCursorPos(primaryCenterX, primaryCenterY);
 
         // Trigger full lock shortcut on Desktop 2 despite --test-override-desktop-id pointing at Desktop 1!
         shortcut(true);
@@ -1230,7 +1432,7 @@ void testMultiMonitorAndVirtualDesktops(const wchar_t* exe, HWND probe) {
             return isHwndOnCurrentDesktopIndependent(vdm, probe) && !isHwndCloakedIndependent(probe);
         }, 2s), "Probe did not land uncloaked back on Desktop 1");
         focus(probe);
-        SetCursorPos(mon1CenterX, mon1CenterY);
+        SetCursorPos(primaryCenterX, primaryCenterY);
 
         const LRESULT clear2 = queryState(app.window, clean::queryPresentedFrameClearCount);
         const LRESULT frames2 = queryState(app.window, clean::queryGpuFrameCount);
@@ -1499,7 +1701,7 @@ void testAutoHideAndSessionEdgeCases(const wchar_t* exe, HWND probe) {
     require(until([] { return FindWindowW(clean::windowClass, nullptr) == nullptr; }, 3s),
             "Esc-during-preparing test instance did not exit cleanly");
 
-    // (b) Shortcut launched from hidden --background --test-fail-render-preparing shows non-topmost notice window
+    // (b) Shortcut launched from hidden --background --test-fail-render-preparing shows non-topmost, non-activating notice window
     focus(probe);
     {
         PrimaryProcess app(exe, L"--background --test-fail-render-preparing");
@@ -1513,6 +1715,8 @@ void testAutoHideAndSessionEdgeCases(const wchar_t* exe, HWND probe) {
                 && ready(app.window)
                 && hasText(app.window, clean::statusText, L"KeyboardClean could not display");
         }, 4s), "Render failure from hidden background did not reveal non-topmost error notice window");
+        require(GetForegroundWindow() == probe,
+                "Worker-generated error notice unexpectedly stole foreground focus from probe");
         const RECT afterClip = clip();
         require(EqualRect(&original, &afterClip), "Hidden preparing render failure left cursor confined");
     }
@@ -1595,8 +1799,10 @@ void testAutoHideAndSessionEdgeCases(const wchar_t* exe, HWND probe) {
         command(app.window, clean::startButton);
         require(until([&] { return ready(app.window) && !IsWindowVisible(app.window); }, 3s),
                 "Stale trayEnd setup did not unlock and auto-hide");
-        sendMessageChecked(app.window, WM_COMMAND, static_cast<WPARAM>(clean::trayEnd),
-                           static_cast<LPARAM>(staleSid), "Window did not answer stale trayEnd");
+        sendMessageChecked(app.window, clean::testEnqueueTrayCommandMessage,
+                           static_cast<WPARAM>(clean::trayEnd),
+                           static_cast<LPARAM>(staleSid),
+                           "Window did not answer testEnqueueTrayCommandMessage for stale trayEnd");
         pause(200ms);
         require(ready(app.window) && !locked(app.window) && !IsWindowVisible(app.window),
                 "Stale trayEnd unexpectedly started a new session or showed window");
@@ -1722,9 +1928,17 @@ void testAutoHideAndSessionEdgeCases(const wchar_t* exe, HWND probe) {
                 "UI-stall test did not confine cursor");
         require(GetForegroundWindow() == probe, "UI-stall lock unexpectedly stole focus from probe");
 
-        const auto stallStart = Clock::now();
         require(PostMessageW(app.window, clean::testStallUiMessage, kTestUiStallMs, 0) != FALSE,
                 "PostMessageW testStallUiMessage failed");
+        require(until([&] {
+            DWORD_PTR ignored = 0;
+            SetLastError(0);
+            const LRESULT answered = SendMessageTimeoutW(
+                app.window, WM_NULL, 0, 0, SMTO_ABORTIFHUNG, kUiStallProbeTimeoutMs, &ignored);
+            return answered == 0 && GetLastError() == ERROR_TIMEOUT;
+        }, kUiStallEnterTimeout),
+                "UI thread did not enter testStallUiMessage stall");
+        const auto stallStart = Clock::now();
 
         require(until([&] {
             const RECT cur = clip();
@@ -1958,13 +2172,13 @@ void testMainFlows(const wchar_t* exe, HWND probe, bool recoveryOnly) {
     std::cout << "PASS: forced exit restores cursor bounds and input" << std::endl;
 }
 
-void runAll(const wchar_t* exe, HWND probe, bool recoveryOnly) {
+void runAll(const wchar_t* exe, HWND probe, bool recoveryOnly, bool allowVirtualDesktopShortcuts) {
     require(FindWindowW(clean::windowClass, nullptr) == nullptr,
             "Close any running KeyboardClean instance before testing");
     const auto runBefore = snapshotRealRunValue();
     testBackgroundAndSecondInstance(exe, probe);
     testRenderFailureAndDeviceLoss(exe);
-    testMultiMonitorAndVirtualDesktops(exe, probe);
+    testMultiMonitorAndVirtualDesktops(exe, probe, allowVirtualDesktopShortcuts);
     testUiAutomationAndSettings(exe, probe);
     testAutoHideAndSessionEdgeCases(exe, probe);
     testMainFlows(exe, probe, recoveryOnly);
@@ -1974,8 +2188,19 @@ void runAll(const wchar_t* exe, HWND probe, bool recoveryOnly) {
 }
 
 int wmain(int argc, wchar_t** argv) {
-    const bool recoveryOnly = argc == 3 && std::wstring_view(argv[2]) == L"--recovery-only";
-    if (argc != 2 && !recoveryOnly) return 2;
+    if (argc < 2) return 2;
+    bool recoveryOnly = false;
+    bool allowVirtualDesktopShortcuts = false;
+    for (int i = 2; i < argc; ++i) {
+        const std::wstring_view arg(argv[i]);
+        if (arg == L"--recovery-only") {
+            recoveryOnly = true;
+        } else if (arg == L"--allow-virtual-desktop-shortcuts") {
+            allowVirtualDesktopShortcuts = true;
+        } else {
+            return 2;
+        }
+    }
     gSettingsKey = L"Software\\KeyboardClean\\DesktopTest_" + std::to_wstring(GetCurrentProcessId());
     RegDeleteTreeW(HKEY_CURRENT_USER, gSettingsKey.c_str());
 
@@ -2002,7 +2227,7 @@ int wmain(int argc, wchar_t** argv) {
     }
     int status = 0;
     try {
-        runAll(argv[1], probe, recoveryOnly);
+        runAll(argv[1], probe, recoveryOnly, allowVirtualDesktopShortcuts);
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << std::endl;
         status = 1;
