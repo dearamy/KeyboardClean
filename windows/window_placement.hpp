@@ -401,9 +401,7 @@ struct VeilProgress {
     }
 
     if (prog.attemptedMove && !prog.recreated) {
-        if (prog.moveCallFailed
-            || (obs.presence == VirtualDesktopPresence::onOtherDesktop
-                && obs.moveElapsedMs >= kVeilMoveFallbackAfterMs)) {
+        if (prog.moveCallFailed || obs.moveElapsedMs >= kVeilMoveFallbackAfterMs) {
             return VeilSettleAction::recoverRecreate;
         }
         return VeilSettleAction::wait;

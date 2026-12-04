@@ -203,6 +203,8 @@ constexpr auto kVeilSettleWaitTimeout = 2s;
 constexpr auto kVeilSettleObserveTimeout = 3s;
 constexpr auto kDiagnosticsFlushTimeout = 3s;
 constexpr wchar_t kDelayRevealTestArgs[] = L"--background --test-hooks --test-delay-reveal-ms 250";
+constexpr wchar_t kInjectTrayOpenDuringRenderArgs[] =
+    L"--background --test-hooks --test-delay-reveal-ms 150 --test-inject-tray-open-during-render";
 constexpr wchar_t kForceVeilSettleTimeoutArgs[] = L"--background --test-hooks --test-force-veil-settle-timeout";
 constexpr wchar_t kDiagnosticsSubdirApp[] = L"KeyboardClean";
 constexpr wchar_t kDiagnosticsSubdirLogs[] = L"Logs";
@@ -2513,7 +2515,69 @@ void testRevealAndVeilSettleLifecycle(const wchar_t* exe, HWND probe) {
     require(until([] { return FindWindowW(clean::windowClass, nullptr) == nullptr; }, kUnlockHideTimeout),
             "Delayed-reveal trayOpen test instance did not exit cleanly");
 
-    std::cout << "PASS: forced veil settle expiry & failure_stage log, hidden first reveal, delayed-reveal trayOpen stashed verifySeq preservation, and input restoration" << std::endl;
+    // 4. Delayed reveal + synchronous in-render openFromTray (--test-inject-tray-open-during-render):
+    //    proves a same-session openFromTray replacement invoked while renderInProgress_ == true
+    //    with a stashed verifySeq coalesces into deferredShow_, replays show() + finishReveal()
+    //    with fresh ownership and deadline after the outer render unwinds, confirms verifySeq
+    //    to enter locked with topmost HUD and settled veil, and restores keyboard & mouse input on WM_CLOSE.
+    focus(probe);
+    {
+        PrimaryProcess app(exe, kInjectTrayOpenDuringRenderArgs);
+        pause(kBackgroundSettlePause);
+        require(!IsWindowVisible(app.window) && GetForegroundWindow() == probe,
+                "In-render trayOpen background launch unexpectedly showed window or stole focus");
+        setTargets(app.window, clean::LockTargets::both());
+        focus(probe);
+
+        shortcut(true);
+        shortcut(false);
+        require(until([&] {
+            return queryState(app.window, clean::queryPendingRevealActive) == 1
+                && queryState(app.window, clean::queryStashedVerifyActive) == 1;
+        }, kPreparingAppearTimeout),
+                "In-render trayOpen test did not observe active PendingReveal with stashed verifySeq before reveal completion");
+
+        require(until([&] { return locked(app.window) && IsWindowVisible(app.window); }, kLockEnterTimeout),
+                "In-render openFromTray during renderInProgress_ lost stashed verifySeq or prevented transition to locked");
+        require(isTopmost(app.window),
+                "Locked HUD after in-render trayOpen was not WS_EX_TOPMOST");
+        require(GetForegroundWindow() == probe,
+                "Locked HUD after in-render trayOpen stole foreground focus from probe");
+        require(isHwndOnCurrentDesktopIndependent(vdm, app.window) && !isHwndCloakedIndependent(app.window),
+                "Locked HUD after in-render trayOpen was cloaked or off-desktop");
+        waitForVeilSettled(
+            vdm, app.window,
+            "Fullscreen veil after in-render trayOpen did not settle visibly, topmost, directly below HUD, and uncloaked");
+        require(queryState(app.window, clean::queryPendingRevealActive) == 0
+                && queryState(app.window, clean::queryStashedVerifyActive) == 0,
+                "Pending reveal or stashed verifySeq remained active after entering locked via deferred finishReveal");
+        require(queryState(app.window, clean::queryHasPresentedFrame) == 1,
+                "Locked HUD after in-render trayOpen did not present a frame");
+
+        PostMessageW(app.window, WM_CLOSE, 0, 0);
+        require(until([&] {
+            return ready(app.window)
+                && !IsWindowVisible(app.window)
+                && queryState(app.window, clean::queryVeilVisible) == 0
+                && queryState(app.window, clean::queryPendingCancelToken) == 0;
+        }, kUnlockHideTimeout), "WM_CLOSE after in-render trayOpen lock did not unlock and auto-hide to tray");
+        const RECT restored3 = clip();
+        require(EqualRect(&original, &restored3) != FALSE,
+                "In-render trayOpen unlock did not restore cursor bounds");
+        require(GetForegroundWindow() == probe,
+                "In-render trayOpen unlock changed foreground away from probe");
+        {
+            const int keysBefore3 = keys;
+            const int clicksBefore3 = clicks;
+            sendProbe(probe);
+            require(keys > keysBefore3 && clicks > clicksBefore3,
+                    "In-render trayOpen unlock did not restore keyboard and mouse input on probe");
+        }
+    }
+    require(until([] { return FindWindowW(clean::windowClass, nullptr) == nullptr; }, kUnlockHideTimeout),
+            "In-render trayOpen test instance did not exit cleanly");
+
+    std::cout << "PASS: forced veil settle expiry & failure_stage log, hidden first reveal, delayed-reveal trayOpen and in-render deferred finishReveal stashed verifySeq preservation, and input restoration" << std::endl;
 }
 
 void testMainFlows(const wchar_t* exe, HWND probe, bool recoveryOnly) {

@@ -3603,7 +3603,7 @@ bool GlassRenderer::render(const GlassViewModel& vm, const GlassLayout& layout) 
     if (!dc) return false;
     const bool ok = paintFallbackGdi(dc, vm, layout, true);
     ReleaseDC(targetHwnd, dc);
-    return ok;
+    return ok && hasPresentedFrame_ && !gdiSurfaceHidden_;
 }
 
 bool GlassRenderer::renderGpuFrame(const GlassViewModel& vm, const GlassLayout& layout) {
@@ -4449,6 +4449,9 @@ bool GlassRenderer::paintFallbackGdi(HDC dc, const GlassViewModel& vm, const Gla
             return false;
         }
         hasPresentedFrame_ = false;
+        if (fullSurfacePaint) {
+            return false;
+        }
         return blitted != FALSE;
     }
 

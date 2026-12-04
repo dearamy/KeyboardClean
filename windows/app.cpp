@@ -93,6 +93,7 @@ struct LaunchOptions {
     bool testSimulateDeviceLoss = false;
     bool testSimulateDeviceLossGdi = false;
     bool testForceVeilSettleTimeout = false;
+    bool testInjectTrayOpenDuringRender = false;
     DWORD testDelayRevealMs = 0;
     std::optional<std::chrono::milliseconds> testLockDuration;
     std::wstring settingsKey;
@@ -120,6 +121,8 @@ LaunchOptions parseOptions(const wchar_t* cmdLine) {
             opts.testSimulateDeviceLossGdi = true;
         } else if (arg == L"--test-force-veil-settle-timeout") {
             opts.testForceVeilSettleTimeout = true;
+        } else if (arg == L"--test-inject-tray-open-during-render") {
+            opts.testInjectTrayOpenDuringRender = true;
         } else if (arg == L"--test-delay-reveal-ms" && i + 1 < argc) {
             const wchar_t* raw = argv[++i];
             wchar_t* end = nullptr;
@@ -438,6 +441,16 @@ private:
         std::uint32_t sessionId = 0;
     };
 
+    struct DeferredShowRequest {
+        bool pending = false;
+        WindowRevealMode revealMode = WindowRevealMode::interactiveActivate;
+        MonitorFollow follow = MonitorFollow::none;
+        HMONITOR preferredMonitor = nullptr;
+        std::uint32_t expectedSessionId = 0;
+        std::uint64_t expectedOpenSeq = 0;
+        bool isNewSessionForHud = false;
+    };
+
     enum class RendererState {
         uninitialized,
         initializing,
@@ -461,6 +474,9 @@ private:
     bool isHwndVisibleOnActiveDesktop(HWND hwnd) const;
     bool isVeilVisibleOnActiveDesktop(HWND veil) const;
     bool isHudVisibleForPhase() const;
+    bool hasVisiblePresentedFrame() const;
+    bool retirePresentedFrameLocked();
+    bool retirePresentedFrameForActiveReveal(std::uint64_t gen);
     bool isRenderSuppressed() const { return destroying_ || suppressingRender_ || pendingReveal_.active; }
     bool stillValidToReveal(const PendingReveal& req) const;
     void destroyRevealProbe(PendingReveal& r);
@@ -566,12 +582,16 @@ private:
     PendingReveal pendingReveal_{};
     PendingVeilSettle pendingVeilSettle_{};
     StashedHudVerify stashedVerify_{};
+    bool retiringPresentedFrame_ = false;
+    DeferredShowRequest deferredShow_{};
+    std::optional<PendingReveal> deferredFinishReveal_;
     bool suppressingRender_ = false;
     bool renderInProgress_ = false;
     bool deferredRenderRequested_ = false;
     std::uint32_t readyFramePaintCount_ = 0;
     bool testInjectedLockBeforeRestoreOnce_ = false;
     bool testInjectedLockDuringOpenOnce_ = false;
+    bool testInjectedTrayOpenDuringRenderOnce_ = false;
 
     ULONGLONG lastSecondTick_ = 0;
     ULONGLONG lastAnimTick_ = 0;
@@ -1223,6 +1243,12 @@ bool App::ensureRendererInitialized() {
         renderer_.shutdown();
         rendererState_ = RendererState::uninitialized;
         reentrantPaintDuringInit_ = false;
+        if (deferredFinishReveal_.has_value()) {
+            const PendingReveal deferredReq = *std::exchange(deferredFinishReveal_, std::nullopt);
+            if (!destroying_) {
+                failReveal(deferredReq, RenderFailureStage::frameRender);
+            }
+        }
         return false;
     }
 
@@ -1396,6 +1422,69 @@ bool App::isHudVisibleForPhase() const {
     return true;
 }
 
+bool App::hasVisiblePresentedFrame() const {
+    return isRendererReady() && renderer_.hasPresentedFrame() && !renderer_.isGdiSurfaceHidden();
+}
+
+bool App::retirePresentedFrameLocked() {
+    if (!isRendererReady()) return true;
+    ScopedBoolFlag retiring(retiringPresentedFrame_);
+    ScopedRenderSuppress suppress(suppressingRender_);
+    return renderer_.clearPresentedFrame();
+}
+
+bool App::retirePresentedFrameForActiveReveal(std::uint64_t gen) {
+    if (!isRendererReady() || !renderer_.hasPresentedFrame()) {
+        return true;
+    }
+    const bool cleared = retirePresentedFrameLocked();
+    if (deferredShow_.pending) {
+        DeferredShowRequest deferred = std::exchange(deferredShow_, {});
+        if (cleared) {
+            if (pendingReveal_.active && pendingReveal_.generation == gen && gen == activeRevealGeneration_) {
+                if (deferred.revealMode == WindowRevealMode::hudTopmostNoActivate
+                    && pendingReveal_.revealMode == WindowRevealMode::hudTopmostNoActivate
+                    && deferred.expectedSessionId == pendingReveal_.expectedSessionId) {
+                    deferred.isNewSessionForHud = deferred.isNewSessionForHud || pendingReveal_.isNewSessionForHud;
+                }
+                cancelPendingReveal(false);
+            }
+            if (!destroying_) {
+                show(deferred.revealMode,
+                     deferred.follow,
+                     deferred.preferredMonitor,
+                     deferred.expectedSessionId,
+                     deferred.expectedOpenSeq,
+                     deferred.isNewSessionForHud);
+            }
+            return false;
+        }
+        if (pendingReveal_.active && pendingReveal_.generation == gen && gen == activeRevealGeneration_) {
+            const PendingReveal failedReq = pendingReveal_;
+            cancelPendingReveal(false);
+            failReveal(failedReq, RenderFailureStage::frameRetirement);
+        }
+        if (!destroying_ && deferred.revealMode != WindowRevealMode::hudTopmostNoActivate) {
+            show(deferred.revealMode,
+                 deferred.follow,
+                 deferred.preferredMonitor,
+                 deferred.expectedSessionId,
+                 deferred.expectedOpenSeq,
+                 deferred.isNewSessionForHud);
+        }
+        return false;
+    }
+    if (!cleared) {
+        if (pendingReveal_.active && pendingReveal_.generation == gen && gen == activeRevealGeneration_) {
+            const PendingReveal failedReq = pendingReveal_;
+            cancelPendingReveal(false);
+            failReveal(failedReq, RenderFailureStage::frameRetirement);
+        }
+        return false;
+    }
+    return true;
+}
+
 bool App::stillValidToReveal(const PendingReveal& req) const {
     if (destroying_ || !window_) return false;
     const bool isHud = (req.revealMode == WindowRevealMode::hudTopmostNoActivate);
@@ -1464,6 +1553,7 @@ RevealObservation App::sampleRevealObservation(const PendingReveal& req) const {
             std::min<ULONGLONG>(now - req.lastMoveAttemptTick, kVirtualDesktopRevealDeadlineMs));
     }
     if (options_.testHooks && options_.testDelayRevealMs > 0
+        && !testInjectedTrayOpenDuringRenderOnce_
         && req.revealMode == WindowRevealMode::hudTopmostNoActivate
         && obs.elapsedMs < options_.testDelayRevealMs) {
         obs.cloaked = true;
@@ -1488,8 +1578,27 @@ void App::show(WindowRevealMode revealMode, MonitorFollow follow, HMONITOR prefe
 
     if (!stillValidToReveal(req)) return;
 
+    if (retiringPresentedFrame_ || renderInProgress_) {
+        const bool preserveNewSession = deferredShow_.pending
+            && deferredShow_.isNewSessionForHud
+            && deferredShow_.revealMode == WindowRevealMode::hudTopmostNoActivate
+            && revealMode == WindowRevealMode::hudTopmostNoActivate
+            && deferredShow_.expectedSessionId == expectedSessionId;
+        deferredShow_ = DeferredShowRequest{
+            true,
+            revealMode,
+            follow,
+            preferredMonitor,
+            expectedSessionId,
+            expectedOpenSeq,
+            isNewSessionForHud || preserveNewSession
+        };
+        return;
+    }
+
     const std::uint64_t gen = ++revealGenerationSeq_;
     activeRevealGeneration_ = gen;
+    deferredFinishReveal_.reset();
     req.generation = gen;
     cancelPendingReveal(false);
     cancelPendingVeilSettle();
@@ -1505,11 +1614,13 @@ void App::show(WindowRevealMode revealMode, MonitorFollow follow, HMONITOR prefe
     enum class PreFinishOutcome {
         aborted,
         completeNow,
+        replayDeferredShow,
         failFrameRetirement,
         failDeadline,
         needsPending
     };
     PreFinishOutcome outcome = PreFinishOutcome::aborted;
+    DeferredShowRequest deferredAfterRetire{};
 
     do {
         ScopedRenderSuppress suppress(suppressingRender_);
@@ -1548,8 +1659,21 @@ void App::show(WindowRevealMode revealMode, MonitorFollow follow, HMONITOR prefe
             if (IsWindowVisible(window_)) {
                 hideWindowNoActivate(window_, true);
             }
-            if (isRendererReady()) {
-                if (!renderer_.clearPresentedFrame()) {
+            if (isRendererReady() && renderer_.hasPresentedFrame()) {
+                const bool cleared = retirePresentedFrameLocked();
+                if (deferredShow_.pending) {
+                    deferredAfterRetire = std::exchange(deferredShow_, {});
+                    if (cleared
+                        && req.isNewSessionForHud
+                        && deferredAfterRetire.revealMode == WindowRevealMode::hudTopmostNoActivate
+                        && deferredAfterRetire.expectedSessionId == req.expectedSessionId) {
+                        deferredAfterRetire.isNewSessionForHud = true;
+                    }
+                    outcome = cleared ? PreFinishOutcome::replayDeferredShow
+                                      : PreFinishOutcome::failFrameRetirement;
+                    break;
+                }
+                if (!cleared) {
                     outcome = PreFinishOutcome::failFrameRetirement;
                     break;
                 }
@@ -1694,8 +1818,27 @@ void App::show(WindowRevealMode revealMode, MonitorFollow follow, HMONITOR prefe
     case PreFinishOutcome::completeNow:
         finishReveal(req);
         return;
+    case PreFinishOutcome::replayDeferredShow:
+        if (!destroying_ && deferredAfterRetire.pending) {
+            show(deferredAfterRetire.revealMode,
+                 deferredAfterRetire.follow,
+                 deferredAfterRetire.preferredMonitor,
+                 deferredAfterRetire.expectedSessionId,
+                 deferredAfterRetire.expectedOpenSeq,
+                 deferredAfterRetire.isNewSessionForHud);
+        }
+        return;
     case PreFinishOutcome::failFrameRetirement:
         failReveal(req, RenderFailureStage::frameRetirement);
+        if (!destroying_ && deferredAfterRetire.pending
+            && deferredAfterRetire.revealMode != WindowRevealMode::hudTopmostNoActivate) {
+            show(deferredAfterRetire.revealMode,
+                 deferredAfterRetire.follow,
+                 deferredAfterRetire.preferredMonitor,
+                 deferredAfterRetire.expectedSessionId,
+                 deferredAfterRetire.expectedOpenSeq,
+                 deferredAfterRetire.isNewSessionForHud);
+        }
         return;
     case PreFinishOutcome::failDeadline:
         failReveal(req, RenderFailureStage::hudDesktopPlacement);
@@ -1810,21 +1953,7 @@ void App::executeRevealAction(std::uint64_t gen) {
     }
 
     case RevealStepAction::migrateRegistry: {
-        if (isRendererReady() && renderer_.hasPresentedFrame()) {
-            bool cleared = false;
-            {
-                ScopedRenderSuppress suppress(suppressingRender_);
-                cleared = renderer_.clearPresentedFrame();
-            }
-            if (!cleared) {
-                if (pendingReveal_.active && pendingReveal_.generation == gen && gen == activeRevealGeneration_) {
-                    const PendingReveal failedReq = pendingReveal_;
-                    cancelPendingReveal(false);
-                    failReveal(failedReq, RenderFailureStage::frameRetirement);
-                }
-                return;
-            }
-        }
+        if (!retirePresentedFrameForActiveReveal(gen)) return;
         if (!stillOwnsValidBeforeDeadline()) return;
 
         GUID regGuid{};
@@ -1966,21 +2095,7 @@ void App::executeRevealAction(std::uint64_t gen) {
     }
 
     case RevealStepAction::migrateProbe: {
-        if (isRendererReady() && renderer_.hasPresentedFrame()) {
-            bool cleared = false;
-            {
-                ScopedRenderSuppress suppress(suppressingRender_);
-                cleared = renderer_.clearPresentedFrame();
-            }
-            if (!cleared) {
-                if (pendingReveal_.active && pendingReveal_.generation == gen && gen == activeRevealGeneration_) {
-                    const PendingReveal failedReq = pendingReveal_;
-                    cancelPendingReveal(false);
-                    failReveal(failedReq, RenderFailureStage::frameRetirement);
-                }
-                return;
-            }
-        }
+        if (!retirePresentedFrameForActiveReveal(gen)) return;
         if (!stillOwnsValidBeforeDeadline()) return;
 
         const bool mainActive = isMainWindowActiveOnDesktop(
@@ -2038,6 +2153,20 @@ void App::finishReveal(const PendingReveal& req) {
             failReveal(req, RenderFailureStage::hudDesktopPlacement);
         }
         return true;
+    };
+    const auto parkDeferredFinishReveal = [&]() {
+        if (req.generation == activeRevealGeneration_ && !pendingReveal_.active && !destroying_
+            && !abortIfExpired()) {
+            deferredFinishReveal_ = req;
+            deferredRenderRequested_ = true;
+            if (!renderInProgress_) {
+                if (rendererState_ == RendererState::initializing) {
+                    reentrantPaintDuringInit_ = true;
+                } else if (window_ && IsWindowVisible(window_)) {
+                    InvalidateRect(window_, nullptr, FALSE);
+                }
+            }
+        }
     };
 
     if (req.generation != activeRevealGeneration_ || pendingReveal_.active || !stillValidToReveal(req)) {
@@ -2120,9 +2249,10 @@ void App::finishReveal(const PendingReveal& req) {
             return;
         }
         if (renderRes == RenderFrameResult::deferred) {
+            parkDeferredFinishReveal();
             return;
         }
-        if (renderRes == RenderFrameResult::failed) {
+        if (renderRes == RenderFrameResult::failed || !hasVisiblePresentedFrame()) {
             worker_.cancelSession(req.expectedSessionId, Issue::renderFailed,
                                   RenderFailureStage::frameRender);
             return;
@@ -2149,6 +2279,11 @@ void App::finishReveal(const PendingReveal& req) {
 
         syncAnimationTimer();
         if (phase_ == Phase::preparing && liveSnap.phase == Phase::preparing) {
+            if (!hasVisiblePresentedFrame()) {
+                worker_.cancelSession(req.expectedSessionId, Issue::renderFailed,
+                                      RenderFailureStage::frameRender);
+                return;
+            }
             std::uint32_t verifySeq = 0;
             if (stashedVerify_.consume(req.expectedSessionId, req.entryCloseSeq, verifySeq)) {
                 worker_.confirmHudRendered(req.expectedSessionId, verifySeq);
@@ -2180,15 +2315,20 @@ void App::finishReveal(const PendingReveal& req) {
         if (abortIfExpired()) {
             return;
         }
-        renderCurrentFrame();
+        const RenderFrameResult renderRes = renderCurrentFrame();
+        if (renderRes == RenderFrameResult::deferred) {
+            parkDeferredFinishReveal();
+            return;
+        }
         syncAnimationTimer();
     }
 }
 
 void App::failReveal(const PendingReveal& req, RenderFailureStage stage) {
-    if (req.generation != activeRevealGeneration_) {
+    if (destroying_ || req.generation != activeRevealGeneration_) {
         return;
     }
+    deferredFinishReveal_.reset();
     cancelPendingVeilSettle();
     hideWindowNoActivate(veil_, false);
     hideWindowNoActivate(window_, true);
@@ -2228,6 +2368,8 @@ void App::openFromTray(HMONITOR preferredMonitor) {
 void App::hideWindowSurface() {
     ScopedRenderSuppress suppress(suppressingRender_);
     activeRevealGeneration_ = ++revealGenerationSeq_;
+    deferredShow_ = {};
+    deferredFinishReveal_.reset();
     cancelPendingVeilSettle();
     cancelPendingReveal(false);
     isActive_ = false;
@@ -2257,6 +2399,8 @@ void App::hideWindowSurface() {
 
 void App::hideToTray() {
     ScopedRenderSuppress suppress(suppressingRender_);
+    deferredShow_ = {};
+    deferredFinishReveal_.reset();
     cancelPendingVeilSettle();
     cancelPendingReveal(false);
     stashedVerify_.clear();
@@ -2433,6 +2577,14 @@ App::RenderFrameResult App::renderCurrentFrame(bool callerHandlesStashedVerify) 
     if (suppressingRender_ || pendingReveal_.active || rendererState_ == RendererState::initializing) {
         return RenderFrameResult::deferred;
     }
+    if (deferredFinishReveal_.has_value()) {
+        const PendingReveal deferredReq = *std::exchange(deferredFinishReveal_, std::nullopt);
+        deferredRenderRequested_ = false;
+        if (!destroying_ && !pendingReveal_.active && deferredReq.generation == activeRevealGeneration_) {
+            finishReveal(deferredReq);
+            return RenderFrameResult::deferred;
+        }
+    }
     if (!IsWindowVisible(window_)) return RenderFrameResult::failed;
     if (options_.testFailRenderPreparing && phase_ == Phase::preparing) {
         ++renderFailCount_;
@@ -2481,11 +2633,46 @@ App::RenderFrameResult App::renderCurrentFrame(bool callerHandlesStashedVerify) 
             if (phase_ == Phase::ready || phase_ == Phase::draining) {
                 ++readyFramePaintCount_;
             }
+            if (options_.testHooks && options_.testInjectTrayOpenDuringRender
+                && !testInjectedTrayOpenDuringRenderOnce_ && phase_ == Phase::preparing) {
+                testInjectedTrayOpenDuringRenderOnce_ = true;
+                openFromTray(nullptr);
+            }
+            if (deferredShow_.pending || deferredFinishReveal_.has_value()) {
+                break;
+            }
             if (!deferredRenderRequested_ || destroying_ || suppressingRender_
                 || pendingReveal_.active || !window_ || !IsWindowVisible(window_)) {
                 break;
             }
         }
+    }
+
+    if (deferredShow_.pending) {
+        const DeferredShowRequest deferred = std::exchange(deferredShow_, {});
+        deferredRenderRequested_ = false;
+        const std::uint64_t genBefore = activeRevealGeneration_;
+        if (!destroying_) {
+            show(deferred.revealMode,
+                 deferred.follow,
+                 deferred.preferredMonitor,
+                 deferred.expectedSessionId,
+                 deferred.expectedOpenSeq,
+                 deferred.isNewSessionForHud);
+        }
+        if (activeRevealGeneration_ != genBefore) {
+            return RenderFrameResult::deferred;
+        }
+    }
+
+    if (deferredFinishReveal_.has_value()) {
+        const PendingReveal deferredReq = *std::exchange(deferredFinishReveal_, std::nullopt);
+        deferredRenderRequested_ = false;
+        if (!destroying_ && !pendingReveal_.active && deferredReq.generation == activeRevealGeneration_) {
+            finishReveal(deferredReq);
+            return RenderFrameResult::deferred;
+        }
+        return failedInLoop ? RenderFrameResult::failed : RenderFrameResult::rendered;
     }
 
     if (failedInLoop) {
@@ -2518,7 +2705,8 @@ App::RenderFrameResult App::renderCurrentFrame(bool callerHandlesStashedVerify) 
         && stashedVerify_.matches(sessionId_, closeGate_.cancelTokenSeq)) {
         const std::uint32_t sid = sessionId_;
         const std::uint32_t closeSeq = closeGate_.cancelTokenSeq;
-        const bool visibleAfterRender = isHudVisibleForPhase();
+        const bool presentedBeforeVerify = hasVisiblePresentedFrame();
+        const bool visibleAfterRender = presentedBeforeVerify ? isHudVisibleForPhase() : false;
         if (!destroying_ && !suppressingRender_ && !pendingReveal_.active
             && entryGen == activeRevealGeneration_
             && phase_ == Phase::preparing && sessionId_ == sid
@@ -2527,7 +2715,9 @@ App::RenderFrameResult App::renderCurrentFrame(bool callerHandlesStashedVerify) 
             const auto liveSnap = worker_.snapshot();
             if (liveSnap.phase == Phase::preparing && liveSnap.sessionId == sid
                 && closeGate_.allowsShowFromWorker(liveSnap.ackedCancelToken)) {
-                if (!visibleAfterRender) {
+                if (!presentedBeforeVerify || !hasVisiblePresentedFrame()) {
+                    worker_.cancelSession(sid, Issue::renderFailed, RenderFailureStage::frameRender);
+                } else if (!visibleAfterRender) {
                     worker_.cancelSession(sid, Issue::renderFailed, RenderFailureStage::hudVerify);
                 } else {
                     std::uint32_t verifySeq = 0;
@@ -3311,11 +3501,15 @@ void App::applyWorkerSnapshot(SnapshotSyncMode mode) {
             const std::uint32_t shownSid = sessionId_;
             const std::uint32_t entryCloseSeq = closeGate_.cancelTokenSeq;
             const bool isNewSessionForHud = (shownSid != 0 && shownSid != positionedSessionId_);
-            if (pendingReveal_.active
-                && pendingReveal_.revealMode == WindowRevealMode::hudTopmostNoActivate
-                && pendingReveal_.expectedSessionId == shownSid
-                && pendingReveal_.entryCloseSeq == entryCloseSeq) {
-                // Coalesce into active reveal (do not restart show, syncVeil, or renderCurrentFrame).
+            if ((pendingReveal_.active
+                 && pendingReveal_.revealMode == WindowRevealMode::hudTopmostNoActivate
+                 && pendingReveal_.expectedSessionId == shownSid
+                 && pendingReveal_.entryCloseSeq == entryCloseSeq)
+                || (deferredFinishReveal_.has_value()
+                    && deferredFinishReveal_->revealMode == WindowRevealMode::hudTopmostNoActivate
+                    && deferredFinishReveal_->expectedSessionId == shownSid
+                    && deferredFinishReveal_->entryCloseSeq == entryCloseSeq)) {
+                // Coalesce into active or deferred reveal (do not restart show, syncVeil, or renderCurrentFrame).
             } else if (isVeilSettleActiveForCurrentSession()) {
                 const std::uint64_t entryGen = activeRevealGeneration_;
                 const bool mainHudVisible = isHwndVisibleOnActiveDesktop(window_) && isHwndTopmost(window_);
@@ -3332,7 +3526,8 @@ void App::applyWorkerSnapshot(SnapshotSyncMode mode) {
                                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
                         }
                         const RenderFrameResult res = renderCurrentFrame(true);
-                        if (res == RenderFrameResult::failed
+                        if ((res == RenderFrameResult::failed
+                             || (res == RenderFrameResult::rendered && !hasVisiblePresentedFrame()))
                             && !destroying_ && entryGen == activeRevealGeneration_ && !pendingReveal_.active
                             && closeGate_.cancelTokenSeq == entryCloseSeq
                             && closeGate_.allowsShowFromWorker(lastAckedCancelToken_)
@@ -3388,7 +3583,8 @@ void App::applyWorkerSnapshot(SnapshotSyncMode mode) {
                             }
                         } else {
                             const RenderFrameResult res = renderCurrentFrame(true);
-                            if (res == RenderFrameResult::failed) {
+                            if (res == RenderFrameResult::failed
+                                || (res == RenderFrameResult::rendered && !hasVisiblePresentedFrame())) {
                                 if (stillSameHudSession()) {
                                     worker_.cancelSession(shownSid, Issue::renderFailed,
                                                           RenderFailureStage::frameRender);
@@ -3408,9 +3604,14 @@ void App::applyWorkerSnapshot(SnapshotSyncMode mode) {
                                         && liveSnap.phase == Phase::preparing
                                         && liveSnap.sessionId == shownSid
                                         && closeGate_.allowsShowFromWorker(liveSnap.ackedCancelToken)) {
-                                        std::uint32_t verifySeq = 0;
-                                        if (stashedVerify_.consume(shownSid, entryCloseSeq, verifySeq)) {
-                                            worker_.confirmHudRendered(shownSid, verifySeq);
+                                        if (!hasVisiblePresentedFrame()) {
+                                            worker_.cancelSession(shownSid, Issue::renderFailed,
+                                                                  RenderFailureStage::frameRender);
+                                        } else {
+                                            std::uint32_t verifySeq = 0;
+                                            if (stashedVerify_.consume(shownSid, entryCloseSeq, verifySeq)) {
+                                                worker_.confirmHudRendered(shownSid, verifySeq);
+                                            }
                                         }
                                     }
                                 }
@@ -3423,11 +3624,17 @@ void App::applyWorkerSnapshot(SnapshotSyncMode mode) {
             if (pendingReveal_.active && pendingReveal_.revealMode == WindowRevealMode::hudTopmostNoActivate) {
                 cancelPendingReveal(false);
             }
+            if (deferredFinishReveal_ && deferredFinishReveal_->revealMode == WindowRevealMode::hudTopmostNoActivate) {
+                deferredFinishReveal_.reset();
+            }
             syncVeil();
         }
     } else {
         if (pendingReveal_.active && pendingReveal_.revealMode == WindowRevealMode::hudTopmostNoActivate) {
             cancelPendingReveal(false);
+        }
+        if (deferredFinishReveal_ && deferredFinishReveal_->revealMode == WindowRevealMode::hudTopmostNoActivate) {
+            deferredFinishReveal_.reset();
         }
         cancelPendingVeilSettle();
         if (lastPhase == Phase::locked || lastPhase == Phase::preparing
@@ -3534,6 +3741,11 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
         PAINTSTRUCT ps{};
         HDC dc = BeginPaint(window_, &ps);
         if (dc && rendererReady && !isRenderSuppressed() && IsWindowVisible(window_)) {
+            if (deferredFinishReveal_.has_value()) {
+                EndPaint(window_, &ps);
+                renderCurrentFrame();
+                return 0;
+            }
             if (!renderer_.isUsingGdiFallback()) {
                 renderer_.paintGpuBackingZeroAlpha(dc);
                 EndPaint(window_, &ps);
@@ -3549,7 +3761,7 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
             }
         }
         EndPaint(window_, &ps);
-        if (isRendererReady() && renderer_.isGdiSurfaceHidden()
+        if (isRendererReady() && (renderer_.isGdiSurfaceHidden() || deferredFinishReveal_.has_value())
             && window_ && !isRenderSuppressed() && IsWindowVisible(window_)) {
             renderCurrentFrame();
         }
@@ -3777,6 +3989,9 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
 
     case WM_TIMER:
         if (w == revealRetryTimerId) {
+            if (retiringPresentedFrame_ || renderInProgress_) {
+                return 0;
+            }
             if (pendingReveal_.active) {
                 executeRevealAction(pendingReveal_.generation);
             } else if (window_) {
@@ -3824,8 +4039,12 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
 
             if (!isRenderSuppressed() && rendererState_ != RendererState::initializing && IsWindowVisible(window_)) {
                 const std::uint32_t animSid = sessionId_;
-                if (renderCurrentFrame() == RenderFrameResult::failed
-                    && !destroying_ && phase_ == Phase::locked && animSid != 0 && sessionId_ == animSid) {
+                const std::uint64_t animGen = activeRevealGeneration_;
+                const RenderFrameResult animRes = renderCurrentFrame();
+                if ((animRes == RenderFrameResult::failed
+                     || (animRes == RenderFrameResult::rendered && !hasVisiblePresentedFrame()))
+                    && !destroying_ && animGen == activeRevealGeneration_ && !pendingReveal_.active
+                    && phase_ == Phase::locked && animSid != 0 && sessionId_ == animSid) {
                     worker_.cancelSession(animSid, Issue::renderFailed, RenderFailureStage::frameRender);
                 }
             }
@@ -3867,7 +4086,11 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
             || (pendingReveal_.active
                 && pendingReveal_.revealMode == WindowRevealMode::hudTopmostNoActivate
                 && pendingReveal_.expectedSessionId == sid
-                && pendingReveal_.entryCloseSeq == entryCloseSeq)) {
+                && pendingReveal_.entryCloseSeq == entryCloseSeq)
+            || (deferredFinishReveal_.has_value()
+                && deferredFinishReveal_->revealMode == WindowRevealMode::hudTopmostNoActivate
+                && deferredFinishReveal_->expectedSessionId == sid
+                && deferredFinishReveal_->entryCloseSeq == entryCloseSeq)) {
             if (renderInProgress_) {
                 deferredRenderRequested_ = true;
             }
@@ -3907,7 +4130,7 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
         if (renderRes == RenderFrameResult::deferred) {
             return 0;
         }
-        if (renderRes == RenderFrameResult::failed) {
+        if (renderRes == RenderFrameResult::failed || !hasVisiblePresentedFrame()) {
             const auto liveSnap = worker_.snapshot();
             if (liveSnap.phase == Phase::preparing && liveSnap.sessionId == sid
                 && closeGate_.allowsShowFromWorker(liveSnap.ackedCancelToken)) {
@@ -3927,6 +4150,10 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
         }
         if (!visibleAfterRender) {
             worker_.cancelSession(sid, Issue::renderFailed, RenderFailureStage::hudVerify);
+            return 0;
+        }
+        if (!hasVisiblePresentedFrame()) {
+            worker_.cancelSession(sid, Issue::renderFailed, RenderFailureStage::frameRender);
             return 0;
         }
         std::uint32_t confirmedSeq = 0;
@@ -4118,6 +4345,9 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
 
     case WM_DESTROY: {
         destroying_ = true;
+        activeRevealGeneration_ = ++revealGenerationSeq_;
+        deferredShow_ = {};
+        deferredFinishReveal_.reset();
         cancelPendingVeilSettle();
         cancelPendingReveal(false);
         stashedVerify_.clear();

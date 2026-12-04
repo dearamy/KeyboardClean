@@ -178,6 +178,27 @@ private:
     HBRUSH brush_ = nullptr;
 };
 
+class ScopedRegion {
+public:
+    explicit ScopedRegion(HRGN rgn) : rgn_(rgn) {
+        expect(rgn_ != nullptr, "CreateRectRgn failed for clipped GetDC test");
+    }
+
+    ~ScopedRegion() {
+        if (rgn_ != nullptr) {
+            DeleteObject(rgn_);
+        }
+    }
+
+    ScopedRegion(const ScopedRegion&) = delete;
+    ScopedRegion& operator=(const ScopedRegion&) = delete;
+
+    [[nodiscard]] HRGN get() const { return rgn_; }
+
+private:
+    HRGN rgn_ = nullptr;
+};
+
 LRESULT CALLBACK testWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     if (msg == WM_ERASEBKGND) {
         return 1;
@@ -336,12 +357,45 @@ void testGdiFallbackRetirementLifecycle() {
         expect(rcPaint.left <= 0 && rcPaint.top <= 0
                && rcPaint.right >= kWindowWidthPx && rcPaint.bottom >= kWindowHeightPx,
                "Disjoint BeginPaint rcPaint must span full client bounds");
-        expect(renderer.paintFallbackGdi(paint.dc(), darkVm, layout, true),
-               "Disjoint BeginPaint paintFallbackGdi(fullSurfacePaint=true) must succeed");
+        expect(!renderer.paintFallbackGdi(paint.dc(), darkVm, layout, true),
+               "Disjoint BeginPaint paintFallbackGdi(fullSurfacePaint=true) must return false");
     }
     expectLayeredAlpha(hwnd, kHiddenAlpha, "Disjoint BeginPaint must keep LWA_ALPHA == 0");
     expect(renderer.isGdiSurfaceHidden(), "Disjoint BeginPaint must keep isGdiSurfaceHidden == true");
     expect(!renderer.hasPresentedFrame(), "Disjoint BeginPaint must keep hasPresentedFrame == false");
+
+    // Clipped GetDC simulating COMPLEXREGION (two disjoint corner rects spanning full client bounds)
+    // must report failure for full-surface paint and keep the GDI surface hidden.
+    {
+        ScopedWindowDc dc(hwnd);
+        ScopedRegion topLeftRgn(CreateRectRgn(0, 0, kDisjointPatchExtentPx, kDisjointPatchExtentPx));
+        ScopedRegion bottomRightRgn(CreateRectRgn(
+            kWindowWidthPx - kDisjointPatchExtentPx,
+            kWindowHeightPx - kDisjointPatchExtentPx,
+            kWindowWidthPx,
+            kWindowHeightPx));
+        ScopedRegion complexRgn(CreateRectRgn(0, 0, 0, 0));
+        expect(CombineRgn(complexRgn.get(), topLeftRgn.get(), bottomRightRgn.get(), RGN_OR) == COMPLEXREGION,
+               "CombineRgn must produce COMPLEXREGION for disjoint corner rects");
+        expect(SelectClipRgn(dc.get(), complexRgn.get()) == COMPLEXREGION,
+               "SelectClipRgn on GetDC must select COMPLEXREGION");
+
+        RECT clipBox{};
+        expect(GetClipBox(dc.get(), &clipBox) == COMPLEXREGION,
+               "GetClipBox on clipped GetDC must report COMPLEXREGION");
+        expect(clipBox.left <= 0 && clipBox.top <= 0
+               && clipBox.right >= kWindowWidthPx && clipBox.bottom >= kWindowHeightPx,
+               "Clipped GetDC COMPLEXREGION clip box must span full client bounds");
+
+        const bool clippedFullPaintOk = renderer.paintFallbackGdi(dc.get(), darkVm, layout, true);
+        expect(SelectClipRgn(dc.get(), nullptr) != ERROR,
+               "Clearing GetDC clip region failed");
+        expect(!clippedFullPaintOk,
+               "Clipped GetDC COMPLEXREGION paintFallbackGdi(fullSurfacePaint=true) must return false");
+    }
+    expectLayeredAlpha(hwnd, kHiddenAlpha, "Clipped GetDC COMPLEXREGION must keep LWA_ALPHA == 0");
+    expect(renderer.isGdiSurfaceHidden(), "Clipped GetDC COMPLEXREGION must keep isGdiSurfaceHidden == true");
+    expect(!renderer.hasPresentedFrame(), "Clipped GetDC COMPLEXREGION must keep hasPresentedFrame == false");
 
     // Full render must paint fresh dark pixels, restore alpha to 255, and mark frame presented.
     expect(renderer.render(darkVm, layout), "Fresh full dark GDI render failed");

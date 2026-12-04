@@ -2290,7 +2290,7 @@ void testVirtualDesktopRevealVeilAndCancelPayload() {
                "Active uncloaked toolwindow veil without GetWindowDesktopId must settle");
     }
 
-    // 4e. Move failure or lingering onOtherDesktop past kVeilMoveFallbackAfterMs -> single recoverRecreate -> wait -> settled
+    // 4e. Move failure or unresolved placement past kVeilMoveFallbackAfterMs -> single recoverRecreate -> wait -> settled
     {
         // Case 1: synchronous moveCallFailed -> immediate recoverRecreate
         VeilObservation obs = makeReadyVeilObs();
@@ -2347,6 +2347,46 @@ void testVirtualDesktopRevealVeilAndCancelPayload() {
         noGuidObs.elapsedMs = kVeilInitialSettleMs;
         expect(evaluateVeilSettleStep(noGuidObs, freshProg) == VeilSettleAction::recoverRecreate,
                "Off-desktop veil without HUD GUID at kVeilInitialSettleMs must recoverRecreate");
+
+        // Case 5: Cloaked onCurrent after recoverMove hits kVeilMoveFallbackAfterMs -> single recoverRecreate -> wait -> settled
+        VeilObservation cloakedOnCurrentObs = makeReadyVeilObs();
+        cloakedOnCurrentObs.presence = VirtualDesktopPresence::onCurrent;
+        cloakedOnCurrentObs.cloaked = true;
+        cloakedOnCurrentObs.elapsedMs = kVeilInitialSettleMs + kVeilMoveFallbackAfterMs;
+        cloakedOnCurrentObs.moveElapsedMs = kVeilMoveFallbackAfterMs;
+
+        VeilProgress movedProg{};
+        movedProg.attemptedMove = true;
+        movedProg.hasMoveTargetGuid = true;
+        movedProg.moveTargetGuid = kDesktop2;
+        expect(evaluateVeilSettleStep(cloakedOnCurrentObs, movedProg) == VeilSettleAction::recoverRecreate,
+               "Cloaked onCurrent veil at kVeilMoveFallbackAfterMs before deadline must trigger recoverRecreate");
+
+        movedProg.recreated = true;
+        movedProg.hasMoveTargetGuid = false;
+        cloakedOnCurrentObs.elapsedMs = kVeilSettleDeadlineMs - kOneMs;
+        expect(evaluateVeilSettleStep(cloakedOnCurrentObs, movedProg) == VeilSettleAction::wait,
+               "Recreated veil still cloaked onCurrent before deadline must wait without recreating again");
+
+        cloakedOnCurrentObs.cloaked = false;
+        expect(evaluateVeilSettleStep(cloakedOnCurrentObs, movedProg) == VeilSettleAction::settled,
+               "Recreated veil uncloaking onCurrent before deadline must settle");
+
+        // Case 6: Uncloaked onCurrent with stale pre-move actualDesktopGuid at kVeilMoveFallbackAfterMs -> recoverRecreate
+        VeilObservation staleGuidObs = makeReadyVeilObs();
+        staleGuidObs.presence = VirtualDesktopPresence::onCurrent;
+        staleGuidObs.cloaked = false;
+        staleGuidObs.hasActualDesktopGuid = true;
+        staleGuidObs.actualDesktopGuid = kDesktop1;
+        staleGuidObs.elapsedMs = kVeilInitialSettleMs + kVeilMoveFallbackAfterMs;
+        staleGuidObs.moveElapsedMs = kVeilMoveFallbackAfterMs;
+
+        VeilProgress staleGuidProg{};
+        staleGuidProg.attemptedMove = true;
+        staleGuidProg.hasMoveTargetGuid = true;
+        staleGuidProg.moveTargetGuid = kDesktop2;
+        expect(evaluateVeilSettleStep(staleGuidObs, staleGuidProg) == VeilSettleAction::recoverRecreate,
+               "Veil with stale pre-move actualDesktopGuid at kVeilMoveFallbackAfterMs must trigger recoverRecreate");
     }
 
     // 5. StashedHudVerify & RenderFailureStage cancel payload
