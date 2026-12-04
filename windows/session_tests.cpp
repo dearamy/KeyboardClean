@@ -6,8 +6,10 @@
 #include "liquid_glass_shader.hpp"
 #include "session.hpp"
 #include "settings.hpp"
+#include "text_fit.hpp"
 #include "window_placement.hpp"
 #include <d3d11.h>
+#include <dwrite.h>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -556,37 +558,27 @@ void testLayoutAndContrast() {
         const auto lightSlab = compositeOver(light.slabWashMid, bg);
         const auto darkSlab = compositeOver(dark.slabWashMid, bg);
 
-        const ColorRgba lightLiquidStates[] = {
-            compositeOver(light.sphereCavity, lightSlab),
-            compositeOver(light.liquidMid, compositeOver(light.sphereCavity, lightSlab)),
-            compositeOver(light.liquidBottom, compositeOver(light.sphereCavity, lightSlab)),
-            compositeOver(light.liquidUrgentBottom, compositeOver(light.sphereCavity, lightSlab))
-        };
-        for (const auto& s : lightLiquidStates) {
-            const auto backing = compositeOver(light.textBackplate, s);
-            expect(contrastRatio(light.digitCarveTop, backing) >= 7.0
-                   && contrastRatio(light.digitCarveBottom, backing) >= 7.0,
-                   "Light carved digit contrast below 7.0:1");
-            expect(contrastRatio(light.digitCarveTop, s) >= 6.0
-                   && contrastRatio(light.digitCarveBottom, s) >= 6.0,
-                   "Light direct orb carved digit contrast below 6.0:1");
-        }
+        const auto lightCavity = compositeOver(light.sphereCavity, lightSlab);
+        const auto lightCavityBacking = compositeOver(light.textBackplate, lightCavity);
+        expect(contrastRatio(light.textPrimary, lightCavityBacking) >= 7.0,
+               "Light orb countdown backed contrast below 7.0:1");
+        expect(contrastRatio(light.textPrimary, lightCavity) >= 6.0,
+               "Light direct orb countdown contrast below 6.0:1");
+        expect(contrastRatio(light.textSecondary, lightCavity) >= 4.5,
+               "Light direct orb subtitle contrast below 4.5:1");
 
-        const ColorRgba darkLiquidStates[] = {
-            compositeOver(dark.sphereCavity, darkSlab),
-            compositeOver(dark.liquidMid, compositeOver(dark.sphereCavity, darkSlab)),
-            compositeOver(dark.liquidBottom, compositeOver(dark.sphereCavity, darkSlab)),
-            compositeOver(dark.liquidUrgentBottom, compositeOver(dark.sphereCavity, darkSlab))
-        };
-        for (const auto& s : darkLiquidStates) {
-            const auto backing = compositeOver(dark.textBackplate, s);
-            expect(contrastRatio(dark.digitCarveTop, backing) >= 7.0
-                   && contrastRatio(dark.digitCarveBottom, backing) >= 7.0,
-                   "Dark carved digit contrast below 7.0:1");
-            expect(contrastRatio(dark.digitCarveTop, s) >= 6.0
-                   && contrastRatio(dark.digitCarveBottom, s) >= 6.0,
-                   "Dark direct orb carved digit contrast below 6.0:1");
-        }
+        const auto darkCavity = compositeOver(dark.sphereCavity, darkSlab);
+        const auto darkCavityBacking = compositeOver(dark.textBackplate, darkCavity);
+        expect(contrastRatio(dark.textPrimary, darkCavityBacking) >= 7.0,
+               "Dark orb countdown backed contrast below 7.0:1");
+        expect(contrastRatio(dark.textPrimary, darkCavity) >= 6.0,
+               "Dark direct orb countdown contrast below 6.0:1");
+        expect(contrastRatio(dark.textSecondary, darkCavity) >= 4.5,
+               "Dark direct orb subtitle contrast below 4.5:1");
+
+        expect(light.progressArcNormal.a >= 0.90f && light.progressArcUrgent.a >= 0.90f
+               && dark.progressArcNormal.a >= 0.90f && dark.progressArcUrgent.a >= 0.90f,
+               "Progress arc semantic tokens must remain crisp and opaque");
 
         const auto lightSummaryBg = compositeOver(light.textBackplate, compositeOver(light.modeSelectedFill, lightSlab));
         const auto darkSummaryBg = compositeOver(dark.textBackplate, compositeOver(dark.modeSelectedFill, darkSlab));
@@ -912,17 +904,53 @@ void testRenderedShaderOrbAndFrostedBlur() {
         };
 
         // 1. Countdown orb direct contrast in Dark (over pure white) & Light (over pure black),
+        //    checking EVERY pixel (stride 1, no inset) inside BOTH countdownTextRect and dialSubtitleRect
+        //    across BOTH normal (0:47, urgencyMix = 0.0) and urgent (0:07, urgencyMix = 1.0) states,
         //    covering both shader-sampled backdrop (hasBackdropTex = 1) and premultiplied WinRT
         //    HostBackdropBrush pass-through (hasBackdropTex = 0).
-        constexpr float kSampleRemainingQ = 47.0f / 60.0f;
-        constexpr float kSampleUrgencyMix = 0.0f;
-        constexpr float kCountdownInsetX = 20.0f;
-        constexpr float kCountdownInsetY = 16.0f;
-        constexpr int kCountdownSampleStride = 2;
+        struct OrbSampleCase {
+            float remainingQ;
+            float urgencyMix;
+        };
+        constexpr OrbSampleCase kOrbCases[] = {
+            {47.0f / 60.0f, 0.0f},
+            {7.0f / 60.0f,  1.0f}
+        };
         constexpr double kMinOrbCountdownContrast = 6.0;
+        constexpr double kMinOrbSubtitleContrast = 4.5;
 
         const auto layoutLocked = GlassLayout::compute(static_cast<float>(kTestWidth), static_cast<float>(kTestHeight),
                                                        Phase::locked, LockTargets::both(), AppPage::main, false, true);
+        expect(!layoutLocked.countdownTextRect.empty() && !layoutLocked.dialSubtitleRect.empty(),
+               "Nominal locked orb must expose both countdown and subtitle rects");
+
+        const auto minRectContrast = [&](const std::vector<std::uint8_t>& frame, const DipRect& rect,
+                                         ColorRgba fg, float bgVal) -> double {
+            const int x0 = std::max(0, static_cast<int>(std::ceil(rect.left)));
+            const int x1 = std::min(kTestWidth - 1, static_cast<int>(std::floor(rect.right)));
+            const int y0 = std::max(0, static_cast<int>(std::ceil(rect.top)));
+            const int y1 = std::min(kTestHeight - 1, static_cast<int>(std::floor(rect.bottom)));
+            expect(x0 <= x1 && y0 <= y1, "Empty pixel footprint in rendered orb contrast check");
+            double minRatio = 999.0;
+            for (int y = y0; y <= y1; ++y) {
+                for (int x = x0; x <= x1; ++x) {
+                    const std::uint8_t* px =
+                        &frame[(static_cast<std::size_t>(y) * static_cast<std::size_t>(kTestWidth)
+                                + static_cast<std::size_t>(x)) * kBgraBytesPerPixel];
+                    const float a = static_cast<float>(px[3]) / 255.0f;
+                    const float invA = 1.0f - a;
+                    const ColorRgba rendered{
+                        std::clamp(static_cast<float>(px[2]) / 255.0f + invA * bgVal, 0.0f, 1.0f),
+                        std::clamp(static_cast<float>(px[1]) / 255.0f + invA * bgVal, 0.0f, 1.0f),
+                        std::clamp(static_cast<float>(px[0]) / 255.0f + invA * bgVal, 0.0f, 1.0f),
+                        1.0f
+                    };
+                    minRatio = std::min(minRatio, contrastRatio(fg, rendered));
+                }
+            }
+            return minRatio;
+        };
+
         for (bool isDark : {true, false}) {
             const std::uint32_t bgPixel = isDark ? 0xFFFFFFFFu : 0xFF000000u;
             const float bgVal = isDark ? 1.0f : 0.0f;
@@ -942,60 +970,48 @@ void testRenderedShaderOrbAndFrostedBlur() {
                    && SUCCEEDED(dev->CreateShaderResourceView(bgTex, nullptr, &bgSrv)), "Solid bg creation failed");
 
             const auto pal = GlassPalette::make(isDark, true, false);
-            const int x0 = static_cast<int>(std::ceil(layoutLocked.countdownTextRect.left + kCountdownInsetX));
-            const int x1 = static_cast<int>(std::floor(layoutLocked.countdownTextRect.right - kCountdownInsetX));
-            const int y0 = static_cast<int>(std::ceil(layoutLocked.countdownTextRect.top + kCountdownInsetY));
-            const int y1 = static_cast<int>(std::floor(layoutLocked.countdownTextRect.bottom - kCountdownInsetY));
-
             try {
-                for (bool hasBackdropTex : {true, false}) {
-                    LiquidGlassCB cb{};
-                    cb.windowMetrics[0] = static_cast<float>(kTestWidth);
-                    cb.windowMetrics[1] = static_cast<float>(kTestHeight);
-                    cb.windowMetrics[2] = 1.0f;
-                    cb.windowMetrics[3] = 1.0f;
-                    cb.backdropUV[2] = 1.0f;
-                    cb.backdropUV[3] = 1.0f;
-                    cb.slabRect[0] = layoutLocked.slabRect.left;
-                    cb.slabRect[1] = layoutLocked.slabRect.top;
-                    cb.slabRect[2] = layoutLocked.slabRect.right;
-                    cb.slabRect[3] = layoutLocked.slabRect.bottom;
-                    cb.slabParams[0] = layoutLocked.slabRadius;
-                    cb.slabParams[1] = layoutLocked.slabThickness;
-                    cb.slabParams[2] = isDark ? 1.0f : 0.0f;
-                    cb.slabParams[3] = hasBackdropTex ? 1.0f : 0.0f;
-                    cb.orbGeom[0] = layoutLocked.dialCenterX;
-                    cb.orbGeom[1] = layoutLocked.dialCenterY;
-                    cb.orbGeom[2] = layoutLocked.dialOuterRadius;
-                    cb.orbGeom[3] = layoutLocked.dialInnerRadius;
-                    cb.orbState[0] = 0.0f; // locked (isPreparing = 0)
-                    cb.orbState[1] = kSampleRemainingQ;
-                    cb.orbState[2] = kSampleUrgencyMix;
-                    cb.orbState[3] = 0.0f; // holdFrac = 0
+                for (const auto& orbCase : kOrbCases) {
+                    for (bool hasBackdropTex : {true, false}) {
+                        LiquidGlassCB cb{};
+                        cb.windowMetrics[0] = static_cast<float>(kTestWidth);
+                        cb.windowMetrics[1] = static_cast<float>(kTestHeight);
+                        cb.windowMetrics[2] = 1.0f;
+                        cb.windowMetrics[3] = 1.0f;
+                        cb.backdropUV[2] = 1.0f;
+                        cb.backdropUV[3] = 1.0f;
+                        cb.slabRect[0] = layoutLocked.slabRect.left;
+                        cb.slabRect[1] = layoutLocked.slabRect.top;
+                        cb.slabRect[2] = layoutLocked.slabRect.right;
+                        cb.slabRect[3] = layoutLocked.slabRect.bottom;
+                        cb.slabParams[0] = layoutLocked.slabRadius;
+                        cb.slabParams[1] = layoutLocked.slabThickness;
+                        cb.slabParams[2] = isDark ? 1.0f : 0.0f;
+                        cb.slabParams[3] = hasBackdropTex ? 1.0f : 0.0f;
+                        cb.orbGeom[0] = layoutLocked.dialCenterX;
+                        cb.orbGeom[1] = layoutLocked.dialCenterY;
+                        cb.orbGeom[2] = layoutLocked.dialOuterRadius;
+                        cb.orbGeom[3] = layoutLocked.dialInnerRadius;
+                        cb.orbState[0] = 0.0f; // locked (isPreparing = 0)
+                        cb.orbState[1] = orbCase.remainingQ;
+                        cb.orbState[2] = orbCase.urgencyMix;
+                        cb.orbState[3] = 0.0f; // holdFrac = 0
 
-                    std::vector<std::uint8_t> frame;
-                    renderWithSrv(cb, hasBackdropTex ? bgSrv : nullptr, frame);
+                        std::vector<std::uint8_t> frame;
+                        renderWithSrv(cb, hasBackdropTex ? bgSrv : nullptr, frame);
 
-                    double minRatio = 999.0;
-                    for (int y = y0; y <= y1; y += kCountdownSampleStride) {
-                        for (int x = x0; x <= x1; x += kCountdownSampleStride) {
-                            const std::uint8_t* px =
-                                &frame[(static_cast<std::size_t>(y) * static_cast<std::size_t>(kTestWidth)
-                                        + static_cast<std::size_t>(x)) * kBgraBytesPerPixel];
-                            const float a = static_cast<float>(px[3]) / 255.0f;
-                            const float invA = 1.0f - a;
-                            const ColorRgba rendered{
-                                std::clamp(static_cast<float>(px[2]) / 255.0f + invA * bgVal, 0.0f, 1.0f),
-                                std::clamp(static_cast<float>(px[1]) / 255.0f + invA * bgVal, 0.0f, 1.0f),
-                                std::clamp(static_cast<float>(px[0]) / 255.0f + invA * bgVal, 0.0f, 1.0f),
-                                1.0f
-                            };
-                            minRatio = std::min(minRatio, contrastRatio(pal.textPrimary, rendered));
-                        }
+                        const double minCountdownRatio = minRectContrast(
+                            frame, layoutLocked.countdownTextRect, pal.textPrimary, bgVal);
+                        expect(minCountdownRatio >= kMinOrbCountdownContrast,
+                               isDark ? "Rendered Dark orb countdown contrast over white fell below 6.0:1"
+                                      : "Rendered Light orb countdown contrast over black fell below 6.0:1");
+
+                        const double minSubtitleRatio = minRectContrast(
+                            frame, layoutLocked.dialSubtitleRect, pal.textSecondary, bgVal);
+                        expect(minSubtitleRatio >= kMinOrbSubtitleContrast,
+                               isDark ? "Rendered Dark orb subtitle contrast over white fell below 4.5:1"
+                                      : "Rendered Light orb subtitle contrast over black fell below 4.5:1");
                     }
-                    expect(minRatio >= kMinOrbCountdownContrast,
-                           isDark ? "Rendered Dark orb countdown contrast over white fell below 6.0:1"
-                                  : "Rendered Light orb countdown contrast over black fell below 6.0:1");
                 }
             } catch (...) {
                 bgSrv->Release();
@@ -1319,6 +1335,258 @@ void testWindowPlacementAndVirtualDesktopHelpers() {
     expect(needsDesktopBackdropRetire(true, true, true, false, kDesktop1, kDesktop1),
            "Visible cloaked window must retire backdrop");
 }
+
+void testProductionTextFitAndHighContrast() {
+    IDWriteFactory* rawFactory = nullptr;
+    expect(SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+                                         reinterpret_cast<IUnknown**>(&rawFactory))) && rawFactory,
+           "DWriteCreateFactory failed");
+    IDWriteTypography* rawTypo = nullptr;
+    HDC memDc = CreateCompatibleDC(nullptr);
+
+    const auto cleanup = [&]() {
+        if (memDc) DeleteDC(memDc);
+        if (rawTypo) rawTypo->Release();
+        if (rawFactory) rawFactory->Release();
+    };
+
+    try {
+        expect(memDc != nullptr, "CreateCompatibleDC failed");
+        expect(SUCCEEDED(rawFactory->CreateTypography(&rawTypo)) && rawTypo, "CreateTypography failed");
+        const DWRITE_FONT_FEATURE tabFeat{DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, 1};
+        expect(SUCCEEDED(rawTypo->AddFontFeature(tabFeat)), "AddFontFeature(tabular) failed");
+
+        constexpr const wchar_t* kFamily = L"Segoe UI";
+        constexpr int kTestDpi = 96;
+
+        // 1. 150x150 micro WITH Bluetooth notice + End Cleaning (keyboard-only)
+        constexpr float kMicroW = 150.0f;
+        constexpr float kMicroH = 150.0f;
+        const auto microBt = GlassLayout::compute(kMicroW, kMicroH, Phase::locked, LockTargets::keyboardOnly(),
+                                                  AppPage::main, false, false, 0.0f, true);
+        expect(microBt.micro, "150x150 must classify as micro");
+        expect(std::fabs(microBt.dialOuterRadius * 2.0f - kMicroNoticeSphereDiamDip) < 0.01f,
+               "150x150 micro with Bluetooth notice must use 28 DIP sphere");
+        expect(microBt.dialSubtitleRect.empty(), "Micro mode must omit orb subtitle");
+        expect(microBt.holdLabelRect.height() >= 15.0f,
+               "150x150 micro with Bluetooth notice must reserve >= 15 DIP for holdLabelRect");
+
+        const DipRect microRegions[] = {
+            microBt.headerRect,
+            microBt.dialAreaRect,
+            microBt.bluetoothNoticeTitleRect,
+            microBt.bluetoothNoticeHintRect,
+            microBt.holdLabelRect,
+            microBt.holdBarRect,
+            microBt.primaryActionRect
+        };
+        for (std::size_t i = 0; i < std::size(microRegions); ++i) {
+            expect(!microRegions[i].empty() && microRegions[i].inside(kMicroW, kMicroH),
+                   "150x150 micro Bluetooth layout region empty or out of bounds");
+            for (std::size_t j = i + 1; j < std::size(microRegions); ++j) {
+                expect(!microRegions[i].overlaps(microRegions[j]),
+                       "150x150 micro Bluetooth layout regions must not overlap");
+            }
+        }
+
+        // Countdown fit inside 28 DIP micro orb
+        {
+            IDWriteTextFormat* fmt = nullptr;
+            CountdownFitMetrics fit{};
+            const bool ok = fitCountdownFormatDWrite(
+                rawFactory, rawTypo, kFamily,
+                microBt.countdownTextRect.width(), microBt.countdownTextRect.height(),
+                microBt.dialTargetFontSize, microBt.dialCenterX, microBt.dialCenterY,
+                microBt.countdownTextRect, microBt.dialInnerClearRadius, &fmt, fit);
+            if (fmt) fmt->Release();
+            expect(ok && fit.fontSizeDip >= kMinCountdownFontDip && fit.fitsBox && fit.fitsCircle,
+                   "150x150 micro 28 DIP orb countdown L\"10:00\" failed to fit strictly inside ring");
+            expect(circleContainsRectCorners(microBt.dialCenterX, microBt.dialCenterY,
+                                             microBt.dialInnerClearRadius,
+                                             fit.inkRectDip.left, fit.inkRectDip.top,
+                                             fit.inkRectDip.right, fit.inkRectDip.bottom),
+                   "150x150 micro countdown ink corners escaped dialInnerClearRadius");
+
+            const RECT cdPx = dipToPxRect(microBt.countdownTextRect, kTestDpi);
+            const int cdMaxW = static_cast<int>(cdPx.right - cdPx.left);
+            const int cdMaxH = static_cast<int>(cdPx.bottom - cdPx.top);
+            int gdiCdPx = 0;
+            SIZE gdiCdMeas{};
+            HFONT gdiCdFont = fitSingleLineFontGdi(memDc, kTestDpi, kFamily, FW_SEMIBOLD,
+                                                   L"10:00", cdMaxW, cdMaxH, microBt.dialTargetFontSize,
+                                                   gdiCdPx, gdiCdMeas);
+            if (gdiCdFont) DeleteObject(gdiCdFont);
+            expect(gdiCdFont != nullptr && gdiCdPx >= kMinGdiFontPx
+                   && gdiCdMeas.cx <= cdMaxW && gdiCdMeas.cy <= cdMaxH,
+                   ("150x150 micro 28 DIP orb GDI countdown L\"10:00\" clipped: fontPx=" + std::to_string(gdiCdPx)
+                    + " meas=" + std::to_string(gdiCdMeas.cx) + "x" + std::to_string(gdiCdMeas.cy)
+                    + " max=" + std::to_string(cdMaxW) + "x" + std::to_string(cdMaxH)).c_str());
+        }
+
+        // Production DirectWrite + GDI single-line fitting checks on 150x150 micro Bluetooth + hold labels
+        struct FitSample {
+            std::wstring text;
+            DipRect rect;
+            float startFontDip;
+            DWRITE_FONT_WEIGHT dwWeight;
+            int gdiWeight;
+            const char* label;
+        };
+        const FitSample microSamples[] = {
+            {L"IQUNIX Q101 BT1 disconnected", microBt.bluetoothNoticeTitleRect, 10.5f,
+             DWRITE_FONT_WEIGHT_SEMI_BOLD, FW_SEMIBOLD, "IQUNIX title"},
+            {L"Tap Fn + 1 to reconnect", microBt.bluetoothNoticeHintRect, 10.0f,
+             DWRITE_FONT_WEIGHT_MEDIUM, FW_NORMAL, "IQUNIX reconnect hint"},
+            {L"Other Keyboard BT3 disconnected", microBt.bluetoothNoticeTitleRect, 10.5f,
+             DWRITE_FONT_WEIGHT_SEMI_BOLD, FW_SEMIBOLD, "Other KB title"},
+            {L"Switch the keyboard back to this PC", microBt.bluetoothNoticeHintRect, 10.0f,
+             DWRITE_FONT_WEIGHT_MEDIUM, FW_NORMAL, "Other KB reconnect hint"},
+            {microHoldLabelText(L"Ctrl+Alt+Shift+Space", false), microBt.holdLabelRect, 10.5f,
+             DWRITE_FONT_WEIGHT_SEMI_BOLD, FW_SEMIBOLD, "Micro hold label"}
+        };
+        for (const auto& s : microSamples) {
+            IDWriteTextFormat* dwFmt = nullptr;
+            IDWriteTextLayout* dwLayout = nullptr;
+            SingleLineFitMetrics dwMetrics{};
+            const bool dwOk = fitSingleLineFormatDWrite(
+                rawFactory, kFamily, s.dwWeight, s.text,
+                s.rect.width(), s.rect.height(), s.startFontDip,
+                &dwFmt, &dwLayout, dwMetrics, true);
+            if (dwLayout) dwLayout->Release();
+            if (dwFmt) dwFmt->Release();
+            expect(dwOk && dwMetrics.fitsBox
+                   && dwMetrics.measuredWidthDip <= s.rect.width()
+                   && dwMetrics.measuredHeightDip <= s.rect.height(),
+                   (std::string("DirectWrite single-line fit clipped on 150x150 micro layout [") + s.label
+                    + "]: font=" + std::to_string(dwMetrics.fontSizeDip)
+                    + " meas=" + std::to_string(dwMetrics.measuredWidthDip) + "x" + std::to_string(dwMetrics.measuredHeightDip)
+                    + " max=" + std::to_string(s.rect.width()) + "x" + std::to_string(s.rect.height())).c_str());
+
+            const RECT rPx = dipToPxRect(s.rect, kTestDpi);
+            const int maxW = static_cast<int>(rPx.right - rPx.left);
+            const int maxH = static_cast<int>(rPx.bottom - rPx.top);
+            int gdiPx = 0;
+            SIZE measPx{};
+            HFONT gdiFont = fitSingleLineFontGdi(memDc, kTestDpi, kFamily, s.gdiWeight,
+                                                 s.text, maxW, maxH, s.startFontDip, gdiPx, measPx);
+            if (gdiFont) DeleteObject(gdiFont);
+            expect(gdiFont != nullptr && gdiPx >= kMinGdiFontPx
+                   && measPx.cx <= maxW && measPx.cy <= maxH,
+                   (std::string("GDI single-line fit clipped on 150x150 micro layout [") + s.label
+                    + "]: fontPx=" + std::to_string(gdiPx)
+                    + " meas=" + std::to_string(measPx.cx) + "x" + std::to_string(measPx.cy)
+                    + " max=" + std::to_string(maxW) + "x" + std::to_string(maxH)).c_str());
+        }
+
+        // 2. Nominal (680x588) and compact (520x430, 520x336) locked & preparing orb + hold-bar checks
+        const DipSize orbSizes[] = {
+            {680.0f, 588.0f},
+            {520.0f, 430.0f},
+            {520.0f, 336.0f}
+        };
+        const struct {
+            Phase phase;
+            LockTargets targets;
+        } orbModes[] = {
+            {Phase::locked, LockTargets::both()},
+            {Phase::locked, LockTargets::keyboardOnly()},
+            {Phase::locked, LockTargets::pointerOnly()},
+            {Phase::preparing, LockTargets::both()}
+        };
+        for (const auto& sz : orbSizes) {
+            for (const auto& mode : orbModes) {
+                const auto L = GlassLayout::compute(sz.width, sz.height, mode.phase, mode.targets,
+                                                    AppPage::main, false, false);
+                expect(!L.micro && !L.countdownTextRect.empty() && !L.dialSubtitleRect.empty(),
+                       "Non-micro orb must provide both countdownTextRect and dialSubtitleRect");
+                expect(!L.countdownTextRect.overlaps(L.dialSubtitleRect),
+                       "Countdown text rect must not overlap subtitle rect");
+                expect(L.countdownTextRect.centerY() < L.dialCenterY
+                       && L.dialSubtitleRect.centerY() > L.dialCenterY,
+                       "Non-micro countdown must sit above center and subtitle below center");
+
+                // Fit L"10:00" inside shifted countdownTextRect and verify all 4 ink corners inside dialInnerClearRadius
+                {
+                    IDWriteTextFormat* cdFmt = nullptr;
+                    CountdownFitMetrics cdFit{};
+                    const bool ok = fitCountdownFormatDWrite(
+                        rawFactory, rawTypo, kFamily,
+                        L.countdownTextRect.width(), L.countdownTextRect.height(),
+                        L.dialTargetFontSize, L.dialCenterX, L.dialCenterY,
+                        L.countdownTextRect, L.dialInnerClearRadius, &cdFmt, cdFit);
+                    if (cdFmt) cdFmt->Release();
+                    expect(ok && cdFit.fitsBox && cdFit.fitsCircle
+                           && circleContainsRectCorners(L.dialCenterX, L.dialCenterY, L.dialInnerClearRadius,
+                                                        cdFit.inkRectDip.left, cdFit.inkRectDip.top,
+                                                        cdFit.inkRectDip.right, cdFit.inkRectDip.bottom),
+                           "Non-micro shifted countdown L\"10:00\" failed strict inner-circle fit");
+                }
+
+                // Fit subtitle inside dialSubtitleRect and verify all 4 ink corners inside dialInnerClearRadius
+                {
+                    const std::wstring_view subText = orbSubtitleForState(mode.phase, mode.targets);
+                    IDWriteTextFormat* subFmt = nullptr;
+                    IDWriteTextLayout* subLayout = nullptr;
+                    SingleLineFitMetrics subMetrics{};
+                    const bool ok = fitSingleLineFormatDWrite(
+                        rawFactory, kFamily, DWRITE_FONT_WEIGHT_MEDIUM, subText,
+                        L.dialSubtitleRect.width(), L.dialSubtitleRect.height(),
+                        L.compact ? 12.5f : 15.0f, &subFmt, &subLayout, subMetrics, true);
+                    DWRITE_OVERHANG_METRICS ov{};
+                    const bool gotOv = ok && subLayout && SUCCEEDED(subLayout->GetOverhangMetrics(&ov));
+                    if (subLayout) subLayout->Release();
+                    if (subFmt) subFmt->Release();
+                    expect(ok && gotOv && subMetrics.fitsBox, "Orb subtitle failed to fit dialSubtitleRect");
+                    const float inkL = L.dialSubtitleRect.left - ov.left;
+                    const float inkR = L.dialSubtitleRect.left + L.dialSubtitleRect.width() + ov.right;
+                    const float inkT = L.dialSubtitleRect.top - ov.top;
+                    const float inkB = L.dialSubtitleRect.top + L.dialSubtitleRect.height() + ov.bottom;
+                    expect(circleContainsRectCorners(L.dialCenterX, L.dialCenterY, L.dialInnerClearRadius,
+                                                     inkL, inkT, inkR, inkB),
+                           "Orb subtitle ink corners escaped dialInnerClearRadius");
+                }
+
+                if (mode.phase == Phase::locked) {
+                    expect(L.holdBarRect.width() <= kHoldBarMaxWidthDip + 0.01f,
+                           "Hold bar width exceeded kHoldBarMaxWidthDip");
+                    expect(std::fabs(L.holdBarRect.centerX() - L.holdLabelRect.centerX()) < 0.01f,
+                           "Hold bar must be horizontally centered under holdLabelRect");
+                    expect(L.holdLabelRect.width() > L.holdBarRect.width(),
+                           "holdLabelRect must span full contentW independently of slim holdBarRect");
+                    expect(!L.holdLabelRect.overlaps(L.holdBarRect),
+                           "holdLabelRect must not overlap holdBarRect");
+                }
+            }
+        }
+
+        // 3. High Contrast palette exact Win32 system color verification (both light & dark flags)
+        const auto colorEq = [](ColorRgba a, ColorRgba b) {
+            return std::fabs(a.r - b.r) < 1e-5f && std::fabs(a.g - b.g) < 1e-5f
+                && std::fabs(a.b - b.b) < 1e-5f && std::fabs(a.a - b.a) < 1e-5f
+                && a.toColorRef() == b.toColorRef();
+        };
+        const auto sysWin = ColorRgba::fromColorRef(GetSysColor(COLOR_WINDOW));
+        const auto sysWinText = ColorRgba::fromColorRef(GetSysColor(COLOR_WINDOWTEXT));
+        const auto sysHighlight = ColorRgba::fromColorRef(GetSysColor(COLOR_HIGHLIGHT));
+        const auto sysHighlightText = ColorRgba::fromColorRef(GetSysColor(COLOR_HIGHLIGHTTEXT));
+        for (bool darkFlag : {false, true}) {
+            const auto hc = GlassPalette::make(darkFlag, false, true);
+            expect(hc.highContrast && !hc.transparent, "High Contrast palette flags mismatch");
+            expect(colorEq(hc.sphereCavity, sysWin), "HC sphereCavity must equal COLOR_WINDOW");
+            expect(colorEq(hc.textPrimary, sysWinText), "HC textPrimary must equal COLOR_WINDOWTEXT");
+            expect(colorEq(hc.textSecondary, sysWinText), "HC textSecondary must equal COLOR_WINDOWTEXT");
+            expect(colorEq(hc.progressArcNormal, sysHighlight), "HC progressArcNormal must equal COLOR_HIGHLIGHT");
+            expect(colorEq(hc.progressArcUrgent, sysHighlight), "HC progressArcUrgent must equal COLOR_HIGHLIGHT");
+            expect(colorEq(hc.holdStart, sysHighlight), "HC holdStart must equal COLOR_HIGHLIGHT");
+            expect(colorEq(hc.holdEnd, sysHighlight), "HC holdEnd must equal COLOR_HIGHLIGHT");
+            expect(colorEq(hc.textOnAccent, sysHighlightText), "HC textOnAccent must equal COLOR_HIGHLIGHTTEXT");
+        }
+    } catch (...) {
+        cleanup();
+        throw;
+    }
+    cleanup();
+}
 }
 
 int main() {
@@ -1332,7 +1600,8 @@ int main() {
         testRenderedShaderCtaContrast();
         testRenderedShaderOrbAndFrostedBlur();
         testWindowPlacementAndVirtualDesktopHelpers();
-        std::cout << "All KeyboardClean unit checks passed (session, settings, close-gate, autostart, layout, contrast, rendered-shader, frosted-orb, placement)\n";
+        testProductionTextFitAndHighContrast();
+        std::cout << "All KeyboardClean unit checks passed (session, settings, close-gate, autostart, layout, contrast, rendered-shader, frosted-orb, placement, text-fit-hc)\n";
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';
         return 1;

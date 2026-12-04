@@ -1,6 +1,7 @@
 #include "glass_renderer.hpp"
 #include "backdrop_capture_utils.hpp"
 #include "liquid_glass_shader.hpp"
+#include "text_fit.hpp"
 #if __has_include("liquid_glass_bytecode.hpp")
 #include "liquid_glass_bytecode.hpp"
 #define KEYBOARDCLEAN_PRECOMPILED_SHADERS 1
@@ -61,6 +62,40 @@ constexpr DWORD kDwmWindowCornerDoNotRound = 1; // DWMWCP_DONOTROUND
 constexpr float kHostBackdropSaturation = 1.24f;
 constexpr float kTransparentClearColor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 constexpr float kGdiArcRayLength = 1000.0f;
+constexpr float kMiniKeycapGapDip = 6.0f;
+constexpr float kMiniKeycapMinWidthDip = 26.0f;
+constexpr float kMiniKeycapCharWidthDip = 6.8f;
+constexpr float kMiniKeycapPadDip = 15.0f;
+constexpr float kHoldInlineGroupGapDip = 10.0f;
+constexpr float kOrbBeadMinFrac = 0.008f;
+constexpr float kOrbBeadMaxFrac = 0.998f;
+constexpr float kOrbBeadCoreRatio = 0.72f;
+constexpr float kOrbBeadMinCoreRadiusDip = 1.8f;
+constexpr float kOrbBeadMicroMinCoreRadiusDip = 1.0f;
+constexpr float kOrbBeadHaloRadiusScale = 3.2f;
+constexpr float kOrbBeadHaloMinRadiusDip = 3.0f;
+constexpr float kOrbBeadHaloWhiteMix = 0.35f;
+constexpr float kOrbBeadHaloDarkAlpha = 0.58f;
+constexpr float kOrbBeadHaloLightAlpha = 0.40f;
+constexpr float kOrbInnerGlowDarkAlpha = 0.11f;
+constexpr float kOrbInnerGlowLightAlpha = 0.07f;
+constexpr float kOrbUrgencyBlendEnd = 0.45f;
+constexpr float kOrbSubtitleNominalFontDip = 15.0f;
+constexpr float kOrbSubtitleCompactFontDip = 12.5f;
+constexpr float kOrbSubtitleGdiNominalFontDip = 14.5f;
+constexpr float kOrbSubtitleGdiCompactFontDip = 12.0f;
+constexpr float kOrbPreparingNominalFontDip = 32.0f;
+constexpr float kOrbPreparingCompactFontDip = 22.0f;
+constexpr float kOrbPreparingMicroFontDip = 10.5f;
+constexpr float kNoticeTitleNominalFontDip = 12.0f;
+constexpr float kNoticeTitleMicroFontDip = 10.5f;
+constexpr float kNoticeHintNominalFontDip = 11.5f;
+constexpr float kNoticeHintMicroFontDip = 10.0f;
+constexpr float kHoldLabelNominalFontDip = 12.0f;
+constexpr float kHoldLabelMicroFontDip = 10.5f;
+constexpr float kLockedFooterNominalFontDip = 11.5f;
+constexpr float kLockedFooterMicroFontDip = 9.5f;
+constexpr float kCountdownCacheToleranceDip = 0.25f;
 
 D2D1_COLOR_F toD2D(const ColorRgba& c) {
     return D2D1::ColorF(c.r, c.g, c.b, c.a);
@@ -396,6 +431,9 @@ bool GlassRenderer::createFactories() {
     cachedCountdownChord_ = 0.0f;
     cachedCountdownHeight_ = 0.0f;
     cachedCountdownTarget_ = 0.0f;
+    cachedCountdownCenterY_ = 0.0f;
+    cachedCountdownTop_ = 0.0f;
+    cachedCountdownClearR_ = 0.0f;
     return true;
 }
 
@@ -2012,64 +2050,47 @@ bool GlassRenderer::simulateDeviceLoss(bool forceFallbackToGdi) {
     return true;
 }
 
-bool GlassRenderer::ensureCountdownFormat(float safeChordWidthDip, float safeHeightDip, float targetFontSizeDip) {
-    if (!dwriteFactory_) return false;
-    if (fmtCountdown_ && std::fabs(cachedCountdownChord_ - safeChordWidthDip) < 0.5f
-        && std::fabs(cachedCountdownHeight_ - safeHeightDip) < 0.5f
-        && std::fabs(cachedCountdownTarget_ - targetFontSizeDip) < 0.5f) {
+bool GlassRenderer::ensureCountdownFormat(const GlassLayout& layout) {
+    if (!dwriteFactory_ || layout.countdownTextRect.empty()) return false;
+    const float boxW = layout.countdownTextRect.width();
+    const float boxH = layout.countdownTextRect.height();
+    const float targetFont = layout.dialTargetFontSize;
+    const float centerY = layout.dialCenterY;
+    const float top = layout.countdownTextRect.top;
+    const float clearR = layout.dialInnerClearRadius;
+
+    if (fmtCountdown_
+        && std::fabs(cachedCountdownChord_ - boxW) < kCountdownCacheToleranceDip
+        && std::fabs(cachedCountdownHeight_ - boxH) < kCountdownCacheToleranceDip
+        && std::fabs(cachedCountdownTarget_ - targetFont) < kCountdownCacheToleranceDip
+        && std::fabs(cachedCountdownCenterY_ - centerY) < kCountdownCacheToleranceDip
+        && std::fabs(cachedCountdownTop_ - top) < kCountdownCacheToleranceDip
+        && std::fabs(cachedCountdownClearR_ - clearR) < kCountdownCacheToleranceDip) {
         return true;
     }
 
     const wchar_t* family = preferredDisplayFontFamily(dwriteFactory_.get());
-    float size = std::max(5.5f, targetFontSizeDip);
-
-    for (int attempt = 0; attempt < 6; ++attempt) {
-        ComPtr<IDWriteTextFormat> candidate;
-        if (FAILED(dwriteFactory_->CreateTextFormat(family, nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                                                    DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-                                                    size, L"en-us", candidate.put()))) {
-            return false;
-        }
-        candidate->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-        candidate->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-
-        ComPtr<IDWriteTextLayout> layout;
-        if (SUCCEEDED(dwriteFactory_->CreateTextLayout(L"10:00", 5, candidate.get(),
-                                                       safeChordWidthDip * 1.4f, safeHeightDip * 1.4f,
-                                                       layout.put())) && layout) {
-            if (tabularTypography_) {
-                layout->SetTypography(tabularTypography_.get(), DWRITE_TEXT_RANGE{0, 5});
-            }
-            DWRITE_TEXT_METRICS metrics{};
-            DWRITE_OVERHANG_METRICS overhang{};
-            if (SUCCEEDED(layout->GetMetrics(&metrics)) && SUCCEEDED(layout->GetOverhangMetrics(&overhang))) {
-                const float boxW = safeChordWidthDip * 1.4f;
-                const float boxH = safeHeightDip * 1.4f;
-                const float inkW = std::max(1.0f, boxW + overhang.left + overhang.right);
-                const float inkH = std::max(1.0f, boxH + overhang.top + overhang.bottom);
-                const float usedW = std::max(metrics.widthIncludingTrailingWhitespace, inkW);
-                float scale = 1.0f;
-                if (usedW > safeChordWidthDip) scale = std::min(scale, (safeChordWidthDip / usedW) * 0.97f);
-                if (inkH > safeHeightDip) scale = std::min(scale, (safeHeightDip / inkH) * 0.95f);
-                if (scale < 0.995f && size > 5.5f) {
-                    size = std::max(5.5f, size * scale);
-                    continue;
-                }
-                // Compute true optical ink-center offset from 10:00 anchor so baseline never jumps at 9:59!
-                const float inkCenterX = (-overhang.left + (boxW + overhang.right)) * 0.5f;
-                const float inkCenterY = (-overhang.top + (boxH + overhang.bottom)) * 0.5f;
-                countdownInkOffsetX_ = (boxW * 0.5f) - inkCenterX;
-                countdownInkOffsetY_ = (boxH * 0.5f) - inkCenterY;
-            }
-        }
-        fmtCountdown_ = std::move(candidate);
-        cachedCountdownChord_ = safeChordWidthDip;
-        cachedCountdownHeight_ = safeHeightDip;
-        cachedCountdownTarget_ = targetFontSizeDip;
-        resolvedCountdownFontSize_ = size;
-        return true;
+    CountdownFitMetrics fit{};
+    ComPtr<IDWriteTextFormat> fitted;
+    if (!fitCountdownFormatDWrite(dwriteFactory_.get(), tabularTypography_.get(), family,
+                                  boxW, boxH, targetFont,
+                                  layout.dialCenterX, layout.dialCenterY,
+                                  layout.countdownTextRect, clearR,
+                                  fitted.put(), fit) || !fitted) {
+        return static_cast<bool>(fmtCountdown_);
     }
-    return static_cast<bool>(fmtCountdown_);
+
+    fmtCountdown_ = std::move(fitted);
+    cachedCountdownChord_ = boxW;
+    cachedCountdownHeight_ = boxH;
+    cachedCountdownTarget_ = targetFont;
+    cachedCountdownCenterY_ = centerY;
+    cachedCountdownTop_ = top;
+    cachedCountdownClearR_ = clearR;
+    resolvedCountdownFontSize_ = fit.fontSizeDip;
+    countdownInkOffsetX_ = fit.inkOffsetX;
+    countdownInkOffsetY_ = fit.inkOffsetY;
+    return true;
 }
 
 ID2D1BitmapBrush* GlassRenderer::ensureFrostedGrainBrush(bool isDark) {
@@ -2342,6 +2363,34 @@ void GlassRenderer::drawOpticalText(const wchar_t* str, IDWriteTextFormat* fmt, 
         }
     }
     d2dContext_->DrawTextW(str, len, fmt, toD2D(rect), fg);
+}
+
+void GlassRenderer::drawFittedSingleLineText(std::wstring_view text, const DipRect& rect, float startFontDip,
+                                             DWRITE_FONT_WEIGHT weight, ID2D1Brush* fg, const GlassPalette& p) {
+    if (text.empty() || rect.empty() || !d2dContext_ || !dwriteFactory_ || !fg) return;
+    ComPtr<IDWriteTextFormat> fmt;
+    ComPtr<IDWriteTextLayout> layout;
+    SingleLineFitMetrics metrics{};
+    if (!fitSingleLineFormatDWrite(dwriteFactory_.get(), preferredUiFontFamily(dwriteFactory_.get()),
+                                   weight, text, rect.width(), rect.height(), startFontDip,
+                                   fmt.put(), layout.put(), metrics, true) || !layout) {
+        return;
+    }
+    if (!p.highContrast && p.transparent) {
+        ColorRgba hc = p.textBackplate;
+        hc.a *= p.isDark ? 0.08f : 0.12f;
+        ComPtr<ID2D1SolidColorBrush> haloB;
+        if (SUCCEEDED(d2dContext_->CreateSolidColorBrush(toD2D(hc), haloB.put()))) {
+            static constexpr float kOff[4][2] = {
+                {-0.6f, 0.0f}, {0.6f, 0.0f}, {0.0f, -0.6f}, {0.0f, 0.6f}
+            };
+            for (const auto& o : kOff) {
+                d2dContext_->DrawTextLayout(D2D1::Point2F(rect.left + o[0], rect.top + o[1]),
+                                            layout.get(), haloB.get());
+            }
+        }
+    }
+    d2dContext_->DrawTextLayout(D2D1::Point2F(rect.left, rect.top), layout.get(), fg);
 }
 
 void GlassRenderer::drawCrystalSwitch(const DipRect& swR, bool on, bool indeterminate, float pos,
@@ -2778,10 +2827,11 @@ void GlassRenderer::drawRoundGlassButton(const DipRect& baseRect, bool hovered, 
 }
 
 void GlassRenderer::drawLiquidCrystalSphere(const GlassViewModel& vm, const GlassLayout& layout,
-                                            const GlassPalette& p, ID2D1Brush* textPrimaryB) {
+                                            const GlassPalette& p, ID2D1Brush* textPrimaryB,
+                                            ID2D1Brush* textSecondaryB) {
     if (shaderBacked_) {
-        // HLSL already rendered the clean macOS frosted dial face and circular progress ring.
-        drawLiquidSphereForeground(vm, layout, p, textPrimaryB);
+        // HLSL already rendered the clean macOS frosted dial face, ambient glow, progress ring & droplet bead.
+        drawLiquidSphereForeground(vm, layout, p, textPrimaryB, textSecondaryB);
         return;
     }
 
@@ -2790,12 +2840,49 @@ void GlassRenderer::drawLiquidCrystalSphere(const GlassViewModel& vm, const Glas
     const float R = layout.dialOuterRadius;
     const bool isLocked = (vm.phase == Phase::locked);
     const float q = isLocked ? std::clamp(vm.remainingRatio, 0.0f, 1.0f) : 1.0f;
+    const OrbRingMetrics ring = computeOrbRingMetrics(R, layout.micro);
+    const float strokeW = ring.strokeWidth;
+    const float halfW = strokeW * 0.5f;
+    const float ringR = ring.ringRadius;
+    const float urg = std::clamp(vm.urgencyMix, 0.0f, 1.0f);
+    const auto smoothstep01 = [](float edge0, float edge1, float x) -> float {
+        const float t = std::clamp((x - edge0) / (edge1 - edge0), 0.0f, 1.0f);
+        return t * t * (3.0f - 2.0f * t);
+    };
+    const float urgBlend = smoothstep01(0.0f, kOrbUrgencyBlendEnd, urg);
 
-    // 1. Subtle frosted dial face + crisp 1px outer hairline (matches HLSL orbGeom)
+    // 1. Subtle frosted dial face + macOS ambient inner radial glow + crisp 1px outer hairline
     ComPtr<ID2D1SolidColorBrush> cavityB;
     if (SUCCEEDED(d2dContext_->CreateSolidColorBrush(toD2D(p.sphereCavity), cavityB.put()))) {
         d2dContext_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), R, R), cavityB.get());
     }
+    if (!p.highContrast) {
+        const float cavityR = std::max(1.0f, ringR - halfW);
+        const ColorRgba glowNorm = p.isDark ? ColorRgba{0.08f, 0.38f, 0.72f, kOrbInnerGlowDarkAlpha}
+                                            : ColorRgba{0.45f, 0.80f, 1.00f, kOrbInnerGlowLightAlpha};
+        const ColorRgba glowUrg  = p.isDark ? ColorRgba{0.68f, 0.26f, 0.12f, kOrbInnerGlowDarkAlpha}
+                                            : ColorRgba{1.00f, 0.74f, 0.42f, kOrbInnerGlowLightAlpha};
+        const ColorRgba glowCenter = ColorRgba::lerp(glowNorm, glowUrg, urgBlend);
+        ColorRgba glowMid = glowCenter;
+        glowMid.a *= 0.35f;
+        ColorRgba glowEdge = glowCenter;
+        glowEdge.a = 0.0f;
+        D2D1_GRADIENT_STOP glowStops[3] = {
+            {0.0f, toD2D(glowCenter)},
+            {0.55f, toD2D(glowMid)},
+            {1.0f, toD2D(glowEdge)}
+        };
+        ComPtr<ID2D1GradientStopCollection> glowCol;
+        ComPtr<ID2D1RadialGradientBrush> glowGrad;
+        if (SUCCEEDED(d2dContext_->CreateGradientStopCollection(glowStops, 3, glowCol.put()))
+            && SUCCEEDED(d2dContext_->CreateRadialGradientBrush(
+                D2D1::RadialGradientBrushProperties(D2D1::Point2F(cx, cy), D2D1::Point2F(0.0f, 0.0f),
+                                                    cavityR, cavityR),
+                glowCol.get(), glowGrad.put()))) {
+            d2dContext_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), cavityR, cavityR), glowGrad.get());
+        }
+    }
+
     ComPtr<ID2D1SolidColorBrush> faceRimB;
     const ColorRgba faceRimCol = p.highContrast ? p.litEdge
         : (p.isDark ? ColorRgba{1.0f, 1.0f, 1.0f, 0.08f} : ColorRgba{0.0f, 0.0f, 0.0f, 0.06f});
@@ -2805,10 +2892,6 @@ void GlassRenderer::drawLiquidCrystalSphere(const GlassViewModel& vm, const Glas
     }
 
     // 2. Clean macOS circular progress track + clockwise rounded-cap accent arc starting at 12 o'clock
-    const float minStroke = layout.micro ? std::clamp(R * 0.10f, 2.0f, 3.0f) : 5.0f;
-    const float strokeW = std::clamp(R * 0.064f, minStroke, 10.5f);
-    const float ringR = std::max(3.0f, R - strokeW * 0.5f - (layout.micro ? 1.0f : 3.0f));
-
     ComPtr<ID2D1SolidColorBrush> trackB;
     const ColorRgba trackCol = p.highContrast ? p.hairlineBorder
         : (p.isDark ? ColorRgba{1.0f, 1.0f, 1.0f, 0.10f} : ColorRgba{0.0f, 0.0f, 0.0f, 0.075f});
@@ -2819,18 +2902,16 @@ void GlassRenderer::drawLiquidCrystalSphere(const GlassViewModel& vm, const Glas
 
     if (q > 1e-6f) {
         ComPtr<ID2D1Brush> arcBrush;
+        ColorRgba arcStop0 = p.progressArcNormal;
+        ColorRgba arcStop1 = p.progressArcNormal;
         if (p.highContrast) {
+            const ColorRgba hcCol = (urg > 0.5f) ? p.progressArcUrgent : p.progressArcNormal;
             ComPtr<ID2D1SolidColorBrush> hcArc;
-            if (SUCCEEDED(d2dContext_->CreateSolidColorBrush(toD2D(p.liquidMid), hcArc.put()))) {
+            if (SUCCEEDED(d2dContext_->CreateSolidColorBrush(toD2D(hcCol), hcArc.put()))) {
                 arcBrush.reset(hcArc.get());
                 arcBrush->AddRef();
             }
         } else {
-            const float urg = std::clamp(vm.urgencyMix, 0.0f, 1.0f);
-            const auto smoothstep01 = [](float edge0, float edge1, float x) -> float {
-                const float t = std::clamp((x - edge0) / (edge1 - edge0), 0.0f, 1.0f);
-                return t * t * (3.0f - 2.0f * t);
-            };
             const ColorRgba norm0 = p.isDark ? ColorRgba{0.06f, 0.54f, 1.00f, 0.96f}
                                              : ColorRgba{0.00f, 0.48f, 1.00f, 0.96f};
             const ColorRgba norm1 = p.isDark ? ColorRgba{0.24f, 0.78f, 0.98f, 0.96f}
@@ -2841,10 +2922,11 @@ void GlassRenderer::drawLiquidCrystalSphere(const GlassViewModel& vm, const Glas
             const ColorRgba urg0{std::min(1.0f, urgBase.r * 1.02f), std::min(1.0f, urgBase.g * 1.02f),
                                  std::min(1.0f, urgBase.b * 1.02f), 0.96f};
             const ColorRgba urg1{urgBase.r * 0.95f, urgBase.g * 0.95f, urgBase.b * 0.95f, 0.96f};
-            const float urgBlend = smoothstep01(0.0f, 0.45f, urg);
+            arcStop0 = ColorRgba::lerp(norm0, urg0, urgBlend);
+            arcStop1 = ColorRgba::lerp(norm1, urg1, urgBlend);
             D2D1_GRADIENT_STOP aStops[2] = {
-                {0.0f, toD2D(ColorRgba::lerp(norm0, urg0, urgBlend))},
-                {1.0f, toD2D(ColorRgba::lerp(norm1, urg1, urgBlend))}
+                {0.0f, toD2D(arcStop0)},
+                {1.0f, toD2D(arcStop1)}
             };
             ComPtr<ID2D1GradientStopCollection> aCol;
             ComPtr<ID2D1LinearGradientBrush> aGrad;
@@ -2859,14 +2941,14 @@ void GlassRenderer::drawLiquidCrystalSphere(const GlassViewModel& vm, const Glas
             }
         }
 
+        const float sweep = q * 2.0f * kPi;
         if (arcBrush) {
-            const float sweep = q * 2.0f * kPi;
-            if (q >= 0.998f) {
+            if (q >= kOrbBeadMaxFrac) {
                 d2dContext_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), ringR, ringR),
                                          arcBrush.get(), strokeW);
             } else if (sweep < 0.004f) {
                 d2dContext_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy - ringR),
-                                                       strokeW * 0.5f, strokeW * 0.5f),
+                                                       halfW, halfW),
                                          arcBrush.get());
             } else {
                 const D2D1_POINT_2F p0{cx, cy - ringR};
@@ -2890,17 +2972,50 @@ void GlassRenderer::drawLiquidCrystalSphere(const GlassViewModel& vm, const Glas
                 }
             }
         }
+
+        // macOS-aligned leading-edge luminous white droplet bead (omitted in High Contrast)
+        if (!p.highContrast && isLocked && q > kOrbBeadMinFrac && q < kOrbBeadMaxFrac) {
+            const float tipX = cx + ringR * std::sin(sweep);
+            const float tipY = cy - ringR * std::cos(sweep);
+            const float tipGradT = std::clamp(((tipX - cx) * 0.5f + (tipY - cy) * 0.866f + ringR)
+                                              / std::max(1.0f, 2.0f * ringR), 0.0f, 1.0f);
+            const ColorRgba tipCol = ColorRgba::lerp(arcStop0, arcStop1, tipGradT);
+            const ColorRgba haloCol = ColorRgba::lerp(tipCol, ColorRgba{1.0f, 1.0f, 1.0f, 1.0f}, kOrbBeadHaloWhiteMix);
+            const float haloR = std::max(kOrbBeadHaloMinRadiusDip, halfW * kOrbBeadHaloRadiusScale);
+            const float haloPeakA = p.isDark ? kOrbBeadHaloDarkAlpha : kOrbBeadHaloLightAlpha;
+            D2D1_GRADIENT_STOP hStops[3] = {
+                {0.0f, D2D1::ColorF(haloCol.r, haloCol.g, haloCol.b, haloPeakA)},
+                {0.42f, D2D1::ColorF(haloCol.r, haloCol.g, haloCol.b, haloPeakA * 0.35f)},
+                {1.0f, D2D1::ColorF(haloCol.r, haloCol.g, haloCol.b, 0.0f)}
+            };
+            ComPtr<ID2D1GradientStopCollection> hCol;
+            ComPtr<ID2D1RadialGradientBrush> hGrad;
+            if (SUCCEEDED(d2dContext_->CreateGradientStopCollection(hStops, 3, hCol.put()))
+                && SUCCEEDED(d2dContext_->CreateRadialGradientBrush(
+                    D2D1::RadialGradientBrushProperties(D2D1::Point2F(tipX, tipY), D2D1::Point2F(0.0f, 0.0f),
+                                                        haloR, haloR),
+                    hCol.get(), hGrad.put()))) {
+                d2dContext_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(tipX, tipY), haloR, haloR), hGrad.get());
+            }
+            const float beadR = std::max(layout.micro ? kOrbBeadMicroMinCoreRadiusDip : kOrbBeadMinCoreRadiusDip,
+                                         halfW * kOrbBeadCoreRatio);
+            ComPtr<ID2D1SolidColorBrush> beadB;
+            if (SUCCEEDED(d2dContext_->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.98f), beadB.put()))) {
+                d2dContext_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(tipX, tipY), beadR, beadR), beadB.get());
+            }
+        }
     }
 
-    // 3. Crisp centered countdown numerals
-    drawLiquidSphereForeground(vm, layout, p, textPrimaryB);
+    // 3. Crisp centered countdown numerals + secondary subtitle
+    drawLiquidSphereForeground(vm, layout, p, textPrimaryB, textSecondaryB);
 }
 
 void GlassRenderer::drawLiquidSphereForeground(const GlassViewModel& vm, const GlassLayout& layout,
-                                               const GlassPalette& p, ID2D1Brush* textPrimaryB) {
-    if (!d2dContext_) return;
+                                               const GlassPalette& p, ID2D1Brush* textPrimaryB,
+                                               ID2D1Brush* textSecondaryB) {
+    if (!d2dContext_ || !dwriteFactory_) return;
     if (vm.phase == Phase::locked) {
-        if (fmtCountdown_ && textPrimaryB && dwriteFactory_) {
+        if (fmtCountdown_ && textPrimaryB && !layout.countdownTextRect.empty()) {
             wchar_t digits[32]{};
             swprintf_s(digits, L"%d:%02d", vm.seconds / 60, vm.seconds % 60);
             ComPtr<IDWriteTextLayout> numLayout;
@@ -2912,78 +3027,109 @@ void GlassRenderer::drawLiquidSphereForeground(const GlassViewModel& vm, const G
                 if (tabularTypography_) {
                     numLayout->SetTypography(tabularTypography_.get(), DWRITE_TEXT_RANGE{0, len});
                 }
-                // Dial center is always unobstructed (solid COLOR_WINDOW in High Contrast), so draw
-                // crisp centered numerals directly without a pill overlay that could collide with the ring.
                 d2dContext_->DrawTextLayout(
                     D2D1::Point2F(layout.countdownTextRect.left + countdownInkOffsetX_,
                                   layout.countdownTextRect.top + countdownInkOffsetY_),
                     numLayout.get(), textPrimaryB);
             }
         }
-    } else if (textPrimaryB && dwriteFactory_) {
-        const wchar_t* prepText = L"Release Keys";
-        const UINT32 prepLen = static_cast<UINT32>(wcslen(prepText));
+    } else if (textPrimaryB && !layout.countdownTextRect.empty()) {
+        constexpr std::wstring_view kPrepText = L"Release Keys";
         const wchar_t* family = preferredDisplayFontFamily(dwriteFactory_.get());
-        const float R = layout.dialOuterRadius;
-        const float minStroke = layout.micro ? std::clamp(R * 0.10f, 2.0f, 3.0f) : 5.0f;
-        const float strokeW = std::clamp(R * 0.064f, minStroke, 10.5f);
-        const float ringR = std::max(3.0f, R - strokeW * 0.5f - (layout.micro ? 1.0f : 3.0f));
-        const float innerClearR = std::max(5.0f, ringR - strokeW * 0.5f - (layout.micro ? 1.5f : 3.0f));
-        const float maxInkW = std::max(6.0f, std::min(layout.countdownTextRect.width(), innerClearR * 1.62f));
-        const float maxInkH = std::max(6.0f, std::min(layout.countdownTextRect.height(), innerClearR * 1.25f));
+        const float boxW = layout.countdownTextRect.width();
+        const float boxH = layout.countdownTextRect.height();
 
-        float prepSize = layout.micro ? 11.5f : (layout.compact ? 22.0f : 32.0f);
-        ComPtr<IDWriteTextFormat> prepFmt;
-        ComPtr<IDWriteTextLayout> prepLayout;
-
-        for (int attempt = 0; attempt < 6; ++attempt) {
-            ComPtr<IDWriteTextFormat> candFmt;
-            ComPtr<IDWriteTextLayout> candLayout;
-            if (FAILED(dwriteFactory_->CreateTextFormat(family, nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                                                        DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-                                                        prepSize, L"en-us", candFmt.put())) || !candFmt) {
-                break;
-            }
-            candFmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-            candFmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            candFmt->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
-            if (FAILED(dwriteFactory_->CreateTextLayout(prepText, prepLen, candFmt.get(),
-                                                        maxInkW, maxInkH, candLayout.put())) || !candLayout) {
-                break;
-            }
-            DWRITE_TEXT_METRICS tm{};
-            DWRITE_OVERHANG_METRICS candOv{};
-            const bool gotMetrics = SUCCEEDED(candLayout->GetMetrics(&tm))
-                && SUCCEEDED(candLayout->GetOverhangMetrics(&candOv));
-            prepFmt = std::move(candFmt);
-            prepLayout = std::move(candLayout);
-            if (gotMetrics) {
-                const float inkW = std::max(1.0f, maxInkW + candOv.left + candOv.right);
-                const float inkH = std::max(1.0f, maxInkH + candOv.top + candOv.bottom);
-                const float usedW = std::max(tm.width, inkW);
-                const float usedH = std::max(tm.height, inkH);
-                float scale = 1.0f;
-                if (usedW > maxInkW) scale = std::min(scale, (maxInkW / usedW) * 0.96f);
-                if (usedH > maxInkH) scale = std::min(scale, (maxInkH / usedH) * 0.96f);
-                if (scale < 0.99f && prepSize > 4.5f) {
-                    prepSize = std::max(4.5f, prepSize * scale);
-                    continue;
+        bool drewSingleLine = false;
+        if (!layout.micro) {
+            ComPtr<IDWriteTextFormat> prepFmt;
+            CountdownFitMetrics prepFit{};
+            if (fitCountdownFormatDWrite(dwriteFactory_.get(), nullptr, family,
+                                         boxW, boxH,
+                                         layout.compact ? kOrbPreparingCompactFontDip : kOrbPreparingNominalFontDip,
+                                         layout.dialCenterX, layout.dialCenterY,
+                                         layout.countdownTextRect, layout.dialInnerClearRadius,
+                                         prepFmt.put(), prepFit, kPrepText)
+                && prepFmt && prepFit.fitsBox && prepFit.fitsCircle) {
+                ComPtr<IDWriteTextLayout> prepLayout;
+                if (SUCCEEDED(dwriteFactory_->CreateTextLayout(
+                        kPrepText.data(), static_cast<UINT32>(kPrepText.size()),
+                        prepFmt.get(), boxW, boxH, prepLayout.put())) && prepLayout) {
+                    d2dContext_->DrawTextLayout(
+                        D2D1::Point2F(layout.countdownTextRect.left + prepFit.inkOffsetX,
+                                      layout.countdownTextRect.top + prepFit.inkOffsetY),
+                        prepLayout.get(), textPrimaryB);
+                    drewSingleLine = true;
                 }
             }
-            break;
         }
 
-        if (prepLayout) {
-            const float drawX = layout.countdownTextRect.centerX() - maxInkW * 0.5f;
-            const float drawY = layout.countdownTextRect.centerY() - maxInkH * 0.5f;
-            if (p.highContrast) {
-                d2dContext_->DrawTextLayout(D2D1::Point2F(drawX, drawY), prepLayout.get(), textPrimaryB);
-            } else if (prepFmt) {
-                DipRect safeRect{drawX, drawY, drawX + maxInkW, drawY + maxInkH};
-                drawOpticalText(prepText, prepFmt.get(), safeRect, textPrimaryB, p);
+        if (!drewSingleLine) {
+            float prepSize = layout.micro ? kOrbPreparingMicroFontDip
+                           : (layout.compact ? kOrbPreparingCompactFontDip : kOrbPreparingNominalFontDip);
+            ComPtr<IDWriteTextLayout> prepLayout;
+            for (int attempt = 0; attempt < kMaxTextFitAttempts; ++attempt) {
+                ComPtr<IDWriteTextFormat> candFmt;
+                ComPtr<IDWriteTextLayout> candLayout;
+                if (FAILED(dwriteFactory_->CreateTextFormat(family, nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                                                            DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                                                            prepSize, L"en-us", candFmt.put())) || !candFmt) {
+                    break;
+                }
+                candFmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                candFmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                candFmt->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+                if (FAILED(dwriteFactory_->CreateTextLayout(kPrepText.data(), static_cast<UINT32>(kPrepText.size()),
+                                                            candFmt.get(), boxW, boxH, candLayout.put())) || !candLayout) {
+                    break;
+                }
+                DWRITE_TEXT_METRICS tm{};
+                DWRITE_OVERHANG_METRICS ov{};
+                prepLayout = std::move(candLayout);
+                if (SUCCEEDED(prepLayout->GetMetrics(&tm)) && SUCCEEDED(prepLayout->GetOverhangMetrics(&ov))) {
+                    const float inkLeft = layout.countdownTextRect.left - ov.left;
+                    const float inkRight = layout.countdownTextRect.left + boxW + ov.right;
+                    const float inkTop = layout.countdownTextRect.top - ov.top;
+                    const float inkBottom = layout.countdownTextRect.top + boxH + ov.bottom;
+                    const float usedW = std::max(tm.width, std::max(1.0f, inkRight - inkLeft));
+                    const float usedH = std::max(tm.height, std::max(1.0f, inkBottom - inkTop));
+                    const bool fitsCircle = circleContainsRectCorners(
+                        layout.dialCenterX, layout.dialCenterY, layout.dialInnerClearRadius,
+                        inkLeft, inkTop, inkRight, inkBottom);
+                    float scale = 1.0f;
+                    if (usedW > boxW) scale = std::min(scale, (boxW / usedW) * kTextFitWidthSafetyFactor);
+                    if (usedH > boxH) scale = std::min(scale, (boxH / usedH) * kTextFitHeightSafetyFactor);
+                    if (!fitsCircle) scale = std::min(scale, 0.90f);
+                    if (scale < kTextFitScaleConvergence && prepSize > kMinCountdownFontDip) {
+                        prepSize = std::max(kMinCountdownFontDip, prepSize * scale);
+                        continue;
+                    }
+                }
+                break;
+            }
+            if (prepLayout) {
+                d2dContext_->DrawTextLayout(
+                    D2D1::Point2F(layout.countdownTextRect.left, layout.countdownTextRect.top),
+                    prepLayout.get(), textPrimaryB);
             }
         }
     }
+
+    if (!layout.dialSubtitleRect.empty() && textSecondaryB) {
+        const wchar_t* subtitle = orbSubtitleForState(vm.phase, vm.targets);
+        const float startSubDip = layout.compact ? kOrbSubtitleCompactFontDip : kOrbSubtitleNominalFontDip;
+        ComPtr<IDWriteTextFormat> subFmt;
+        ComPtr<IDWriteTextLayout> subLayout;
+        SingleLineFitMetrics subMetrics{};
+        if (fitSingleLineFormatDWrite(dwriteFactory_.get(), preferredUiFontFamily(dwriteFactory_.get()),
+                                      DWRITE_FONT_WEIGHT_MEDIUM, subtitle,
+                                      layout.dialSubtitleRect.width(), layout.dialSubtitleRect.height(),
+                                      startSubDip, subFmt.put(), subLayout.put(), subMetrics, true) && subLayout) {
+            d2dContext_->DrawTextLayout(
+                D2D1::Point2F(layout.dialSubtitleRect.left, layout.dialSubtitleRect.top),
+                subLayout.get(), textSecondaryB);
+        }
+    }
+    (void)p;
 }
 
 void GlassRenderer::drawFocusOutline(const DipRect& r, float radius, const GlassPalette& p) {
@@ -3060,16 +3206,26 @@ void GlassRenderer::drawBackArrowIcon(float cx, float cy, float size, const Colo
     d2dContext_->DrawLine(D2D1::Point2F(cx - half, cy), D2D1::Point2F(cx - half * 0.12f, cy + half * 0.72f), brush.get(), 1.7f);
 }
 
+float GlassRenderer::measureMiniKeycapRow(const std::vector<std::wstring>& keys) const {
+    float totalW = 0.0f;
+    for (std::size_t i = 0; i < keys.size(); ++i) {
+        const float w = std::max(kMiniKeycapMinWidthDip,
+                                 static_cast<float>(keys[i].size()) * kMiniKeycapCharWidthDip + kMiniKeycapPadDip);
+        totalW += w + (i > 0 ? kMiniKeycapGapDip : 0.0f);
+    }
+    return totalW;
+}
+
 void GlassRenderer::drawMiniKeycapRow(float x, float y, float h, const std::vector<std::wstring>& keys,
                                       const GlassPalette& p, bool rightAlign, bool glowing) {
     if (!d2dContext_ || !fmtKeycap_ || keys.empty()) return;
     std::vector<float> widths(keys.size(), 0.0f);
     float totalW = 0.0f;
-    const float gap = 6.0f;
     for (std::size_t i = 0; i < keys.size(); ++i) {
-        const float w = std::max(26.0f, static_cast<float>(keys[i].size()) * 6.8f + 15.0f);
+        const float w = std::max(kMiniKeycapMinWidthDip,
+                                 static_cast<float>(keys[i].size()) * kMiniKeycapCharWidthDip + kMiniKeycapPadDip);
         widths[i] = w;
-        totalW += w + (i > 0 ? gap : 0.0f);
+        totalW += w + (i > 0 ? kMiniKeycapGapDip : 0.0f);
     }
     float curX = rightAlign ? (x - totalW) : x;
     ComPtr<ID2D1SolidColorBrush> txtB;
@@ -3080,7 +3236,7 @@ void GlassRenderer::drawMiniKeycapRow(float x, float y, float h, const std::vect
         DipRect kr{curX, y, curX + w, y + h};
         drawThickGlassPanel(kr, 7.5f, 5.0f, false, false, glowing, p);
         drawOpticalText(keys[i].c_str(), fmtKeycap_.get(), kr, txtB.get(), p);
-        curX += w + gap;
+        curX += w + kMiniKeycapGapDip;
     }
 }
 
@@ -3123,14 +3279,7 @@ bool GlassRenderer::renderGpuFrame(const GlassViewModel& vm, const GlassLayout& 
     // Ensure tabular monospace countdown typography is sized strictly inside the circular progress ring.
     // Render crisp native DirectWrite numerals directly.
     if (isLocked && !layout.countdownTextRect.empty()) {
-        const float R = layout.dialOuterRadius;
-        const float minStroke = layout.micro ? std::clamp(R * 0.10f, 2.0f, 3.0f) : 5.0f;
-        const float strokeW = std::clamp(R * 0.064f, minStroke, 10.5f);
-        const float ringR = std::max(3.0f, R - strokeW * 0.5f - (layout.micro ? 1.0f : 3.0f));
-        const float innerClearR = std::max(5.0f, ringR - strokeW * 0.5f - (layout.micro ? 1.5f : 3.0f));
-        const float safeChordW = std::min(layout.dialSafeChordWidth, innerClearR * 1.62f);
-        const float safeH = std::min(layout.countdownTextRect.height(), innerClearR * 1.25f);
-        ensureCountdownFormat(safeChordW, safeH, layout.dialTargetFontSize);
+        ensureCountdownFormat(layout);
     }
 
     // Pass 1: Real-Time D3D11 HLSL Frosted Glass Shader
@@ -3284,29 +3433,63 @@ bool GlassRenderer::renderGpuFrame(const GlassViewModel& vm, const GlassLayout& 
         }
     } else {
         // 4. LOCKED / PREPARING — CLEAN CIRCULAR PROGRESS COUNTDOWN DIAL
-        drawLiquidCrystalSphere(vm, layout, p, textPrimaryB.get());
+        drawLiquidCrystalSphere(vm, layout, p, textPrimaryB.get(), textSecondaryB.get());
 
-        // 4B. Dynamic Unlock Guidance + Independent 4 DIP Hairline Hold Bar
+        // 4B. Dynamic Unlock Guidance + Centered Slim Hold Bar
         if (isLocked) {
             auto* noticeBrush = !p.highContrast && warnB ? warnB.get() : textPrimaryB.get();
-            drawOpticalText(vm.bluetoothNoticeTitle.c_str(), fmtCaption_.get(),
-                            layout.bluetoothNoticeTitleRect, noticeBrush, p);
-            drawOpticalText(vm.bluetoothNoticeHint.c_str(), fmtCaption_.get(),
-                            layout.bluetoothNoticeHintRect, textPrimaryB.get(), p);
-            if (vm.targets.pointer || layout.compact) {
-                const std::wstring fullHint = (vm.holdPercent > 0)
-                    ? (L"Keep holding " + vm.shortcutLabel + L"...")
-                    : (L"Hold " + vm.shortcutLabel + L" for 2s to unlock");
-                drawOpticalText(fullHint.c_str(), fmtCaption_.get(), layout.holdLabelRect, textPrimaryB.get(), p);
-            } else {
+            if (!layout.bluetoothNoticeTitleRect.empty() && !vm.bluetoothNoticeTitle.empty()) {
+                drawFittedSingleLineText(vm.bluetoothNoticeTitle, layout.bluetoothNoticeTitleRect,
+                                         layout.micro ? kNoticeTitleMicroFontDip : kNoticeTitleNominalFontDip,
+                                         DWRITE_FONT_WEIGHT_SEMI_BOLD, noticeBrush, p);
+            }
+            if (!layout.bluetoothNoticeHintRect.empty() && !vm.bluetoothNoticeHint.empty()) {
+                drawFittedSingleLineText(vm.bluetoothNoticeHint, layout.bluetoothNoticeHintRect,
+                                         layout.micro ? kNoticeHintMicroFontDip : kNoticeHintNominalFontDip,
+                                         DWRITE_FONT_WEIGHT_MEDIUM, textPrimaryB.get(), p);
+            }
+
+            bool drewInlineKeycaps = false;
+            if (!layout.micro && !layout.compact && !layout.holdLabelRect.empty()
+                && !vm.shortcutParts.empty() && dwriteFactory_ && fmtBody_) {
                 const wchar_t* holdTxt = (vm.holdPercent > 0)
                     ? L"Keep holding to unlock..."
                     : L"Hold 2s to unlock";
-                drawOpticalText(holdTxt, fmtBody_.get(), layout.holdLabelRect, textPrimaryB.get(), p);
-                const float kh = 23.0f;
-                drawMiniKeycapRow(layout.holdLabelRect.right,
-                                  layout.holdLabelRect.centerY() - kh * 0.5f, kh, vm.shortcutParts, p, true,
-                                  vm.holdPercent > 0);
+                const UINT32 holdLen = static_cast<UINT32>(wcslen(holdTxt));
+                ComPtr<IDWriteTextLayout> lblLayout;
+                DWRITE_TEXT_METRICS tm{};
+                if (SUCCEEDED(dwriteFactory_->CreateTextLayout(
+                        holdTxt, holdLen, fmtBody_.get(),
+                        layout.holdLabelRect.width(), layout.holdLabelRect.height(),
+                        lblLayout.put()))
+                    && lblLayout && SUCCEEDED(lblLayout->GetMetrics(&tm))) {
+                    const float textW = std::ceil(tm.widthIncludingTrailingWhitespace);
+                    const float keycapsW = measureMiniKeycapRow(vm.shortcutParts);
+                    const float totalGroupW = textW + kHoldInlineGroupGapDip + keycapsW;
+                    if (totalGroupW <= layout.holdLabelRect.width()) {
+                        const float startX = layout.holdLabelRect.centerX() - totalGroupW * 0.5f;
+                        const DipRect txtR{
+                            startX, layout.holdLabelRect.top,
+                            startX + textW + 2.0f, layout.holdLabelRect.bottom
+                        };
+                        drawOpticalText(holdTxt, fmtBody_.get(), txtR, textPrimaryB.get(), p);
+                        const float kh = std::min(23.0f, std::max(18.0f, layout.holdLabelRect.height() - 1.0f));
+                        drawMiniKeycapRow(startX + textW + kHoldInlineGroupGapDip,
+                                          layout.holdLabelRect.centerY() - kh * 0.5f,
+                                          kh, vm.shortcutParts, p, false, vm.holdPercent > 0);
+                        drewInlineKeycaps = true;
+                    }
+                }
+            }
+            if (!drewInlineKeycaps && !layout.holdLabelRect.empty()) {
+                const std::wstring fallbackHint = layout.micro
+                    ? microHoldLabelText(vm.shortcutLabel, vm.holdPercent > 0)
+                    : ((vm.holdPercent > 0)
+                        ? (L"Keep holding " + vm.shortcutLabel + L"...")
+                        : (L"Hold " + vm.shortcutLabel + L" for 2s to unlock"));
+                drawFittedSingleLineText(fallbackHint, layout.holdLabelRect,
+                                         layout.micro ? kHoldLabelMicroFontDip : kHoldLabelNominalFontDip,
+                                         DWRITE_FONT_WEIGHT_SEMI_BOLD, textPrimaryB.get(), p);
             }
 
             // Clean slim macOS hold-to-unlock progress bar (drawn by HLSL when shaderBacked_)
@@ -3342,8 +3525,9 @@ bool GlassRenderer::renderGpuFrame(const GlassViewModel& vm, const GlassLayout& 
                 }
             }
         } else {
-            drawOpticalText(vm.statusText.c_str(), fmtCaption_.get(), layout.holdSectionRect,
-                            textPrimaryB.get(), p);
+            drawFittedSingleLineText(vm.statusText, layout.holdSectionRect,
+                                     layout.micro ? kNoticeHintMicroFontDip : kHoldLabelNominalFontDip,
+                                     DWRITE_FONT_WEIGHT_SEMI_BOLD, textPrimaryB.get(), p);
         }
 
         // 4C. Bottom Action (End Cleaning / Cancel) or Pointer-locked safety caption
@@ -3359,11 +3543,13 @@ bool GlassRenderer::renderGpuFrame(const GlassViewModel& vm, const GlassLayout& 
             }
         } else if (!layout.lockedFooterRect.empty()) {
             const std::wstring footerNote = layout.micro
-                ? (L"Hold " + vm.shortcutLabel)
+                ? microHoldLabelText(vm.shortcutLabel, vm.holdPercent > 0)
                 : (vm.targets.keyboard
                     ? L"Keyboard, trackpad & mouse paused"
                     : L"Trackpad & mouse paused · Keyboard stays active");
-            drawOpticalText(footerNote.c_str(), fmtCaption_.get(), layout.lockedFooterRect, textSecondaryB.get(), p);
+            drawFittedSingleLineText(footerNote, layout.lockedFooterRect,
+                                     layout.micro ? kLockedFooterMicroFontDip : kLockedFooterNominalFontDip,
+                                     DWRITE_FONT_WEIGHT_SEMI_BOLD, textSecondaryB.get(), p);
         }
     }
 
@@ -3479,7 +3665,21 @@ bool GlassRenderer::paintFallbackGdi(HDC dc, const GlassViewModel& vm, const Gla
     HFONT fTitle = makeFont(layout.micro ? 11 : 19, FW_SEMIBOLD);
     HFONT fBody = makeFont(layout.micro ? 9 : 12, FW_NORMAL);
     HFONT fCta = makeFont(layout.micro ? 10 : 15, FW_SEMIBOLD);
-    HFONT fBig = makeFont(static_cast<int>(std::clamp(layout.dialTargetFontSize, 14.0f, 112.0f)), FW_SEMIBOLD);
+    const auto drawFittedGdiSingleLine = [&](const RECT& r, std::wstring_view text, int weight,
+                                             float startDip, COLORREF color, UINT flags) {
+        const int rw = static_cast<int>(r.right - r.left);
+        const int rh = static_cast<int>(r.bottom - r.top);
+        if (text.empty() || rw <= 0 || rh <= 0) return;
+        int fittedPx = 0;
+        SIZE meas{};
+        HFONT font = fitSingleLineFontGdi(mem, dpi_, L"Segoe UI", weight, text, rw, rh, startDip, fittedPx, meas);
+        HGDIOBJ prevFont = font ? SelectObject(mem, font) : nullptr;
+        SetTextColor(mem, color);
+        RECT drawR = r;
+        DrawTextW(mem, text.data(), static_cast<int>(text.size()), &drawR, flags);
+        if (prevFont) SelectObject(mem, prevFont);
+        if (font) DeleteObject(font);
+    };
 
     const bool isReady = (vm.phase == Phase::ready || vm.phase == Phase::draining);
     const bool isSettings = isReady && (vm.page == AppPage::settings);
@@ -3658,12 +3858,9 @@ bool GlassRenderer::paintFallbackGdi(HDC dc, const GlassViewModel& vm, const Gla
         DeleteObject(rimPen);
 
         // 2. Circular progress track + clockwise rounded-cap progress arc starting at 12 o'clock
-        const float dialR = layout.dialOuterRadius;
-        const float minStroke = layout.micro ? std::clamp(dialR * 0.10f, 2.0f, 3.0f) : 5.0f;
-        const float strokeDip = std::clamp(dialR * 0.064f, minStroke, 10.5f);
-        const float ringRDip = std::max(3.0f, dialR - strokeDip * 0.5f - (layout.micro ? 1.0f : 3.0f));
-        const int ringRPx = std::max(2, dipToPx(ringRDip, dpi_));
-        const int strokePx = std::max(2, dipToPx(strokeDip, dpi_));
+        const OrbRingMetrics ring = computeOrbRingMetrics(layout.dialOuterRadius, layout.micro);
+        const int ringRPx = std::max(2, dipToPx(ring.ringRadius, dpi_));
+        const int strokePx = std::max(2, dipToPx(ring.strokeWidth, dpi_));
         const int trackStrokePx = p.highContrast ? std::max(1, dipToPx(1.5f, dpi_)) : strokePx;
         const RECT ringRect{cx - ringRPx, cy - ringRPx, cx + ringRPx, cy + ringRPx};
 
@@ -3692,11 +3889,11 @@ bool GlassRenderer::paintFallbackGdi(HDC dc, const GlassViewModel& vm, const Gla
         if (q > 0.001f && ringRect.right > ringRect.left && ringRect.bottom > ringRect.top) {
             const float urg = std::clamp(vm.urgencyMix, 0.0f, 1.0f);
             const ColorRgba urgColor = ColorRgba::lerp(
-                p.liquidUrgentTop, ColorRgba::fromHex(0xFF4033, 1.0f),
+                p.progressArcUrgent, ColorRgba::fromHex(0xFF4033, 1.0f),
                 std::clamp((urg - 0.20f) / 0.80f, 0.0f, 1.0f));
             const ColorRgba arcColor = p.highContrast
-                ? p.liquidMid
-                : ColorRgba::lerp(p.liquidTop, urgColor, std::clamp(urg / 0.45f, 0.0f, 1.0f));
+                ? (urg > 0.5f ? p.progressArcUrgent : p.progressArcNormal)
+                : ColorRgba::lerp(p.progressArcNormal, urgColor, std::clamp(urg / 0.45f, 0.0f, 1.0f));
 
             LOGBRUSH arcLb{};
             arcLb.lbStyle = BS_SOLID;
@@ -3706,7 +3903,7 @@ bool GlassRenderer::paintFallbackGdi(HDC dc, const GlassViewModel& vm, const Gla
             if (arcPen) {
                 HGDIOBJ oldArcP = SelectObject(mem, arcPen);
                 HGDIOBJ oldArcB = SelectObject(mem, GetStockObject(HOLLOW_BRUSH));
-                if (q >= 0.998f) {
+                if (q >= kOrbBeadMaxFrac) {
                     Ellipse(mem, ringRect.left, ringRect.top, ringRect.right, ringRect.bottom);
                 } else {
                     const float sweep = q * 2.0f * kPi;
@@ -3746,69 +3943,64 @@ bool GlassRenderer::paintFallbackGdi(HDC dc, const GlassViewModel& vm, const Gla
         if (vm.phase == Phase::locked) swprintf_s(buf, L"%d:%02d", vm.seconds / 60, vm.seconds % 60);
         else wcscpy_s(buf, L"Release Keys");
 
-        const int innerClearPx = std::max(8, ringRPx - strokePx / 2 - (layout.micro ? 2 : 6));
-        const int maxTextW = std::max<int>(8, static_cast<int>(std::floor(static_cast<float>(innerClearPx) * 1.62f)));
-        const int maxTextH = std::max<int>(8, static_cast<int>(std::floor(static_cast<float>(innerClearPx) * 1.25f)));
-        int fontDip = (vm.phase == Phase::locked)
-            ? static_cast<int>(std::clamp(layout.dialTargetFontSize, 14.0f, 112.0f))
-            : (layout.micro ? 11 : (layout.compact ? 22 : 32));
-        HFONT fittedFont = nullptr;
-        RECT calc{0, 0, maxTextW, maxTextH};
-        UINT drawFlags = DT_CENTER | DT_VCENTER | DT_SINGLELINE;
-        for (int attempt = 0; attempt < 5; ++attempt) {
-            if (fittedFont) {
-                SelectObject(mem, fBig);
-                DeleteObject(fittedFont);
-                fittedFont = nullptr;
-            }
-            fittedFont = makeFont(fontDip, FW_SEMIBOLD);
-            SelectObject(mem, fittedFont ? fittedFont : fBig);
-            calc = RECT{0, 0, maxTextW, maxTextH};
-            DrawTextW(mem, buf, -1, &calc, DT_CALCRECT | DT_SINGLELINE);
-            const int mw = std::max<int>(1, calc.right - calc.left);
-            const int mh = std::max<int>(1, calc.bottom - calc.top);
-            float scale = 1.0f;
-            if (mw > maxTextW) scale = std::min(scale, (static_cast<float>(maxTextW) / static_cast<float>(mw)) * 0.96f);
-            if (mh > maxTextH) scale = std::min(scale, (static_cast<float>(maxTextH) / static_cast<float>(mh)) * 0.96f);
-            if (scale < 0.99f && fontDip > 8) {
-                fontDip = std::max(8, static_cast<int>(std::floor(static_cast<float>(fontDip) * scale)));
-                continue;
-            }
-            break;
-        }
-        if ((calc.right - calc.left) > maxTextW && vm.phase != Phase::locked) {
-            calc = RECT{0, 0, maxTextW, maxTextH};
-            DrawTextW(mem, buf, -1, &calc, DT_CALCRECT | DT_WORDBREAK | DT_CENTER);
-            drawFlags = DT_CENTER | DT_WORDBREAK;
-        }
-        const int measW = std::max<int>(1, calc.right - calc.left);
-        const int measH = std::max<int>(1, calc.bottom - calc.top);
-        RECT nr = (drawFlags == (DT_CENTER | DT_WORDBREAK))
-            ? RECT{cx - measW / 2, cy - measH / 2, cx + (measW + 1) / 2, cy + (measH + 1) / 2}
-            : RECT{cx - maxTextW / 2, cy - maxTextH / 2, cx + (maxTextW + 1) / 2, cy + (maxTextH + 1) / 2};
+        const RECT cdRect = px(layout.countdownTextRect);
+        const int cdW = std::max(1, static_cast<int>(cdRect.right - cdRect.left));
+        const int cdH = std::max(1, static_cast<int>(cdRect.bottom - cdRect.top));
+        const float startDip = (vm.phase == Phase::locked)
+            ? layout.dialTargetFontSize
+            : (layout.micro ? kOrbPreparingMicroFontDip
+               : (layout.compact ? kOrbPreparingCompactFontDip : kOrbPreparingNominalFontDip));
+        int fittedPx = 0;
+        SIZE measSz{};
+        HFONT fittedFont = fitSingleLineFontGdi(mem, dpi_, L"Segoe UI", FW_SEMIBOLD,
+                                                buf, cdW, cdH, startDip, fittedPx, measSz);
+        HGDIOBJ prevCdFont = fittedFont ? SelectObject(mem, fittedFont) : nullptr;
         SetTextColor(mem, p.textPrimary.toColorRef());
-        DrawTextW(mem, buf, -1, &nr, drawFlags);
-        if (fittedFont) {
-            SelectObject(mem, fBig);
-            DeleteObject(fittedFont);
+        if (vm.phase != Phase::locked && measSz.cx > cdW) {
+            RECT calc{0, 0, cdW, cdH};
+            DrawTextW(mem, buf, -1, &calc, DT_CALCRECT | DT_WORDBREAK | DT_CENTER | DT_NOPREFIX);
+            const int wrapW = std::min(cdW, std::max(1, static_cast<int>(calc.right - calc.left)));
+            const int wrapH = std::min(cdH, std::max(1, static_cast<int>(calc.bottom - calc.top)));
+            const int midX = (cdRect.left + cdRect.right) / 2;
+            const int midY = (cdRect.top + cdRect.bottom) / 2;
+            RECT nr{midX - wrapW / 2, midY - wrapH / 2, midX + (wrapW + 1) / 2, midY + (wrapH + 1) / 2};
+            DrawTextW(mem, buf, -1, &nr, DT_CENTER | DT_WORDBREAK | DT_NOPREFIX);
+        } else {
+            RECT nr = cdRect;
+            DrawTextW(mem, buf, -1, &nr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        }
+        if (prevCdFont) SelectObject(mem, prevCdFont);
+        if (fittedFont) DeleteObject(fittedFont);
+
+        if (!layout.dialSubtitleRect.empty()) {
+            drawFittedGdiSingleLine(px(layout.dialSubtitleRect), orbSubtitleForState(vm.phase, vm.targets),
+                                    FW_MEDIUM,
+                                    layout.compact ? kOrbSubtitleGdiCompactFontDip : kOrbSubtitleGdiNominalFontDip,
+                                    p.textSecondary.toColorRef(),
+                                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         }
 
-        RECT hr = px(layout.holdSectionRect);
-        SelectObject(mem, fBody);
-        SetTextColor(mem, p.textPrimary.toColorRef());
+        constexpr UINT kFittedLabelFlags = DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX;
         if (vm.phase == Phase::locked) {
-            constexpr UINT noticeFlags = DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX;
             if (!layout.bluetoothNoticeTitleRect.empty()) {
-                RECT title = px(layout.bluetoothNoticeTitleRect);
-                RECT hint = px(layout.bluetoothNoticeHintRect);
-                SetTextColor(mem, (p.highContrast ? p.textPrimary : p.warningAccent).toColorRef());
-                DrawTextW(mem, vm.bluetoothNoticeTitle.c_str(), -1, &title, noticeFlags);
-                SetTextColor(mem, p.textPrimary.toColorRef());
-                DrawTextW(mem, vm.bluetoothNoticeHint.c_str(), -1, &hint, noticeFlags);
+                drawFittedGdiSingleLine(px(layout.bluetoothNoticeTitleRect), vm.bluetoothNoticeTitle,
+                                        FW_SEMIBOLD,
+                                        layout.micro ? kNoticeTitleMicroFontDip : kNoticeTitleNominalFontDip,
+                                        (p.highContrast ? p.textPrimary : p.warningAccent).toColorRef(),
+                                        kFittedLabelFlags);
+                drawFittedGdiSingleLine(px(layout.bluetoothNoticeHintRect), vm.bluetoothNoticeHint,
+                                        FW_NORMAL,
+                                        layout.micro ? kNoticeHintMicroFontDip : kNoticeHintNominalFontDip,
+                                        p.textPrimary.toColorRef(), kFittedLabelFlags);
             }
-            RECT hlr = px(layout.holdLabelRect);
-            const std::wstring hint = L"Hold " + vm.shortcutLabel + L" for 2s to unlock";
-            DrawTextW(mem, hint.c_str(), -1, &hlr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            const std::wstring holdHint = layout.micro
+                ? microHoldLabelText(vm.shortcutLabel, vm.holdPercent > 0)
+                : ((vm.holdPercent > 0)
+                    ? (L"Keep holding " + vm.shortcutLabel + L"...")
+                    : (L"Hold " + vm.shortcutLabel + L" for 2s to unlock"));
+            drawFittedGdiSingleLine(px(layout.holdLabelRect), holdHint, FW_SEMIBOLD,
+                                    layout.micro ? kHoldLabelMicroFontDip : kHoldLabelNominalFontDip,
+                                    p.textPrimary.toColorRef(), kFittedLabelFlags);
             RECT hbr = px(layout.holdBarRect);
             drawBox(hbr, p.modeIdleFill.toColorRef(), p.hairlineBorder.toColorRef());
             if (vm.holdPercent > 0) {
@@ -3817,7 +4009,20 @@ bool GlassRenderer::paintFallbackGdi(HDC dc, const GlassViewModel& vm, const Gla
                 fillSolid(fill, p.holdStart.toColorRef());
             }
         } else {
-            DrawTextW(mem, vm.statusText.c_str(), -1, &hr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            drawFittedGdiSingleLine(px(layout.holdSectionRect), vm.statusText, FW_SEMIBOLD,
+                                    layout.micro ? kNoticeHintMicroFontDip : kHoldLabelNominalFontDip,
+                                    p.textPrimary.toColorRef(), kFittedLabelFlags);
+        }
+
+        if (!layout.lockedFooterRect.empty()) {
+            const std::wstring footerNote = layout.micro
+                ? microHoldLabelText(vm.shortcutLabel, vm.holdPercent > 0)
+                : (vm.targets.keyboard
+                    ? L"Keyboard, trackpad & mouse paused"
+                    : L"Trackpad & mouse paused · Keyboard stays active");
+            drawFittedGdiSingleLine(px(layout.lockedFooterRect), footerNote, FW_NORMAL,
+                                    layout.micro ? kLockedFooterMicroFontDip : kLockedFooterNominalFontDip,
+                                    p.textSecondary.toColorRef(), kFittedLabelFlags);
         }
     }
 
@@ -3837,7 +4042,6 @@ bool GlassRenderer::paintFallbackGdi(HDC dc, const GlassViewModel& vm, const Gla
     DeleteObject(fTitle);
     DeleteObject(fBody);
     DeleteObject(fCta);
-    DeleteObject(fBig);
     SelectObject(mem, oldBmp);
     DeleteObject(bmp);
     DeleteDC(mem);

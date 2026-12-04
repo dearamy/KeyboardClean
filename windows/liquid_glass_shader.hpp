@@ -62,6 +62,23 @@ cbuffer LiquidCB : register(b0) {
 };
 
 static const float PI = 3.14159265359;
+static const float ORB_STROKE_RADIUS_FACTOR = 0.064;
+static const float ORB_STROKE_MIN = 5.0;
+static const float ORB_STROKE_MAX = 10.5;
+static const float ORB_RING_OUTER_MARGIN = 3.0;
+static const float ORB_MIN_RING_RADIUS = 3.0;
+static const float ORB_BEAD_MIN_FRAC = 0.008;
+static const float ORB_BEAD_MAX_FRAC = 0.998;
+static const float ORB_BEAD_CORE_RATIO = 0.72;
+static const float ORB_BEAD_MIN_CORE_RADIUS = 1.8;
+static const float ORB_BEAD_HALO_CUTOFF_SCALE = 3.2;
+static const float ORB_BEAD_HALO_DECAY_SCALE = 0.95;
+static const float ORB_BEAD_HALO_WHITE_MIX = 0.35;
+static const float ORB_BEAD_HALO_DARK_ALPHA = 0.58;
+static const float ORB_BEAD_HALO_LIGHT_ALPHA = 0.40;
+static const float ORB_INNER_GLOW_DARK_ALPHA = 0.11;
+static const float ORB_INNER_GLOW_LIGHT_ALPHA = 0.07;
+static const float ORB_URGENCY_BLEND_END = 0.45;
 
 float hash21(float2 p) {
     p = frac(p * float2(123.34, 456.21));
@@ -298,12 +315,33 @@ float4 PSMain(float4 svPos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
         float2 d = p - oc;
         float dist = length(d);
 
-        // Subtle frosted dial face inside the ring (~31% combined pass-through, crisp readability)
+        // Synchronized ring geometry (identical to clean::computeOrbRingMetrics in glass_theme.hpp)
+        float strokeW = clamp(R * ORB_STROKE_RADIUS_FACTOR, ORB_STROKE_MIN, ORB_STROKE_MAX);
+        float halfW = strokeW * 0.5;
+        float ringR = max(ORB_MIN_RING_RADIUS, R - halfW - ORB_RING_OUTER_MARGIN);
+        float cavityR = max(1.0, ringR - halfW);
+
+        float urg = saturate(orbState.z);
+        float urgMix = smoothstep(0.0, ORB_URGENCY_BLEND_END, urg);
+
+        // Subtle frosted dial face inside the ring (~30% combined pass-through, crisp readability)
         float faceMask = smoothstep(R + 0.75, R - 0.75, dist);
         if (faceMask > 0.001) {
             float3 faceCol = isDark ? float3(0.047, 0.055, 0.078) : float3(1.0, 1.0, 1.0);
-            float faceA = isDark ? 0.20 : 0.18;
+            float faceA = isDark ? 0.22 : 0.18;
             col = alphaOver(col, float4(faceCol, faceA * faceMask));
+
+            // macOS-aligned subtle ambient inner radial orb glow (cool cyan/blue -> warm amber/red on urgency)
+            if (dist < cavityR) {
+                float rNorm = saturate(dist / cavityR);
+                float radialFalloff = smoothstep(1.0, 0.0, rNorm);
+                radialFalloff *= radialFalloff;
+                float3 glowNorm = isDark ? float3(0.08, 0.38, 0.72) : float3(0.45, 0.80, 1.00);
+                float3 glowUrg  = isDark ? float3(0.68, 0.26, 0.12) : float3(1.00, 0.74, 0.42);
+                float3 glowCol  = lerp(glowNorm, glowUrg, urgMix);
+                float glowA     = (isDark ? ORB_INNER_GLOW_DARK_ALPHA : ORB_INNER_GLOW_LIGHT_ALPHA) * radialFalloff;
+                col = alphaOver(col, float4(glowCol, glowA * faceMask));
+            }
 
             float faceRim = smoothstep(1.3, 0.3, max(0.0, R - dist));
             col = alphaOver(col, float4(isDark ? float3(1.0, 1.0, 1.0) : float3(0.0, 0.0, 0.0),
@@ -311,10 +349,6 @@ float4 PSMain(float4 svPos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
         }
 
         // Circular progress track + clockwise rounded-cap accent arc starting at 12 o'clock
-        float strokeW = clamp(R * 0.064, 5.0, 10.5);
-        float halfW = strokeW * 0.5;
-        float ringR = max(4.0, R - halfW - 3.0);
-
         float trackSd = abs(dist - ringR) - halfW;
         float trackMask = smoothstep(0.85, -0.85, trackSd);
         if (trackMask > 0.001) {
@@ -341,13 +375,12 @@ float4 PSMain(float4 svPos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
 
             // Smooth diagonal cool accent; urgency progresses monotonically amber -> urgent red as urgencyMix rises
             float gradT = saturate((d.x * 0.5 + d.y * 0.866 + ringR) / max(1.0, 2.0 * ringR));
-            float urg = saturate(orbState.z);
             float3 normCol = isDark
                 ? lerp(float3(0.06, 0.54, 1.00), float3(0.24, 0.78, 0.98), gradT)
                 : lerp(float3(0.00, 0.48, 1.00), float3(0.14, 0.66, 0.98), gradT);
             float3 urgBase = lerp(float3(1.00, 0.62, 0.04), float3(1.00, 0.25, 0.20), smoothstep(0.20, 1.0, urg));
             float3 urgCol = saturate(urgBase * (0.95 + 0.07 * (1.0 - gradT)));
-            float3 arcCol = lerp(normCol, urgCol, smoothstep(0.0, 0.45, urg));
+            float3 arcCol = lerp(normCol, urgCol, urgMix);
 
             // Ultra-subtle ambient glow hugging the active arc
             if (arcSd > -1.0 && arcSd < 14.0) {
@@ -358,6 +391,25 @@ float4 PSMain(float4 svPos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
             float arcMask = smoothstep(0.85, -0.85, arcSd);
             if (arcMask > 0.001) {
                 col = alphaOver(col, float4(arcCol, 0.96 * arcMask));
+            }
+
+            // macOS-aligned leading-edge white luminous droplet bead at active arc tip
+            if (orbState.x < 0.5 && q > ORB_BEAD_MIN_FRAC && q < ORB_BEAD_MAX_FRAC) {
+                float2 tipPos = float2(sin(sweep), -cos(sweep)) * ringR;
+                float tipDist = length(d - tipPos);
+                float haloCut = halfW * ORB_BEAD_HALO_CUTOFF_SCALE;
+                if (tipDist < haloCut) {
+                    float haloFade = smoothstep(haloCut, 0.0, tipDist);
+                    float halo = exp(-tipDist / max(1.0, halfW * ORB_BEAD_HALO_DECAY_SCALE)) * haloFade;
+                    float3 haloCol = lerp(arcCol, float3(1.0, 1.0, 1.0), ORB_BEAD_HALO_WHITE_MIX);
+                    float haloA = isDark ? ORB_BEAD_HALO_DARK_ALPHA : ORB_BEAD_HALO_LIGHT_ALPHA;
+                    col = alphaOver(col, float4(haloCol, halo * haloA));
+                }
+                float beadR = max(ORB_BEAD_MIN_CORE_RADIUS, halfW * ORB_BEAD_CORE_RATIO);
+                float beadMask = smoothstep(beadR + 0.65, beadR - 0.65, tipDist);
+                if (beadMask > 0.001) {
+                    col = alphaOver(col, float4(1.0, 1.0, 1.0, 0.98 * beadMask));
+                }
             }
         }
     }

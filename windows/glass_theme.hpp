@@ -91,8 +91,6 @@ struct GlassPalette {
 
     // Hairline borders & recessed surfaces
     ColorRgba hairlineBorder;
-    ColorRgba carvedShadow;
-    ColorRgba carvedLip;
 
     // Translucent glass cards, pills & summary/settings panels
     ColorRgba modeIdleFill;
@@ -115,23 +113,12 @@ struct GlassPalette {
     ColorRgba textOnAccent;
     ColorRgba textBackplate;
 
-    // Hero Liquid-Filled Crystal Sphere
+    // Hero Liquid-Crystal Countdown Orb
     ColorRgba sphereCavity;
     ColorRgba sphereCaustic;
     ColorRgba sphereFresnelEdge;
-    ColorRgba liquidTop;
-    ColorRgba liquidMid;
-    ColorRgba liquidBottom;
-    ColorRgba liquidUrgentTop;
-    ColorRgba liquidUrgentBottom;
-    ColorRgba liquidSurfaceBack;
-    ColorRgba meniscusHighlight;
-
-    // Carved-in-glass countdown numerals
-    ColorRgba digitCarveTop;
-    ColorRgba digitCarveBottom;
-    ColorRgba digitInnerShadow;
-    ColorRgba digitInnerLip;
+    ColorRgba progressArcNormal;
+    ColorRgba progressArcUrgent;
 
     // Accents, hold bar, focus & ambient veil
     ColorRgba holdStart;
@@ -151,7 +138,6 @@ struct GlassPalette {
             const auto winBg = ColorRgba::fromColorRef(GetSysColor(COLOR_WINDOW));
             const auto winFg = ColorRgba::fromColorRef(GetSysColor(COLOR_WINDOWTEXT));
             const auto btnBg = ColorRgba::fromColorRef(GetSysColor(COLOR_BTNFACE));
-            const auto btnFg = ColorRgba::fromColorRef(GetSysColor(COLOR_BTNTEXT));
             const auto hiBg = ColorRgba::fromColorRef(GetSysColor(COLOR_HIGHLIGHT));
             const auto hiFg = ColorRgba::fromColorRef(GetSysColor(COLOR_HIGHLIGHTTEXT));
             const auto grayFg = ColorRgba::fromColorRef(GetSysColor(COLOR_GRAYTEXT));
@@ -159,7 +145,6 @@ struct GlassPalette {
             p.slabWashTopLeft = p.slabWashMid = p.slabWashBottomRight = winBg;
             p.slabShadow = ColorRgba{0, 0, 0, 0};
             p.litEdge = p.backBevel = p.hairlineBorder = winFg;
-            p.carvedShadow = p.carvedLip = winFg;
 
             p.modeIdleFill = p.controlFill = p.controlHoverFill = btnBg;
             p.modeSelectedFill = p.modeHoverFill = hiBg;
@@ -169,7 +154,7 @@ struct GlassPalette {
             p.ctaTextScrimStart = p.ctaTextScrimEnd = hiBg;
 
             p.textPrimary = winFg;
-            p.textSecondary = btnFg;
+            p.textSecondary = winFg;
             p.textMuted = grayFg;
             p.textOnAccent = hiFg;
             p.textBackplate = winBg;
@@ -177,13 +162,8 @@ struct GlassPalette {
             p.sphereCavity = winBg;
             p.sphereCaustic = ColorRgba{0, 0, 0, 0};
             p.sphereFresnelEdge = winFg;
-            p.liquidTop = p.liquidMid = p.liquidBottom = hiBg;
-            p.liquidUrgentTop = p.liquidUrgentBottom = hiBg;
-            p.liquidSurfaceBack = hiBg;
-            p.meniscusHighlight = winFg;
-
-            p.digitCarveTop = p.digitCarveBottom = winFg;
-            p.digitInnerShadow = p.digitInnerLip = winFg;
+            p.progressArcNormal = hiBg;
+            p.progressArcUrgent = hiBg;
 
             p.holdStart = p.holdEnd = hiBg;
             p.accentIcon = hiBg;
@@ -203,8 +183,6 @@ struct GlassPalette {
             p.backBevel = ColorRgba::fromHex(0x000000, 0.10f);
 
             p.hairlineBorder = ColorRgba::fromHex(0x000000, p.transparent ? 0.11f : 0.16f);
-            p.carvedShadow = ColorRgba::fromHex(0x000000, 0.12f);
-            p.carvedLip = ColorRgba::fromHex(0xFFFFFF, 0.75f);
 
             p.modeIdleFill = ColorRgba::fromHex(0xFFFFFF, p.transparent ? 0.24f : 0.88f);
             p.modeSelectedFill = ColorRgba::fromHex(0xFFFFFF, p.transparent ? 0.26f : 0.92f);
@@ -229,18 +207,8 @@ struct GlassPalette {
             p.sphereCavity = ColorRgba::fromHex(0xFFFFFF, p.transparent ? 0.18f : 0.92f);
             p.sphereCaustic = ColorRgba::fromHex(0x007AFF, 0.25f);
             p.sphereFresnelEdge = ColorRgba::fromHex(0x000000, 0.08f);
-            p.liquidTop = ColorRgba::fromHex(0x007AFF, p.transparent ? 0.92f : 0.96f);
-            p.liquidMid = ColorRgba::fromHex(0xE8F1FC, p.transparent ? 0.45f : 0.78f);
-            p.liquidBottom = ColorRgba::fromHex(0xDFECFA, p.transparent ? 0.52f : 0.82f);
-            p.liquidUrgentTop = ColorRgba::fromHex(0xFF9500, p.transparent ? 0.92f : 0.96f);
-            p.liquidUrgentBottom = ColorRgba::fromHex(0xFDEBD8, p.transparent ? 0.52f : 0.84f);
-            p.liquidSurfaceBack = ColorRgba::fromHex(0x007AFF, 0.14f);
-            p.meniscusHighlight = ColorRgba::fromHex(0xFFFFFF, 0.80f);
-
-            p.digitCarveTop = ColorRgba::fromHex(0x090D16, 1.0f);
-            p.digitCarveBottom = ColorRgba::fromHex(0x090D16, 1.0f);
-            p.digitInnerShadow = ColorRgba::fromHex(0x000000, 0.16f);
-            p.digitInnerLip = ColorRgba::fromHex(0xFFFFFF, 0.50f);
+            p.progressArcNormal = ColorRgba::fromHex(0x007AFF, p.transparent ? 0.94f : 0.96f);
+            p.progressArcUrgent = ColorRgba::fromHex(0xFF9500, p.transparent ? 0.94f : 0.96f);
 
             p.holdStart = ColorRgba::fromHex(0x007AFF, 1.0f);
             p.holdEnd = ColorRgba::fromHex(0x32ADE6, 1.0f);
@@ -258,8 +226,6 @@ struct GlassPalette {
             p.backBevel = ColorRgba::fromHex(0xFFFFFF, 0.10f);
 
             p.hairlineBorder = ColorRgba::fromHex(0xFFFFFF, p.transparent ? 0.14f : 0.18f);
-            p.carvedShadow = ColorRgba::fromHex(0x000000, 0.36f);
-            p.carvedLip = ColorRgba::fromHex(0xFFFFFF, 0.16f);
 
             // Airy dark-graphite card material (~30% combined pass-through, >= 5.5:1 secondary text over white)
             p.modeIdleFill = ColorRgba::fromHex(0x191D26, p.transparent ? 0.22f : 0.92f);
@@ -281,21 +247,11 @@ struct GlassPalette {
             p.textOnAccent = ColorRgba::fromHex(0xFFFFFF, 1.0f);
             p.textBackplate = ColorRgba::fromHex(0x0E1016, 0.88f);
 
-            p.sphereCavity = ColorRgba::fromHex(0x0C0E14, p.transparent ? 0.20f : 0.92f);
+            p.sphereCavity = ColorRgba::fromHex(0x0C0E14, p.transparent ? 0.22f : 0.92f);
             p.sphereCaustic = ColorRgba::fromHex(0x0A84FF, 0.22f);
             p.sphereFresnelEdge = ColorRgba::fromHex(0xFFFFFF, 0.12f);
-            p.liquidTop = ColorRgba::fromHex(0x0A84FF, p.transparent ? 0.94f : 0.96f);
-            p.liquidMid = ColorRgba::fromHex(0x141E2E, p.transparent ? 0.45f : 0.78f);
-            p.liquidBottom = ColorRgba::fromHex(0x111826, p.transparent ? 0.55f : 0.84f);
-            p.liquidUrgentTop = ColorRgba::fromHex(0xFF9F0A, p.transparent ? 0.94f : 0.96f);
-            p.liquidUrgentBottom = ColorRgba::fromHex(0x281814, p.transparent ? 0.55f : 0.84f);
-            p.liquidSurfaceBack = ColorRgba::fromHex(0x0A84FF, 0.14f);
-            p.meniscusHighlight = ColorRgba::fromHex(0xFFFFFF, 0.75f);
-
-            p.digitCarveTop = ColorRgba::fromHex(0xFAFCFF, 1.0f);
-            p.digitCarveBottom = ColorRgba::fromHex(0xFAFCFF, 1.0f);
-            p.digitInnerShadow = ColorRgba::fromHex(0x000000, 0.28f);
-            p.digitInnerLip = ColorRgba::fromHex(0xFFFFFF, 0.24f);
+            p.progressArcNormal = ColorRgba::fromHex(0x0A84FF, p.transparent ? 0.94f : 0.96f);
+            p.progressArcUrgent = ColorRgba::fromHex(0xFF9F0A, p.transparent ? 0.94f : 0.96f);
 
             p.holdStart = ColorRgba::fromHex(0x0A84FF, 1.0f);
             p.holdEnd = ColorRgba::fromHex(0x38BDF8, 1.0f);
@@ -376,6 +332,78 @@ inline RECT dipToPxRect(const DipRect& r, int dpi) {
     };
 }
 
+// Shared Countdown Orb Ring & Inscribed-Chord Geometry Constants (synchronized across layout, D2D, GDI, HLSL & tests)
+inline constexpr float kOrbStrokeRadiusFactor = 0.064f;
+inline constexpr float kOrbStrokeMinDip = 5.0f;
+inline constexpr float kOrbStrokeMaxDip = 10.5f;
+inline constexpr float kOrbMicroStrokeRadiusFactor = 0.10f;
+inline constexpr float kOrbMicroStrokeMinDip = 2.0f;
+inline constexpr float kOrbMicroStrokeMaxDip = 3.0f;
+inline constexpr float kOrbRingOuterMarginDip = 3.0f;
+inline constexpr float kOrbMicroRingOuterMarginDip = 1.0f;
+inline constexpr float kOrbRingInnerClearMarginDip = 3.0f;
+inline constexpr float kOrbMicroRingInnerClearMarginDip = 1.5f;
+inline constexpr float kOrbMinRingRadiusDip = 3.0f;
+inline constexpr float kOrbMinInnerClearRadiusDip = 4.0f;
+inline constexpr float kOrbMinChordWidthDip = 4.0f;
+
+// Shifted Orb Numerals + Subtitle Vertical Band Ratios (relative to dialInnerClearRadius, matching macOS FluidCountdownOrb)
+inline constexpr float kOrbCountdownTopFactor = -0.42f;
+inline constexpr float kOrbCountdownBottomFactor = 0.18f;
+inline constexpr float kOrbSubtitleTopFactor = 0.22f;
+inline constexpr float kOrbSubtitleBottomFactor = 0.44f;
+inline constexpr float kOrbMicroCountdownHalfHeightFactor = 0.48f;
+inline constexpr float kOrbTextHorizontalPadMinDip = 3.0f;
+inline constexpr float kOrbTextHorizontalPadFactor = 0.055f;
+inline constexpr float kOrbMicroTextHorizontalPadMinDip = 0.5f;
+inline constexpr float kOrbMicroTextHorizontalPadFactor = 0.04f;
+inline constexpr float kOrbTargetFontMinDip = 4.5f;
+inline constexpr float kOrbTargetFontMaxDip = 98.0f;
+inline constexpr float kOrbTargetFontFactor = 0.29f;
+inline constexpr float kOrbMicroTargetFontFactor = 0.34f;
+inline constexpr float kOrbMicroTargetFontMaxDip = 24.0f;
+
+// Locked-View Hold Bar & Micro Bluetooth Notice Geometry Constants
+inline constexpr float kHoldBarMaxWidthDip = 260.0f;
+inline constexpr float kHoldBarMicroHeightDip = 4.0f;
+inline constexpr float kHoldBarCompactHeightDip = 5.0f;
+inline constexpr float kHoldBarNominalHeightDip = 6.0f;
+inline constexpr float kHoldBarMicroGapDip = 2.0f;
+inline constexpr float kHoldBarGapDip = 4.0f;
+inline constexpr float kMicroSphereDiamDip = 64.0f;
+inline constexpr float kMicroNoticeSphereDiamDip = 28.0f;
+inline constexpr float kMicroNoticeGapDip = 2.0f;
+inline constexpr float kMicroNoticeBottomActionHeightDip = 18.0f;
+inline constexpr float kMicroNoticeBottomFooterHeightDip = 12.0f;
+inline constexpr float kMicroNoticeHeightDip = 30.0f;
+inline constexpr float kMicroNoticeGuidanceHeightDip = 22.0f;
+
+struct OrbRingMetrics {
+    float strokeWidth = kOrbStrokeMinDip;
+    float ringRadius = kOrbMinRingRadiusDip;
+    float innerClearRadius = kOrbMinInnerClearRadiusDip;
+};
+
+[[nodiscard]] inline OrbRingMetrics computeOrbRingMetrics(float outerRadius, bool micro) {
+    const float minStroke = micro
+        ? std::clamp(outerRadius * kOrbMicroStrokeRadiusFactor, kOrbMicroStrokeMinDip, kOrbMicroStrokeMaxDip)
+        : kOrbStrokeMinDip;
+    const float strokeWidth = std::clamp(outerRadius * kOrbStrokeRadiusFactor, minStroke, kOrbStrokeMaxDip);
+    const float outerMargin = micro ? kOrbMicroRingOuterMarginDip : kOrbRingOuterMarginDip;
+    const float innerMargin = micro ? kOrbMicroRingInnerClearMarginDip : kOrbRingInnerClearMarginDip;
+    const float ringRadius = std::max(kOrbMinRingRadiusDip, outerRadius - strokeWidth * 0.5f - outerMargin);
+    const float innerClearRadius = std::max(kOrbMinInnerClearRadiusDip, ringRadius - strokeWidth * 0.5f - innerMargin);
+    return {strokeWidth, ringRadius, innerClearRadius};
+}
+
+[[nodiscard]] inline float inscribedCircleChordWidth(float radius, float topOffsetFromCenter,
+                                                     float bottomOffsetFromCenter, float horizontalPad) {
+    const float maxAbsY = std::max(std::fabs(topOffsetFromCenter), std::fabs(bottomOffsetFromCenter));
+    const float radicand = std::max(0.0f, radius * radius - maxAbsY * maxAbsY);
+    const float fullChord = 2.0f * std::sqrt(radicand);
+    return std::max(kOrbMinChordWidthDip, fullChord - 2.0f * horizontalPad);
+}
+
 struct GlassLayout {
     float width = 680.0f;
     float height = 588.0f;
@@ -426,15 +454,17 @@ struct GlassLayout {
     DipRect autoStartSwitchRect{};
     DipRect startupSettingsRect{};
 
-    // Locked / Preparing state (Hero Liquid-Filled Crystal Sphere!)
+    // Locked / Preparing state (Hero Liquid-Crystal Countdown Orb)
     DipRect dialAreaRect{};
     float dialCenterX = 340.0f;
     float dialCenterY = 264.0f;
     float dialOuterRadius = 168.0f;
     float dialInnerRadius = 162.0f;
-    float dialSafeChordWidth = 280.0f;
-    float dialTargetFontSize = 116.0f;
+    float dialInnerClearRadius = 151.5f;
+    float dialSafeChordWidth = 258.0f;
+    float dialTargetFontSize = 98.0f;
     DipRect countdownTextRect{};
+    DipRect dialSubtitleRect{};
 
     DipRect holdSectionRect{};
     DipRect bluetoothNoticeTitleRect{};
@@ -665,27 +695,35 @@ struct GlassLayout {
                 }
             }
         } else {
-            // Locked / Preparing state — Hero Liquid-Filled Crystal Sphere!
+            // Locked / Preparing state — Hero Liquid-Crystal Countdown Orb
             const bool showActionBtn = (phase == Phase::preparing) || (phase == Phase::locked && allowsPointerUnlock(targets));
-            const float gap = L.micro ? 4.0f : (L.compact ? 6.0f : 12.0f);
-            const float bottomH = showActionBtn
-                ? (L.micro ? 20.0f : (L.compact ? 34.0f : 44.0f))
-                : (L.micro ? 14.0f : (L.compact ? 20.0f : 24.0f));
-            const float noticeH = phase == Phase::locked && targets.keyboard && hasBluetoothNotice
-                ? (L.micro ? 28.0f : (L.compact ? 36.0f : 44.0f))
+            const bool showBtNotice = (phase == Phase::locked && targets.keyboard && hasBluetoothNotice);
+            const bool microBtNotice = L.micro && showBtNotice;
+
+            const float gap = microBtNotice ? kMicroNoticeGapDip : (L.micro ? 4.0f : (L.compact ? 6.0f : 12.0f));
+            const float bottomH = microBtNotice
+                ? (showActionBtn ? kMicroNoticeBottomActionHeightDip : kMicroNoticeBottomFooterHeightDip)
+                : (showActionBtn
+                    ? (L.micro ? 20.0f : (L.compact ? 34.0f : 44.0f))
+                    : (L.micro ? 14.0f : (L.compact ? 20.0f : 24.0f)));
+            const float noticeH = showBtNotice
+                ? (L.micro ? kMicroNoticeHeightDip : (L.compact ? 36.0f : 44.0f))
                 : 0.0f;
-            const float guidanceH = L.micro
-                ? (phase == Phase::locked ? 16.0f : 14.0f)
-                : (phase == Phase::locked ? (L.compact ? 26.0f : 34.0f) : 24.0f);
+            const float guidanceH = microBtNotice
+                ? kMicroNoticeGuidanceHeightDip
+                : (L.micro
+                    ? (phase == Phase::locked ? 16.0f : 14.0f)
+                    : (phase == Phase::locked ? (L.compact ? 26.0f : 34.0f) : 24.0f));
             const float holdH = guidanceH + noticeH;
 
-            const float stageBottom = std::max(bodyTop + 32.0f, bodyBottom - bottomH - holdH - gap * 2.0f);
-            const float stageH = std::max(32.0f, stageBottom - bodyTop);
+            const float minStageH = microBtNotice ? kMicroNoticeSphereDiamDip : 32.0f;
+            const float stageBottom = std::max(bodyTop + minStageH, bodyBottom - bottomH - holdH - gap * 2.0f);
+            const float stageH = std::max(minStageH, stageBottom - bodyTop);
             const float stageW = contentW;
 
             float sphereDiam = std::min(stageW, stageH);
             if (L.micro) {
-                sphereDiam = std::min(sphereDiam, 64.0f);
+                sphereDiam = std::min(sphereDiam, microBtNotice ? kMicroNoticeSphereDiamDip : kMicroSphereDiamDip);
             } else if (L.height <= 350.0f) {
                 sphereDiam = std::min(sphereDiam, 196.0f);
             } else if (L.height <= 450.0f) {
@@ -693,10 +731,12 @@ struct GlassLayout {
             } else {
                 sphereDiam = std::min(sphereDiam, 336.0f);
             }
-            sphereDiam = std::max(28.0f, std::floor(sphereDiam));
+            sphereDiam = std::max(kMicroNoticeSphereDiamDip, std::floor(sphereDiam));
 
             L.dialOuterRadius = sphereDiam * 0.5f;
             L.dialInnerRadius = std::max(10.0f, L.dialOuterRadius - (L.micro ? 2.0f : 6.0f));
+            const OrbRingMetrics ring = computeOrbRingMetrics(L.dialOuterRadius, L.micro);
+            L.dialInnerClearRadius = ring.innerClearRadius;
             L.dialCenterX = left + contentW * 0.5f;
             L.dialCenterY = bodyTop + stageH * 0.5f;
             L.dialAreaRect = {
@@ -705,22 +745,56 @@ struct GlassLayout {
                 L.dialCenterX + L.dialOuterRadius,
                 L.dialCenterY + L.dialOuterRadius
             };
-            L.dialSafeChordWidth = std::max(20.0f, L.dialInnerRadius * 1.68f);
-            const float digitH = std::max(16.0f, L.dialInnerRadius * 0.96f);
-            L.dialTargetFontSize = std::clamp(sphereDiam * 0.345f, 14.0f, 118.0f);
-            L.countdownTextRect = {
-                L.dialCenterX - L.dialSafeChordWidth * 0.5f,
-                L.dialCenterY - digitH * 0.5f,
-                L.dialCenterX + L.dialSafeChordWidth * 0.5f,
-                L.dialCenterY + digitH * 0.5f
-            };
+
+            if (L.micro) {
+                const float halfH = L.dialInnerClearRadius * kOrbMicroCountdownHalfHeightFactor;
+                const float hPad = std::max(kOrbMicroTextHorizontalPadMinDip,
+                                            L.dialInnerClearRadius * kOrbMicroTextHorizontalPadFactor);
+                const float chordW = inscribedCircleChordWidth(L.dialInnerClearRadius, -halfH, halfH, hPad);
+                L.countdownTextRect = {
+                    L.dialCenterX - chordW * 0.5f,
+                    L.dialCenterY - halfH,
+                    L.dialCenterX + chordW * 0.5f,
+                    L.dialCenterY + halfH
+                };
+                L.dialSubtitleRect = {};
+                L.dialSafeChordWidth = L.countdownTextRect.width();
+                L.dialTargetFontSize = std::clamp(sphereDiam * kOrbMicroTargetFontFactor,
+                                                  kOrbTargetFontMinDip, kOrbMicroTargetFontMaxDip);
+            } else {
+                const float hPad = std::max(kOrbTextHorizontalPadMinDip,
+                                            L.dialInnerClearRadius * kOrbTextHorizontalPadFactor);
+                const float cdTopOff = L.dialInnerClearRadius * kOrbCountdownTopFactor;
+                const float cdBotOff = L.dialInnerClearRadius * kOrbCountdownBottomFactor;
+                const float cdChordW = inscribedCircleChordWidth(L.dialInnerClearRadius, cdTopOff, cdBotOff, hPad);
+                L.countdownTextRect = {
+                    L.dialCenterX - cdChordW * 0.5f,
+                    L.dialCenterY + cdTopOff,
+                    L.dialCenterX + cdChordW * 0.5f,
+                    L.dialCenterY + cdBotOff
+                };
+
+                const float subTopOff = L.dialInnerClearRadius * kOrbSubtitleTopFactor;
+                const float subBotOff = L.dialInnerClearRadius * kOrbSubtitleBottomFactor;
+                const float subChordW = inscribedCircleChordWidth(L.dialInnerClearRadius, subTopOff, subBotOff, hPad);
+                L.dialSubtitleRect = {
+                    L.dialCenterX - subChordW * 0.5f,
+                    L.dialCenterY + subTopOff,
+                    L.dialCenterX + subChordW * 0.5f,
+                    L.dialCenterY + subBotOff
+                };
+                L.dialSafeChordWidth = L.countdownTextRect.width();
+                L.dialTargetFontSize = std::clamp(sphereDiam * kOrbTargetFontFactor,
+                                                  kOrbTargetFontMinDip, kOrbTargetFontMaxDip);
+            }
 
             const float holdTop = stageBottom + gap;
             L.holdSectionRect = {left, holdTop, right, std::min(bodyBottom - bottomH - gap, holdTop + holdH)};
             L.statusStripRect = L.holdSectionRect;
             if (phase == Phase::locked) {
-                const float barH = L.micro ? 4.0f : (L.compact ? 7.0f : 9.0f);
-                const float barGap = L.micro ? 2.0f : 4.0f;
+                const float barH = L.micro ? kHoldBarMicroHeightDip
+                                 : (L.compact ? kHoldBarCompactHeightDip : kHoldBarNominalHeightDip);
+                const float barGap = L.micro ? kHoldBarMicroGapDip : kHoldBarGapDip;
                 const float labelBottom = std::max(holdTop, L.holdSectionRect.bottom - barH - barGap);
                 const float labelTop = std::min(holdTop + noticeH, labelBottom);
                 if (noticeH > 0.0f) {
@@ -729,8 +803,10 @@ struct GlassLayout {
                     L.bluetoothNoticeHintRect = {left, mid, right, labelTop};
                 }
                 L.holdLabelRect = {left, labelTop, right, labelBottom};
-                L.holdBarRect = {left, std::max(L.holdSectionRect.top, L.holdSectionRect.bottom - barH),
-                                 right, L.holdSectionRect.bottom};
+                const float barW = L.micro ? contentW : std::min(contentW, kHoldBarMaxWidthDip);
+                const float barLeft = left + (contentW - barW) * 0.5f;
+                L.holdBarRect = {barLeft, std::max(L.holdSectionRect.top, L.holdSectionRect.bottom - barH),
+                                 barLeft + barW, L.holdSectionRect.bottom};
             } else {
                 L.holdLabelRect = L.holdSectionRect;
             }

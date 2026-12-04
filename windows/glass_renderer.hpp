@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -160,7 +161,7 @@ private:
     void loadIconBitmaps();
     void teardownGpuResources();
     void enterGdiFallback();
-    bool ensureCountdownFormat(float safeChordWidthDip, float safeHeightDip, float targetFontSizeDip);
+    bool ensureCountdownFormat(const GlassLayout& layout);
     ID2D1BitmapBrush* ensureFrostedGrainBrush(bool isDark);
     bool renderGpuFrame(const GlassViewModel& vm, const GlassLayout& layout);
 
@@ -170,6 +171,8 @@ private:
     void drawMiniAppKeycapEmblem(const DipRect& r, bool locked, const GlassPalette& p);
     void drawOpticalText(const wchar_t* str, IDWriteTextFormat* fmt, const DipRect& rect,
                          ID2D1Brush* fg, const GlassPalette& p);
+    void drawFittedSingleLineText(std::wstring_view text, const DipRect& rect, float startFontDip,
+                                  DWRITE_FONT_WEIGHT weight, ID2D1Brush* fg, const GlassPalette& p);
     void drawLockSummaryCard(const GlassViewModel& vm, const GlassLayout& layout, const GlassPalette& p,
                              ID2D1Brush* textPrimaryB, ID2D1Brush* textSecondaryB, ID2D1Brush* textOnAccentB);
     void drawSettingsView(const GlassViewModel& vm, const GlassLayout& layout, const GlassPalette& p,
@@ -182,14 +185,15 @@ private:
     void drawGlassPill(const DipRect& baseRect, float radius, bool hovered, bool pressed, const GlassPalette& p);
     void drawRoundGlassButton(const DipRect& baseRect, bool hovered, bool pressed, const GlassPalette& p);
     void drawLiquidSphereForeground(const GlassViewModel& vm, const GlassLayout& layout, const GlassPalette& p,
-                                    ID2D1Brush* textPrimaryB);
+                                    ID2D1Brush* textPrimaryB, ID2D1Brush* textSecondaryB);
     void drawLiquidCrystalSphere(const GlassViewModel& vm, const GlassLayout& layout, const GlassPalette& p,
-                                 ID2D1Brush* textPrimaryB);
+                                 ID2D1Brush* textPrimaryB, ID2D1Brush* textSecondaryB);
     void drawFocusOutline(const DipRect& r, float radius, const GlassPalette& p);
     void drawKeyboardIcon(float cx, float cy, float size, const ColorRgba& color);
     void drawMouseIcon(float cx, float cy, float size, const ColorRgba& color);
     void drawGearIcon(float cx, float cy, float radius, const ColorRgba& color);
     void drawBackArrowIcon(float cx, float cy, float size, const ColorRgba& color);
+    [[nodiscard]] float measureMiniKeycapRow(const std::vector<std::wstring>& keys) const;
     void drawMiniKeycapRow(float x, float y, float h, const std::vector<std::wstring>& keys,
                            const GlassPalette& p, bool rightAlign, bool glowing);
 
@@ -230,7 +234,10 @@ private:
     float cachedCountdownChord_ = 0.0f;
     float cachedCountdownHeight_ = 0.0f;
     float cachedCountdownTarget_ = 0.0f;
-    float resolvedCountdownFontSize_ = 116.0f;
+    float cachedCountdownCenterY_ = 0.0f;
+    float cachedCountdownTop_ = 0.0f;
+    float cachedCountdownClearR_ = 0.0f;
+    float resolvedCountdownFontSize_ = 98.0f;
     float countdownInkOffsetX_ = 0.0f;
     float countdownInkOffsetY_ = 0.0f;
 
