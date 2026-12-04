@@ -1,6 +1,7 @@
 #include "autostart.hpp"
 #include "backdrop_capture_utils.hpp"
 #include "bluetooth_keyboards.hpp"
+#include "diagnostics.hpp"
 #include "glass_theme.hpp"
 #include "liquid_glass_bytecode.hpp"
 #include "liquid_glass_shader.hpp"
@@ -2096,6 +2097,92 @@ void testVirtualDesktopRevealVeilAndCancelPayload() {
                "Exhausted registry + failed probe must wait instead of issuing migrateProbe");
     }
 
+    // 3h. Post-probe handoff before kVirtualDesktopRegistryMoveCutoffMs:
+    //     must route to migrateProbe (never migrateRegistry, never premature complete on stale Desktop1 GUID)
+    {
+        constexpr DWORD kPreCutoffBailoutElapsedMs = 80u;
+        constexpr DWORD kPreCutoffPostProbeElapsedMs = 120u;
+        static_assert(kPreCutoffBailoutElapsedMs < kVirtualDesktopRegistryMoveCutoffMs);
+        static_assert(kPreCutoffPostProbeElapsedMs < kVirtualDesktopRegistryMoveCutoffMs);
+
+        RevealObservation obs{};
+        obs.visible = true;
+        obs.iconic = false;
+        obs.cloaked = true;
+        obs.isTopmost = true;
+        obs.presence = VirtualDesktopPresence::onOtherDesktop;
+        obs.hasActualDesktopGuid = true;
+        obs.actualDesktopGuid = kDesktop1;
+        obs.elapsedMs = kPreCutoffBailoutElapsedMs;
+        obs.moveElapsedMs = kVirtualDesktopWrongGuidBailoutMs;
+
+        RevealProgress prog{};
+        prog.requireTopmost = true;
+        prog.hasMoveTargetGuid = true;
+        prog.moveTargetGuid = kDesktop1;
+        prog.moveSource = RevealMoveSource::registry;
+        prog.registryMoveAttempts = 1;
+
+        expect(evaluateRevealStep(obs, prog) == RevealStepAction::advanceProbe,
+               "Wrong registry GUID at pre-cutoff bailout (elapsedMs=80, moveElapsedMs=45) must trigger advanceProbe");
+
+        // Probe discovers Desktop2 (matching app.cpp: keeps hasMoveTargetGuid/moveTargetGuid/moveSource=registry
+        // while marking probeFinished=true, probeSucceeded=true, registryMoveExhausted=true)
+        prog.probeFinished = true;
+        prog.probeSucceeded = true;
+        prog.registryMoveExhausted = true;
+        obs.elapsedMs = kPreCutoffPostProbeElapsedMs;
+
+        const RevealStepAction postProbeOtherDesktop = evaluateRevealStep(obs, prog);
+        expect(postProbeOtherDesktop == RevealStepAction::migrateProbe,
+               "Post-probe handoff before cutoff while onOtherDesktop must return migrateProbe (never migrateRegistry)");
+
+        // Even if Shell transiently reports onCurrent && !cloaked with stale pre-probe Desktop1 GUID,
+        // evaluateRevealStep must NOT return complete; it must still issue migrateProbe.
+        RevealObservation staleCurrentObs = obs;
+        staleCurrentObs.presence = VirtualDesktopPresence::onCurrent;
+        staleCurrentObs.cloaked = false;
+        staleCurrentObs.hasActualDesktopGuid = true;
+        staleCurrentObs.actualDesktopGuid = kDesktop1;
+        const RevealStepAction postProbeStaleCurrent = evaluateRevealStep(staleCurrentObs, prog);
+        expect(postProbeStaleCurrent == RevealStepAction::migrateProbe,
+               "Post-probe handoff with stale Desktop1 GUID onCurrent && !cloaked must return migrateProbe (not complete)");
+
+        // Even if hasMoveTargetGuid were false with probeSucceeded + registryMoveExhausted before cutoff,
+        // evaluateRevealStep must NEVER return migrateRegistry (must return migrateProbe).
+        RevealProgress noTargetPostProbeProg = prog;
+        noTargetPostProbeProg.hasMoveTargetGuid = false;
+        noTargetPostProbeProg.moveTargetGuid = GUID{};
+        noTargetPostProbeProg.moveSource = RevealMoveSource::none;
+        const RevealStepAction noTargetPostProbeAction = evaluateRevealStep(obs, noTargetPostProbeProg);
+        expect(noTargetPostProbeAction == RevealStepAction::migrateProbe,
+               "Post-probe handoff without moveTargetGuid before cutoff must return migrateProbe (never migrateRegistry)");
+
+        // After probe move targets Desktop2 (RevealMoveSource::probe), wait while actual == Desktop1,
+        // then complete once onCurrent && !cloaked && actual == Desktop2.
+        prog.hasMoveTargetGuid = true;
+        prog.moveTargetGuid = kDesktop2;
+        prog.moveSource = RevealMoveSource::probe;
+        prog.probeMoveAttempts = 1;
+        obs.moveElapsedMs = 0u;
+
+        obs.presence = VirtualDesktopPresence::onOtherDesktop;
+        obs.cloaked = true;
+        obs.actualDesktopGuid = kDesktop1;
+        expect(evaluateRevealStep(obs, prog) == RevealStepAction::wait,
+               "In-flight probe move to Desktop2 still reporting Desktop1 onOtherDesktop must wait");
+
+        obs.presence = VirtualDesktopPresence::onCurrent;
+        obs.cloaked = false;
+        obs.actualDesktopGuid = kDesktop1;
+        expect(evaluateRevealStep(obs, prog) == RevealStepAction::wait,
+               "In-flight probe move to Desktop2 still reporting stale Desktop1 when onCurrent && !cloaked must wait");
+
+        obs.actualDesktopGuid = kDesktop2;
+        expect(evaluateRevealStep(obs, prog) == RevealStepAction::complete,
+               "Probe move landing uncloaked onCurrent with actualDesktopGuid == Desktop2 must complete");
+    }
+
     // 4. evaluateVeilSettleStep deterministic scenarios
     const auto makeReadyVeilObs = []() {
         VeilObservation obs{};
@@ -2384,6 +2471,106 @@ void testVirtualDesktopRevealVeilAndCancelPayload() {
                        && unpackSessionCancelStage(packed) == stage,
                        "packSessionCancelPayload roundtrip mismatch across Issue x RenderFailureStage");
             }
+        }
+    }
+
+    // Production clean::formatSessionEndJson exact JSON row serialization checks
+    {
+        constexpr std::wstring_view kSessionId = L"133700000000000000-4242-1";
+        constexpr std::string_view kSessionIdUtf8 = "133700000000000000-4242-1";
+        constexpr ULONGLONG kElapsedMs = 312u;
+        constexpr std::int64_t kRelativeToLockMs = 218;
+        constexpr std::string_view kFailureStageField = "\"failure_stage\"";
+        constexpr std::string_view kRelativeToLockField = "\"relative_to_lock_ms\"";
+
+        const std::string kRowPrefix =
+            std::string("{\"session\":\"") + std::string(kSessionIdUtf8)
+            + "\",\"elapsed_ms\":" + std::to_string(kElapsedMs);
+        const std::string kRelLockFragment =
+            std::string(",\"relative_to_lock_ms\":") + std::to_string(kRelativeToLockMs);
+
+        struct StageCase {
+            RenderFailureStage stage;
+            const char* expectedName;
+        };
+        constexpr StageCase kNonNoneStages[] = {
+            {RenderFailureStage::hudDesktopPlacement, "hud_desktop_placement"},
+            {RenderFailureStage::veilPlacement, "veil_placement"},
+            {RenderFailureStage::frameRetirement, "frame_retirement"},
+            {RenderFailureStage::frameRender, "frame_render"},
+            {RenderFailureStage::hudVerify, "hud_verify"},
+            {RenderFailureStage::prepareTimeout, "prepare_timeout"}
+        };
+        for (const auto& sc : kNonNoneStages) {
+            const std::string expected =
+                kRowPrefix + kRelLockFragment
+                + ",\"phase\":\"ready\",\"event\":\"session_ended\",\"reason\":\"render_failed\""
+                + ",\"failure_stage\":\"" + sc.expectedName + "\",\"diagnostics_incomplete\":false}\n";
+            const std::string actual = formatSessionEndJson(
+                kSessionId, kElapsedMs, kRelativeToLockMs, Issue::renderFailed, sc.stage, false);
+            expect(actual == expected,
+                   "formatSessionEndJson exact row mismatch for Issue::renderFailed with non-none stage");
+        }
+
+        // RenderFailureStage::none with Issue::renderFailed must omit "failure_stage"
+        {
+            const std::string expectedNoStage =
+                kRowPrefix
+                + ",\"phase\":\"ready\",\"event\":\"session_ended\",\"reason\":\"render_failed\""
+                + ",\"diagnostics_incomplete\":false}\n";
+            const std::string actualNoStage = formatSessionEndJson(
+                kSessionId, kElapsedMs, std::nullopt, Issue::renderFailed, RenderFailureStage::none, false);
+            expect(actualNoStage == expectedNoStage
+                   && actualNoStage.find(kFailureStageField) == std::string::npos
+                   && actualNoStage.find(kRelativeToLockField) == std::string::npos,
+                   "formatSessionEndJson must omit failure_stage for RenderFailureStage::none and relative_to_lock_ms when nullopt");
+        }
+
+        // Non-renderFailed issues must omit "failure_stage" even if a non-none RenderFailureStage is supplied
+        struct NonRenderCase {
+            Issue issue;
+            const char* expectedReason;
+        };
+        constexpr NonRenderCase kNonRenderCases[] = {
+            {Issue::timedOut, "timer_finished"},
+            {Issue::shortcutUnlock, "shortcut"},
+            {Issue::cancelled, "cancelled"},
+            {Issue::applicationExit, "application_exit"}
+        };
+        for (const auto& nc : kNonRenderCases) {
+            const std::string expected =
+                kRowPrefix
+                + ",\"phase\":\"ready\",\"event\":\"session_ended\",\"reason\":\"" + nc.expectedReason
+                + "\",\"diagnostics_incomplete\":false}\n";
+            const std::string actual = formatSessionEndJson(
+                kSessionId, kElapsedMs, std::nullopt, nc.issue, RenderFailureStage::veilPlacement, false);
+            expect(actual == expected && actual.find(kFailureStageField) == std::string::npos,
+                   "formatSessionEndJson must omit failure_stage for non-renderFailed issues");
+        }
+
+        // relativeToLockMs present vs std::nullopt, and incomplete = true vs false
+        {
+            const std::string expectedWithRelIncomplete =
+                kRowPrefix + kRelLockFragment
+                + ",\"phase\":\"ready\",\"event\":\"session_ended\",\"reason\":\"render_failed\""
+                + ",\"failure_stage\":\"veil_placement\",\"diagnostics_incomplete\":true}\n";
+            const std::string actualWithRelIncomplete = formatSessionEndJson(
+                kSessionId, kElapsedMs, kRelativeToLockMs, Issue::renderFailed,
+                RenderFailureStage::veilPlacement, true);
+            expect(actualWithRelIncomplete == expectedWithRelIncomplete,
+                   "formatSessionEndJson mismatch with relativeToLockMs present and incomplete=true");
+
+            const std::string expectedNoRelIncomplete =
+                kRowPrefix
+                + ",\"phase\":\"ready\",\"event\":\"session_ended\",\"reason\":\"timer_finished\""
+                + ",\"diagnostics_incomplete\":true}\n";
+            const std::string actualNoRelIncomplete = formatSessionEndJson(
+                kSessionId, kElapsedMs, std::nullopt, Issue::timedOut,
+                RenderFailureStage::none, true);
+            expect(actualNoRelIncomplete == expectedNoRelIncomplete
+                   && actualNoRelIncomplete.find(kRelativeToLockField) == std::string::npos
+                   && actualNoRelIncomplete.find(kFailureStageField) == std::string::npos,
+                   "formatSessionEndJson mismatch with relativeToLockMs=nullopt and incomplete=true");
         }
     }
 }

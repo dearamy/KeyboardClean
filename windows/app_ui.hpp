@@ -56,6 +56,7 @@ enum TestStateQuery : WPARAM {
     queryWindowHasCapture = 24,
     querySessionId = 25,
     queryPendingRevealActive = 26,
-    queryPendingVeilSettleActive = 27
+    queryPendingVeilSettleActive = 27,
+    queryStashedVerifyActive = 28
 };
 }

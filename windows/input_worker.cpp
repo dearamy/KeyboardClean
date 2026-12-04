@@ -250,8 +250,10 @@ void InputWorker::run(HANDLE ready) {
     }
     if (recordingActive_) endRecording();
     if (phase_ != Phase::ready) {
-        issue_ = Issue::applicationExit;
-        renderFailureStage_ = RenderFailureStage::none;
+        if (phase_ != Phase::draining) {
+            issue_ = Issue::applicationExit;
+            renderFailureStage_ = RenderFailureStage::none;
+        }
         end(false);
     }
     unregisterHotkeys();

@@ -3,10 +3,19 @@
 #include <windows.h>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
+#include <string_view>
 
 namespace clean {
 inline constexpr UINT diagnosticsChangedMessage = WM_APP + 3;
+
+[[nodiscard]] std::string formatSessionEndJson(std::wstring_view sessionId,
+                                               ULONGLONG elapsedMs,
+                                               std::optional<std::int64_t> relativeToLockMs,
+                                               Issue issue,
+                                               RenderFailureStage failureStage,
+                                               bool incomplete);
 
 struct InputCounts {
     unsigned keyboard = 0;

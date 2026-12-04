@@ -222,6 +222,7 @@ private:
     bool pendingFirstFrameCommit_ = false;
     bool clearingPresentedFrame_ = false;
     bool committingComposition_ = false;
+    bool quitObserved_ = false;
     bool pendingResize_ = false;
     int pendingWidthPx_ = 0;
     int pendingHeightPx_ = 0;

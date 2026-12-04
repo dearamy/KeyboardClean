@@ -6,6 +6,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <mutex>
 #include <sstream>
 #include <thread>
@@ -67,12 +68,15 @@ fs::path logDirectory() {
     return fs::path(holder.get()) / L"KeyboardClean" / L"Logs";
 }
 
-std::string jsonString(const std::wstring& value) {
-    const int size = WideCharToMultiByte(CP_UTF8, 0, value.c_str(), -1, nullptr, 0, nullptr, nullptr);
-    if (size <= 1) return "\"\"";
+std::string jsonString(std::wstring_view value) {
+    if (value.empty() || value.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+        return "\"\"";
+    }
+    const int srcLen = static_cast<int>(value.size());
+    const int size = WideCharToMultiByte(CP_UTF8, 0, value.data(), srcLen, nullptr, 0, nullptr, nullptr);
+    if (size <= 0) return "\"\"";
     std::string utf8(static_cast<size_t>(size), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, value.c_str(), -1, utf8.data(), size, nullptr, nullptr);
-    utf8.pop_back();
+    WideCharToMultiByte(CP_UTF8, 0, value.data(), srcLen, utf8.data(), size, nullptr, nullptr);
     std::string result = "\"";
     constexpr char hex[] = "0123456789abcdef";
     for (unsigned char ch : utf8) {
@@ -167,8 +171,16 @@ struct Entry {
 };
 
 std::string serialize(const Entry& entry, bool incomplete) {
-    std::ostringstream row;
     const Session& session = *entry.session;
+    if (entry.type == EntryType::end) {
+        const std::optional<std::int64_t> relativeToLockMs = entry.lockTime
+            ? std::optional<std::int64_t>(static_cast<std::int64_t>(entry.time)
+                                          - static_cast<std::int64_t>(entry.lockTime))
+            : std::nullopt;
+        return formatSessionEndJson(session.id, entry.time - session.start,
+                                    relativeToLockMs, entry.issue, entry.failureStage, incomplete);
+    }
+    std::ostringstream row;
     row << "{\"session\":" << jsonString(session.id)
         << ",\"elapsed_ms\":" << entry.time - session.start;
     if (entry.lockTime) {
@@ -196,15 +208,6 @@ std::string serialize(const Entry& entry, bool incomplete) {
         }
         if (entry.phase == Phase::draining) row << ",\"reason\":\"" << endReason(entry.issue) << '"';
         break;
-    case EntryType::end:
-        row << ",\"event\":\"session_ended\",\"reason\":\"" << endReason(entry.issue) << '"';
-        if (entry.issue == Issue::renderFailed) {
-            if (const char* stage = failureStageName(entry.failureStage)) {
-                row << ",\"failure_stage\":\"" << stage << '"';
-            }
-        }
-        row << ",\"diagnostics_incomplete\":" << (incomplete ? "true" : "false");
-        break;
     case EntryType::count:
         row << ",\"event\":\"input_counts\",\"duration_ms\":" << entry.duration
             << ",\"keyboard\":" << entry.counts.keyboard
@@ -225,6 +228,30 @@ std::string serialize(const Entry& entry, bool incomplete) {
     row << "}\n";
     return row.str();
 }
+}
+
+std::string formatSessionEndJson(std::wstring_view sessionId,
+                                 ULONGLONG elapsedMs,
+                                 std::optional<std::int64_t> relativeToLockMs,
+                                 Issue issue,
+                                 RenderFailureStage failureStage,
+                                 bool incomplete) {
+    std::ostringstream row;
+    row << "{\"session\":" << jsonString(sessionId)
+        << ",\"elapsed_ms\":" << elapsedMs;
+    if (relativeToLockMs) {
+        row << ",\"relative_to_lock_ms\":" << *relativeToLockMs;
+    }
+    row << ",\"phase\":\"" << phaseName(Phase::ready) << '"'
+        << ",\"event\":\"session_ended\",\"reason\":\"" << endReason(issue) << '"';
+    if (issue == Issue::renderFailed) {
+        if (const char* stage = failureStageName(failureStage)) {
+            row << ",\"failure_stage\":\"" << stage << '"';
+        }
+    }
+    row << ",\"diagnostics_incomplete\":" << (incomplete ? "true" : "false")
+        << "}\n";
+    return row.str();
 }
 
 struct Diagnostics::State {

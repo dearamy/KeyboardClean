@@ -20,6 +20,7 @@ constexpr int kWindowHeightPx = 240;
 constexpr int kWindowDpi = 96;
 constexpr int kSampleX = 12;
 constexpr int kSampleY = 12;
+constexpr int kDisjointPatchExtentPx = 24;
 constexpr COLORREF kOldMarkerColor = RGB(0xFF, 0x00, 0xFF);
 constexpr BYTE kHiddenAlpha = 0;
 constexpr BYTE kOpaqueAlpha = 255;
@@ -129,6 +130,30 @@ public:
 
 private:
     HWND hwnd_ = nullptr;
+    HDC dc_ = nullptr;
+};
+
+class ScopedBeginPaint {
+public:
+    explicit ScopedBeginPaint(HWND hwnd) : hwnd_(hwnd), dc_(BeginPaint(hwnd, &ps_)) {
+        expect(dc_ != nullptr, "BeginPaint failed for disjoint update-region test");
+    }
+
+    ~ScopedBeginPaint() {
+        if (dc_ != nullptr) {
+            EndPaint(hwnd_, &ps_);
+        }
+    }
+
+    ScopedBeginPaint(const ScopedBeginPaint&) = delete;
+    ScopedBeginPaint& operator=(const ScopedBeginPaint&) = delete;
+
+    [[nodiscard]] HDC dc() const { return dc_; }
+    [[nodiscard]] const PAINTSTRUCT& paintStruct() const { return ps_; }
+
+private:
+    HWND hwnd_ = nullptr;
+    PAINTSTRUCT ps_{};
     HDC dc_ = nullptr;
 };
 
@@ -289,6 +314,35 @@ void testGdiFallbackRetirementLifecycle() {
     expect(renderer.isGdiSurfaceHidden(), "Partial GDI paint must keep isGdiSurfaceHidden == true");
     expect(!renderer.hasPresentedFrame(), "Partial GDI paint must keep hasPresentedFrame == false");
 
+    // Real disjoint BeginPaint update region whose bounding rcPaint spans the full client rect
+    // must STILL keep the GDI surface hidden because GetClipBox reports COMPLEXREGION.
+    {
+        expect(ValidateRect(hwnd, nullptr) != FALSE,
+               "ValidateRect before disjoint invalidate failed");
+        const RECT topLeftRect{0, 0, kDisjointPatchExtentPx, kDisjointPatchExtentPx};
+        const RECT bottomRightRect{
+            kWindowWidthPx - kDisjointPatchExtentPx,
+            kWindowHeightPx - kDisjointPatchExtentPx,
+            kWindowWidthPx,
+            kWindowHeightPx
+        };
+        expect(InvalidateRect(hwnd, &topLeftRect, FALSE) != FALSE,
+               "InvalidateRect(topLeftRect) failed");
+        expect(InvalidateRect(hwnd, &bottomRightRect, FALSE) != FALSE,
+               "InvalidateRect(bottomRightRect) failed");
+
+        ScopedBeginPaint paint(hwnd);
+        const RECT& rcPaint = paint.paintStruct().rcPaint;
+        expect(rcPaint.left <= 0 && rcPaint.top <= 0
+               && rcPaint.right >= kWindowWidthPx && rcPaint.bottom >= kWindowHeightPx,
+               "Disjoint BeginPaint rcPaint must span full client bounds");
+        expect(renderer.paintFallbackGdi(paint.dc(), darkVm, layout, true),
+               "Disjoint BeginPaint paintFallbackGdi(fullSurfacePaint=true) must succeed");
+    }
+    expectLayeredAlpha(hwnd, kHiddenAlpha, "Disjoint BeginPaint must keep LWA_ALPHA == 0");
+    expect(renderer.isGdiSurfaceHidden(), "Disjoint BeginPaint must keep isGdiSurfaceHidden == true");
+    expect(!renderer.hasPresentedFrame(), "Disjoint BeginPaint must keep hasPresentedFrame == false");
+
     // Full render must paint fresh dark pixels, restore alpha to 255, and mark frame presented.
     expect(renderer.render(darkVm, layout), "Fresh full dark GDI render failed");
     expect(renderer.hasPresentedFrame(), "hasPresentedFrame must be true after fresh full GDI render");
@@ -310,6 +364,14 @@ void testGdiFallbackRetirementLifecycle() {
     renderer.shutdown();
     expect((GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_LAYERED) == 0,
            "shutdown must remove WS_EX_LAYERED added by GDI retirement");
+
+    // Post-shutdown render/clear (null hwnd_) must fail closed safely without drawing to screen.
+    expect(!renderer.render(darkVm, layout),
+           "render after shutdown must return false safely");
+    expect(!renderer.hasPresentedFrame(),
+           "hasPresentedFrame must remain false after post-shutdown render");
+    expect(!renderer.clearPresentedFrame(),
+           "clearPresentedFrame after shutdown must return false safely");
 }
 
 } // namespace

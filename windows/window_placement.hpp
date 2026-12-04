@@ -254,17 +254,15 @@ struct RevealProgress {
         return RevealStepAction::failDeadline;
     }
 
+    const bool supersededByProbe = prog.probeSucceeded && prog.moveSource != RevealMoveSource::probe;
     const bool mainActive = isMainWindowActiveOnDesktop(obs.visible, obs.iconic, obs.cloaked, obs.presence);
-    const bool destGuidSatisfied = !prog.hasMoveTargetGuid
-        || (obs.hasActualDesktopGuid && guidsEqual(obs.actualDesktopGuid, prog.moveTargetGuid));
+    const bool destGuidSatisfied = !supersededByProbe
+        && (!prog.hasMoveTargetGuid
+            || (obs.hasActualDesktopGuid && guidsEqual(obs.actualDesktopGuid, prog.moveTargetGuid)));
     if (mainActive && destGuidSatisfied) {
         return (prog.requireTopmost && !obs.isTopmost)
             ? RevealStepAction::promoteTopmost
             : RevealStepAction::complete;
-    }
-
-    if (obs.presence == VirtualDesktopPresence::onCurrent && obs.cloaked && !prog.hasMoveTargetGuid) {
-        return RevealStepAction::wait;
     }
 
     const auto probeOrMoveFallback = [&]() noexcept -> RevealStepAction {
@@ -279,13 +277,21 @@ struct RevealProgress {
         return RevealStepAction::wait;
     };
 
+    if (supersededByProbe) {
+        return probeOrMoveFallback();
+    }
+
+    if (obs.presence == VirtualDesktopPresence::onCurrent && obs.cloaked && !prog.hasMoveTargetGuid) {
+        return RevealStepAction::wait;
+    }
+
     if (prog.hasMoveTargetGuid) {
         if (prog.moveSource == RevealMoveSource::registry) {
             const bool wrongGuidConfirmed = (obs.presence == VirtualDesktopPresence::onOtherDesktop
                 && obs.hasActualDesktopGuid
                 && guidsEqual(obs.actualDesktopGuid, prog.moveTargetGuid)
                 && obs.moveElapsedMs >= kVirtualDesktopWrongGuidBailoutMs);
-            if (wrongGuidConfirmed || obs.elapsedMs >= kVirtualDesktopRegistryMoveCutoffMs) {
+            if (prog.probeSucceeded || wrongGuidConfirmed || obs.elapsedMs >= kVirtualDesktopRegistryMoveCutoffMs) {
                 return probeOrMoveFallback();
             }
             return RevealStepAction::wait;
@@ -298,6 +304,8 @@ struct RevealProgress {
 
     const auto migrateRegistryThenProbe = [&]() noexcept -> RevealStepAction {
         const bool canTryRegistry = !prog.registryMoveExhausted
+            && !prog.probeFinished
+            && !prog.probeSucceeded
             && prog.registryMoveAttempts < kVirtualDesktopMaxRegistryMoveRetries
             && obs.elapsedMs < kVirtualDesktopRegistryMoveCutoffMs;
         if (canTryRegistry) {
