@@ -29,6 +29,16 @@ enum class Issue {
     renderFailed
 };
 
+enum class RenderFailureStage : std::uint16_t {
+    none = 0,
+    hudDesktopPlacement = 1,
+    veilPlacement = 2,
+    frameRetirement = 3,
+    frameRender = 4,
+    hudVerify = 5,
+    prepareTimeout = 6
+};
+
 inline constexpr std::uint32_t modAlt     = 0x0001u;
 inline constexpr std::uint32_t modControl = 0x0002u;
 inline constexpr std::uint32_t modShift   = 0x0004u;
@@ -187,6 +197,24 @@ enum class SessionEndWindowAction { dismissToTray, showNoticeWindow, keepHidden 
         && (phase == Phase::preparing || phase == Phase::locked);
 }
 
+inline constexpr unsigned int kSessionCancelStageShift = 16;
+inline constexpr std::uintptr_t kSessionCancelFieldMask = 0xFFFFu;
+
+[[nodiscard]] constexpr std::uintptr_t packSessionCancelPayload(
+    Issue issue, RenderFailureStage stage = RenderFailureStage::none) noexcept {
+    return (static_cast<std::uintptr_t>(static_cast<std::uint16_t>(issue)) & kSessionCancelFieldMask)
+        | ((static_cast<std::uintptr_t>(static_cast<std::uint16_t>(stage)) & kSessionCancelFieldMask)
+           << kSessionCancelStageShift);
+}
+
+[[nodiscard]] constexpr Issue unpackSessionCancelIssue(std::uintptr_t payload) noexcept {
+    return static_cast<Issue>(payload & kSessionCancelFieldMask);
+}
+
+[[nodiscard]] constexpr RenderFailureStage unpackSessionCancelStage(std::uintptr_t payload) noexcept {
+    return static_cast<RenderFailureStage>((payload >> kSessionCancelStageShift) & kSessionCancelFieldMask);
+}
+
 enum class SnapshotSyncMode { normal, beforeExplicitOpen, beforeSettingsOpen, afterExplicitOpen };
 enum class SessionWindowDecision { none, dismissToTray, stripHudWithoutHide, showNoticeWindow, dropTopmostOnly };
 
@@ -297,6 +325,49 @@ struct SessionWindowTracker {
             && closeGate.allowsShowFromWorker(lastAckedCancelToken)
             && (currentPhase == Phase::preparing || currentPhase == Phase::locked)
             && (expectedSessionId == 0 || currentSessionId == expectedSessionId);
+    }
+};
+
+struct StashedHudVerify {
+    bool active = false;
+    std::uint32_t sessionId = 0;
+    std::uint32_t verifySeq = 0;
+    std::uint32_t closeTokenSeq = 0;
+
+    void clear() noexcept {
+        active = false;
+        sessionId = 0;
+        verifySeq = 0;
+        closeTokenSeq = 0;
+    }
+
+    void stash(std::uint32_t sid, std::uint32_t seq, std::uint32_t closeSeq) noexcept {
+        if (sid == 0 || seq == 0) return;
+        if (active && sessionId == sid && closeTokenSeq == closeSeq && seq < verifySeq) {
+            return;
+        }
+        active = true;
+        sessionId = sid;
+        verifySeq = seq;
+        closeTokenSeq = closeSeq;
+    }
+
+    void prune(Phase currentPhase, std::uint32_t currentSid, std::uint32_t currentCloseSeq) noexcept {
+        if (!active) return;
+        if (currentPhase != Phase::preparing || currentSid != sessionId || currentCloseSeq != closeTokenSeq) {
+            clear();
+        }
+    }
+
+    [[nodiscard]] bool matches(std::uint32_t sid, std::uint32_t closeSeq) const noexcept {
+        return active && sessionId != 0 && sessionId == sid && closeTokenSeq == closeSeq && verifySeq != 0;
+    }
+
+    [[nodiscard]] bool consume(std::uint32_t sid, std::uint32_t closeSeq, std::uint32_t& outVerifySeq) noexcept {
+        if (!matches(sid, closeSeq)) return false;
+        outVerifySeq = verifySeq;
+        clear();
+        return true;
     }
 };
 

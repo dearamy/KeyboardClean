@@ -40,6 +40,13 @@ constexpr UINT backdropFrameMessage = WM_APP + 12;
 constexpr UINT trayId = 1;
 constexpr UINT_PTR animTimerId = 1;
 constexpr UINT_PTR bluetoothNoticeTimerId = 2;
+constexpr UINT_PTR revealRetryTimerId = 3;
+constexpr UINT_PTR veilSettleTimerId = 4;
+constexpr DWORD kToolProbeExStyle =
+    WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+constexpr DWORD kStandardProbeExStyle = WS_EX_LAYERED | WS_EX_TRANSPARENT;
+constexpr COLORREF kProbeColorKey = 0;
+constexpr BYTE kProbeAlpha = 0;
 constexpr wchar_t appName[] = L"KeyboardClean";
 constexpr wchar_t instanceName[] = L"Local\\KeyboardClean.Instance";
 constexpr wchar_t virtualDesktopsRegPath[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\VirtualDesktops";
@@ -78,6 +85,7 @@ struct LaunchOptions {
     bool testFailRenderLocked = false;
     bool testSimulateDeviceLoss = false;
     bool testSimulateDeviceLossGdi = false;
+    bool testForceVeilSettleTimeout = false;
     std::optional<std::chrono::milliseconds> testLockDuration;
     std::wstring settingsKey;
     std::optional<GUID> testOverrideDesktopId;
@@ -102,6 +110,8 @@ LaunchOptions parseOptions(const wchar_t* cmdLine) {
         else if (arg == L"--test-simulate-device-loss-gdi") {
             opts.testSimulateDeviceLoss = true;
             opts.testSimulateDeviceLossGdi = true;
+        } else if (arg == L"--test-force-veil-settle-timeout") {
+            opts.testForceVeilSettleTimeout = true;
         } else if (arg == L"--test-lock-duration-ms" && i + 1 < argc) {
             const wchar_t* raw = argv[++i];
             wchar_t* end = nullptr;
@@ -287,6 +297,14 @@ void hideWindowNoActivate(HWND hwnd, bool dropTopMost) {
     SetWindowPos(hwnd, dropTopMost ? HWND_NOTOPMOST : nullptr, 0, 0, 0, 0, flags);
 }
 
+RECT virtualScreenRect() {
+    const int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    const int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    const int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    const int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    return RECT{vx, vy, vx + vw, vy + vh};
+}
+
 class App final : public UiaHostCallback {
 public:
     App(HINSTANCE instance, LaunchOptions opts)
@@ -328,13 +346,15 @@ private:
     void createProxyControls();
     void createVeilWindow();
     void recreateVeilWindow();
-    bool ensureVeilOnCurrentDesktop();
     void refreshSystemAppearance();
     void refreshAutoStart(bool allowInteractiveSync);
     void recomputeLayout();
     void syncTimeProxy();
     void syncProxies();
     void syncVeil();
+    void cancelPendingVeilSettle();
+    bool isVeilSettleActiveForCurrentSession() const;
+    void stepPendingVeilSettle();
     void syncAnimationTimer();
     void scheduleBluetoothNotice();
     enum class MonitorFollow {
@@ -347,6 +367,49 @@ private:
         interactiveActivate,
         noticeNoActivate,
         hudTopmostNoActivate,
+    };
+
+    enum class RevealResult {
+        completed,
+        pending,
+        failed,
+    };
+
+    enum class ProbeStage {
+        inactive,
+        toolWindowPass,
+        standardWindowPass,
+        succeeded,
+        failed,
+    };
+
+    struct PendingReveal {
+        bool active = false;
+        std::uint64_t generation = 0;
+        WindowRevealMode revealMode = WindowRevealMode::interactiveActivate;
+        std::uint32_t expectedSessionId = 0;
+        std::uint64_t expectedOpenSeq = 0;
+        std::uint32_t entryCloseSeq = 0;
+        bool isNewSessionForHud = false;
+        ULONGLONG startTick = 0;
+        ULONGLONG deadlineTick = 0;
+        ULONGLONG moveRequestedTick = 0;
+        ULONGLONG lastMoveAttemptTick = 0;
+        RevealProgress progress{};
+        ProbeStage probeStage = ProbeStage::inactive;
+        HWND probeHwnd = nullptr;
+        int probePassAttempts = 0;
+        GUID probedDesktopGuid{};
+    };
+
+    struct PendingVeilSettle {
+        bool active = false;
+        std::uint32_t sessionId = 0;
+        std::uint32_t entryCloseSeq = 0;
+        ULONGLONG startTick = 0;
+        ULONGLONG deadlineTick = 0;
+        ULONGLONG moveRequestedTick = 0;
+        VeilProgress progress{};
     };
 
     struct TrayCommandPayload {
@@ -370,19 +433,25 @@ private:
     void clampWindowToMonitor(HMONITOR monitor, const RECT* suggestedPx, bool center);
     bool readRegistryVirtualDesktopId(GUID& out) const;
     bool isHwndCloaked(HWND hwnd) const;
-    bool isHwndOnCurrentVirtualDesktop(HWND hwnd) const;
+    VirtualDesktopPresence queryVirtualDesktopPresence(HWND hwnd) const;
     bool queryHwndVirtualDesktopId(HWND hwnd, GUID& out) const;
-    bool moveHwndToVirtualDesktopId(HWND hwnd, const GUID& desktopId) const;
-    bool probeCurrentVirtualDesktopId(GUID& out) const;
-    bool resolveCurrentVirtualDesktopId(GUID& out, bool allowRegistry,
-                                        VirtualDesktopMoveSource* outSource = nullptr) const;
-    bool migrateHwndToCurrentVirtualDesktop(HWND hwnd, GUID* outMovedDesktopId = nullptr,
-                                            VirtualDesktopMoveSource* outSource = nullptr) const;
+    bool moveHwndToVirtualDesktopId(HWND hwnd, const GUID& desktopId, HRESULT* outHr = nullptr) const;
+    bool isHwndTopmost(HWND hwnd) const;
+    bool isHwndToolWindow(HWND hwnd) const;
     bool isHwndVisibleOnActiveDesktop(HWND hwnd) const;
+    bool isVeilVisibleOnActiveDesktop(HWND veil) const;
     bool isHudVisibleForPhase() const;
-    bool show(WindowRevealMode revealMode, MonitorFollow follow = MonitorFollow::none,
-              HMONITOR preferredMonitor = nullptr, std::uint32_t expectedSessionId = 0,
-              std::uint64_t expectedOpenSeq = 0);
+    bool isRenderSuppressed() const { return destroying_ || suppressingRender_ || pendingReveal_.active; }
+    bool stillValidToReveal(const PendingReveal& req) const;
+    void destroyRevealProbe(PendingReveal& r);
+    void cancelPendingReveal(bool hideSurface);
+    RevealObservation sampleRevealObservation(const PendingReveal& req) const;
+    RevealResult show(WindowRevealMode revealMode, MonitorFollow follow = MonitorFollow::none,
+                      HMONITOR preferredMonitor = nullptr, std::uint32_t expectedSessionId = 0,
+                      std::uint64_t expectedOpenSeq = 0, bool isNewSessionForHud = false);
+    void executeRevealAction(std::uint64_t gen);
+    void finishReveal(const PendingReveal& req);
+    void failReveal(const PendingReveal& req, RenderFailureStage stage);
     void applyWorkerSnapshot(SnapshotSyncMode mode);
     void openFromTray(HMONITOR preferredMonitor);
     bool handleCommand(UINT command, HMONITOR preferredMonitor, std::uint32_t targetSessionId = 0);
@@ -472,6 +541,11 @@ private:
     bool shortcutAvailable_ = true;
     CloseGate closeGate_{};
     SessionWindowTracker windowTracker_{};
+    std::uint64_t revealGenerationSeq_ = 0;
+    std::uint64_t activeRevealGeneration_ = 0;
+    PendingReveal pendingReveal_{};
+    PendingVeilSettle pendingVeilSettle_{};
+    StashedHudVerify stashedVerify_{};
     bool suppressingRender_ = false;
     std::uint32_t readyFramePaintCount_ = 0;
     bool testInjectedLockBeforeRestoreOnce_ = false;
@@ -677,18 +751,6 @@ void App::recreateVeilWindow() {
     }
 }
 
-bool App::ensureVeilOnCurrentDesktop() {
-    if (!veil_ || destroying_) return false;
-    if (isHwndOnCurrentVirtualDesktop(veil_) && !isHwndCloaked(veil_)) {
-        return true;
-    }
-    if (migrateHwndToCurrentVirtualDesktop(veil_)) {
-        return true;
-    }
-    recreateVeilWindow();
-    return veil_ != nullptr && isHwndOnCurrentVirtualDesktop(veil_) && !isHwndCloaked(veil_);
-}
-
 void App::refreshSystemAppearance() {
     isDark_ = querySystemDarkMode();
     transparencyEnabled_ = querySystemTransparency();
@@ -777,68 +839,238 @@ void App::syncProxies() {
     }
 }
 
+void App::cancelPendingVeilSettle() {
+    if (window_) {
+        KillTimer(window_, veilSettleTimerId);
+    }
+    pendingVeilSettle_ = {};
+}
+
+bool App::isVeilSettleActiveForCurrentSession() const {
+    return pendingVeilSettle_.active
+        && !destroying_
+        && !pendingReveal_.active
+        && phase_ == Phase::locked
+        && showsVeil(activeTargets_)
+        && pendingVeilSettle_.sessionId == sessionId_
+        && pendingVeilSettle_.entryCloseSeq == closeGate_.cancelTokenSeq;
+}
+
+void App::stepPendingVeilSettle() {
+    if (!pendingVeilSettle_.active) return;
+    if (destroying_ || pendingReveal_.active
+        || phase_ != Phase::locked || !showsVeil(activeTargets_)
+        || !isVeilSettleActiveForCurrentSession()
+        || !closeGate_.allowsShowFromWorker(lastAckedCancelToken_)) {
+        cancelPendingVeilSettle();
+        return;
+    }
+
+    const std::uint32_t expectedSid = pendingVeilSettle_.sessionId;
+    const std::uint32_t expectedCloseSeq = pendingVeilSettle_.entryCloseSeq;
+    const auto stillOwnsSettle = [&]() -> bool {
+        return pendingVeilSettle_.active
+            && !destroying_
+            && !pendingReveal_.active
+            && phase_ == Phase::locked
+            && showsVeil(activeTargets_)
+            && pendingVeilSettle_.sessionId == expectedSid
+            && pendingVeilSettle_.entryCloseSeq == expectedCloseSeq
+            && sessionId_ == expectedSid
+            && closeGate_.cancelTokenSeq == expectedCloseSeq
+            && closeGate_.allowsShowFromWorker(lastAckedCancelToken_);
+    };
+
+    VeilObservation obs{};
+    const ULONGLONG now = GetTickCount64();
+    if (pendingVeilSettle_.deadlineTick > 0 && now >= pendingVeilSettle_.deadlineTick) {
+        obs.elapsedMs = kVeilSettleDeadlineMs;
+    } else if (now >= pendingVeilSettle_.startTick) {
+        obs.elapsedMs = static_cast<DWORD>(
+            std::min<ULONGLONG>(now - pendingVeilSettle_.startTick, kVeilSettleDeadlineMs));
+    }
+    if (pendingVeilSettle_.moveRequestedTick > 0 && now >= pendingVeilSettle_.moveRequestedTick) {
+        obs.moveElapsedMs = static_cast<DWORD>(
+            std::min<ULONGLONG>(now - pendingVeilSettle_.moveRequestedTick, kVeilSettleDeadlineMs));
+    }
+
+    GUID hudDesk{};
+    obs.hudVisibleOnActiveDesktop = isHwndVisibleOnActiveDesktop(window_);
+    obs.hudTopmost = isHwndTopmost(window_);
+    obs.hasHudDesktopGuid = queryHwndVirtualDesktopId(window_, hudDesk);
+
+    if (veil_) {
+        obs.visible = IsWindowVisible(veil_) != FALSE;
+        obs.iconic = IsIconic(veil_) != FALSE;
+        obs.cloaked = (options_.testHooks && options_.testForceVeilSettleTimeout)
+            ? true
+            : isHwndCloaked(veil_);
+        obs.isToolWindow = isHwndToolWindow(veil_);
+        obs.topmost = isHwndTopmost(veil_);
+        obs.directlyBelowHud = (window_ != nullptr && GetWindow(window_, GW_HWNDNEXT) == veil_);
+        obs.presence = queryVirtualDesktopPresence(veil_);
+        obs.hasActualDesktopGuid = queryHwndVirtualDesktopId(veil_, obs.actualDesktopGuid);
+    }
+
+    if (!stillOwnsSettle()) {
+        if (pendingVeilSettle_.active
+            && pendingVeilSettle_.sessionId == expectedSid
+            && pendingVeilSettle_.entryCloseSeq == expectedCloseSeq) {
+            cancelPendingVeilSettle();
+        }
+        return;
+    }
+
+    const VeilSettleAction action = evaluateVeilSettleStep(obs, pendingVeilSettle_.progress);
+    switch (action) {
+    case VeilSettleAction::settled:
+        cancelPendingVeilSettle();
+        return;
+
+    case VeilSettleAction::failHudLost: {
+        cancelPendingVeilSettle();
+        hideWindowNoActivate(veil_, false);
+        const auto liveSnap = worker_.snapshot();
+        if (liveSnap.phase == Phase::locked && liveSnap.sessionId == expectedSid) {
+            worker_.cancelSession(expectedSid, Issue::renderFailed,
+                                  RenderFailureStage::hudDesktopPlacement);
+        }
+        return;
+    }
+
+    case VeilSettleAction::failDeadline: {
+        cancelPendingVeilSettle();
+        hideWindowNoActivate(veil_, false);
+        const auto liveSnap = worker_.snapshot();
+        if (liveSnap.phase == Phase::locked && liveSnap.sessionId == expectedSid) {
+            worker_.cancelSession(expectedSid, Issue::renderFailed,
+                                  RenderFailureStage::veilPlacement);
+        }
+        return;
+    }
+
+    case VeilSettleAction::recoverMove: {
+        pendingVeilSettle_.progress.attemptedMove = true;
+        HRESULT hr = E_FAIL;
+        const bool moved = veil_ != nullptr && moveHwndToVirtualDesktopId(veil_, hudDesk, &hr);
+        if (!stillOwnsSettle()) return;
+        if (veil_) {
+            const RECT targetRect = virtualScreenRect();
+            SetWindowPos(veil_, window_,
+                         static_cast<int>(targetRect.left),
+                         static_cast<int>(targetRect.top),
+                         static_cast<int>(targetRect.right - targetRect.left),
+                         static_cast<int>(targetRect.bottom - targetRect.top),
+                         SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            veilBoundsApplied_ = true;
+            ++veilSetWindowPosCount_;
+            InvalidateRect(veil_, nullptr, FALSE);
+        }
+        if (!stillOwnsSettle()) return;
+        pendingVeilSettle_.progress.moveCallFailed = !moved || FAILED(hr);
+        pendingVeilSettle_.progress.hasMoveTargetGuid = moved && SUCCEEDED(hr);
+        if (pendingVeilSettle_.progress.hasMoveTargetGuid) {
+            pendingVeilSettle_.progress.moveTargetGuid = hudDesk;
+        }
+        pendingVeilSettle_.moveRequestedTick = GetTickCount64();
+        return;
+    }
+
+    case VeilSettleAction::recoverRecreate: {
+        pendingVeilSettle_.progress.recreated = true;
+        recreateVeilWindow();
+        if (!stillOwnsSettle()) return;
+        if (veil_) {
+            const RECT targetRect = virtualScreenRect();
+            SetWindowPos(veil_, window_,
+                         static_cast<int>(targetRect.left),
+                         static_cast<int>(targetRect.top),
+                         static_cast<int>(targetRect.right - targetRect.left),
+                         static_cast<int>(targetRect.bottom - targetRect.top),
+                         SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            veilBoundsApplied_ = true;
+            ++veilSetWindowPosCount_;
+            InvalidateRect(veil_, nullptr, FALSE);
+        }
+        return;
+    }
+
+    case VeilSettleAction::wait:
+    default:
+        return;
+    }
+}
+
 void App::syncVeil() {
     if (!veil_ && !destroying_) {
         createVeilWindow();
     }
     if (!veil_) return;
-    const bool wantVeil = (phase_ == Phase::locked && showsVeil(activeTargets_)
+
+    const bool wantVeil = (phase_ == Phase::locked
+                           && showsVeil(activeTargets_)
+                           && !pendingReveal_.active
                            && closeGate_.allowsShowFromWorker(lastAckedCancelToken_)
-                           && isHwndVisibleOnActiveDesktop(window_));
-    if (wantVeil) {
-        bool veilOnDesktop = isHwndOnCurrentVirtualDesktop(veil_) && !isHwndCloaked(veil_);
-        if (!veilOnDesktop) {
-            migrateHwndToCurrentVirtualDesktop(veil_);
-            veilOnDesktop = isHwndOnCurrentVirtualDesktop(veil_) && !isHwndCloaked(veil_);
-        }
-        if (!veilOnDesktop) {
-            recreateVeilWindow();
-            if (!veil_) return;
-            veilOnDesktop = isHwndOnCurrentVirtualDesktop(veil_) && !isHwndCloaked(veil_);
-        }
-
-        const int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-        const int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-        const int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
-        const int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-        const RECT targetRect{vx, vy, vx + vw, vy + vh};
-
-        const bool wasVisible = IsWindowVisible(veil_) != FALSE;
-        RECT currentRect{};
-        const bool haveRect = GetWindowRect(veil_, &currentRect) != FALSE;
-        const bool geometryChanged = !veilBoundsApplied_ || !haveRect || !EqualRect(&currentRect, &targetRect);
-        const bool zOrderOk = wasVisible && veilOnDesktop
-            && (GetWindow(window_, GW_HWNDNEXT) == veil_)
-            && ((GetWindowLongPtrW(veil_, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0);
-
-        if (!wasVisible || !veilOnDesktop || geometryChanged || !zOrderOk) {
-            UINT flags = SWP_NOACTIVATE;
-            if (!wasVisible) flags |= SWP_SHOWWINDOW;
-            if (!geometryChanged) flags |= SWP_NOMOVE | SWP_NOSIZE;
-            SetWindowPos(veil_, window_, vx, vy, vw, vh, flags);
-            veilBoundsApplied_ = true;
-            ++veilSetWindowPosCount_;
-            if (!wasVisible || geometryChanged) {
-                InvalidateRect(veil_, nullptr, FALSE);
-            }
-        }
-
-        if (!isHwndOnCurrentVirtualDesktop(veil_) || isHwndCloaked(veil_)) {
-            if (!migrateHwndToCurrentVirtualDesktop(veil_)) {
-                recreateVeilWindow();
-                if (!veil_) return;
-            }
-            SetWindowPos(veil_, window_, vx, vy, vw, vh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-            veilBoundsApplied_ = true;
-            ++veilSetWindowPosCount_;
-            InvalidateRect(veil_, nullptr, FALSE);
-        }
-    } else {
+                           && isHwndVisibleOnActiveDesktop(window_)
+                           && isHwndTopmost(window_));
+    if (!wantVeil) {
+        cancelPendingVeilSettle();
         if (IsWindowVisible(veil_)) {
             hideWindowNoActivate(veil_, false);
         }
-        if (phase_ == Phase::preparing && showsVeil(activeTargets_)) {
-            ensureVeilOnCurrentDesktop();
+        return;
+    }
+
+    if (isVeilSettleActiveForCurrentSession()) {
+        return;
+    }
+    if (pendingVeilSettle_.active) {
+        cancelPendingVeilSettle();
+    }
+
+    const RECT targetRect = virtualScreenRect();
+    const int vx = static_cast<int>(targetRect.left);
+    const int vy = static_cast<int>(targetRect.top);
+    const int vw = static_cast<int>(targetRect.right - targetRect.left);
+    const int vh = static_cast<int>(targetRect.bottom - targetRect.top);
+
+    const bool wasVisible = IsWindowVisible(veil_) != FALSE;
+    RECT currentRect{};
+    const bool haveRect = GetWindowRect(veil_, &currentRect) != FALSE;
+    const bool geometryChanged = !veilBoundsApplied_ || !haveRect || !EqualRect(&currentRect, &targetRect);
+    const bool alreadySettled = wasVisible && !geometryChanged && isVeilVisibleOnActiveDesktop(veil_);
+
+    if (!alreadySettled) {
+        UINT flags = SWP_NOACTIVATE;
+        if (!wasVisible) flags |= SWP_SHOWWINDOW;
+        if (!geometryChanged) flags |= SWP_NOMOVE | SWP_NOSIZE;
+        SetWindowPos(veil_, window_, vx, vy, vw, vh, flags);
+        veilBoundsApplied_ = true;
+        ++veilSetWindowPosCount_;
+        if (!wasVisible || geometryChanged) {
+            InvalidateRect(veil_, nullptr, FALSE);
+        }
+    }
+
+    if (isVeilVisibleOnActiveDesktop(veil_)) {
+        return;
+    }
+
+    const ULONGLONG now = GetTickCount64();
+    pendingVeilSettle_ = {};
+    pendingVeilSettle_.active = true;
+    pendingVeilSettle_.sessionId = sessionId_;
+    pendingVeilSettle_.entryCloseSeq = closeGate_.cancelTokenSeq;
+    pendingVeilSettle_.startTick = now;
+    pendingVeilSettle_.deadlineTick = now + kVeilSettleDeadlineMs;
+
+    stepPendingVeilSettle();
+    if (pendingVeilSettle_.active && window_ && !destroying_) {
+        if (SetTimer(window_, veilSettleTimerId, kVirtualDesktopRevealPollIntervalMs, nullptr) == 0) {
+            const std::uint32_t sid = pendingVeilSettle_.sessionId;
+            cancelPendingVeilSettle();
+            hideWindowNoActivate(veil_, false);
+            worker_.cancelSession(sid, Issue::renderFailed, RenderFailureStage::veilPlacement);
         }
     }
 }
@@ -852,7 +1084,7 @@ void App::syncAnimationTimer() {
     const bool toggleAnimating = !reducedMotion_ && page_ == AppPage::settings
                               && std::fabs(togglePos_ - targetToggle) > 0.01f;
     const bool lockedAnimating = !reducedMotion_ && (phase_ == Phase::locked || phase_ == Phase::preparing);
-    const bool needTimer = visible && allowed && (lockedAnimating || toggleAnimating);
+    const bool needTimer = visible && allowed && !pendingReveal_.active && (lockedAnimating || toggleAnimating);
 
     if (needTimer && !animTimerRunning_) {
         lastAnimTick_ = GetTickCount64();
@@ -1027,19 +1259,20 @@ bool App::isHwndCloaked(HWND hwnd) const {
     return cloaked != 0;
 }
 
-bool App::isHwndOnCurrentVirtualDesktop(HWND hwnd) const {
-    if (!hwnd || destroying_) return false;
+VirtualDesktopPresence App::queryVirtualDesktopPresence(HWND hwnd) const {
+    if (!hwnd || destroying_) return VirtualDesktopPresence::comError;
     for (int attempt = 0; attempt < kVirtualDesktopComRetryCount; ++attempt) {
         IVirtualDesktopManager* vdm = ensureVirtualDesktopManager();
-        if (!vdm) return false;
+        if (!vdm) return VirtualDesktopPresence::comError;
         BOOL onCurrent = FALSE;
         const HRESULT hr = vdm->IsWindowOnCurrentVirtualDesktop(hwnd, &onCurrent);
-        if (SUCCEEDED(hr)) {
-            return onCurrent != FALSE;
+        const VirtualDesktopPresence presence = classifyVirtualDesktopQuery(hr, onCurrent);
+        if (presence != VirtualDesktopPresence::comError) {
+            return presence;
         }
         releaseVirtualDesktopManager();
     }
-    return false;
+    return VirtualDesktopPresence::comError;
 }
 
 bool App::queryHwndVirtualDesktopId(HWND hwnd, GUID& out) const {
@@ -1062,357 +1295,497 @@ bool App::queryHwndVirtualDesktopId(HWND hwnd, GUID& out) const {
     return false;
 }
 
-bool App::moveHwndToVirtualDesktopId(HWND hwnd, const GUID& desktopId) const {
+bool App::moveHwndToVirtualDesktopId(HWND hwnd, const GUID& desktopId, HRESULT* outHr) const {
+    if (outHr) *outHr = E_INVALIDARG;
     if (!hwnd || destroying_ || isNullGuid(desktopId)) return false;
+    HRESULT lastHr = E_FAIL;
     for (int attempt = 0; attempt < kVirtualDesktopComRetryCount; ++attempt) {
         IVirtualDesktopManager* vdm = ensureVirtualDesktopManager();
-        if (!vdm) return false;
+        if (!vdm) {
+            if (outHr) *outHr = E_NOINTERFACE;
+            return false;
+        }
         const HRESULT hr = vdm->MoveWindowToDesktop(hwnd, desktopId);
+        lastHr = hr;
+        if (outHr) *outHr = hr;
         if (SUCCEEDED(hr)) {
             return true;
         }
+        if (hr == TYPE_E_ELEMENTNOTFOUND) {
+            return false;
+        }
         releaseVirtualDesktopManager();
     }
+    if (outHr) *outHr = lastHr;
     return false;
 }
 
-bool App::probeCurrentVirtualDesktopId(GUID& out) const {
-    if (destroying_) return false;
-
-    const auto tryProbeWithExStyle = [&](DWORD exStyle, int maxAttempts) -> bool {
-        HWND probe = CreateWindowExW(
-            exStyle,
-            L"STATIC",
-            L"",
-            WS_POPUP,
-            kVirtualDesktopProbeOriginPx,
-            kVirtualDesktopProbeOriginPx,
-            kVirtualDesktopProbeExtentPx,
-            kVirtualDesktopProbeExtentPx,
-            nullptr,
-            nullptr,
-            instance_,
-            nullptr);
-        if (!probe) return false;
-        SetLayeredWindowAttributes(probe, 0, 0, LWA_ALPHA);
-        SetWindowPos(probe, nullptr,
-                     kVirtualDesktopProbeOriginPx, kVirtualDesktopProbeOriginPx,
-                     kVirtualDesktopProbeExtentPx, kVirtualDesktopProbeExtentPx,
-                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-
-        bool found = false;
-        for (int attempt = 0; attempt < maxAttempts; ++attempt) {
-            MSG msg{};
-            while (PeekMessageW(&msg, probe, 0, 0, PM_REMOVE)) {
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-            GUID candidate{};
-            if (isHwndOnCurrentVirtualDesktop(probe) && queryHwndVirtualDesktopId(probe, candidate)) {
-                out = candidate;
-                found = true;
-                break;
-            }
-            if (attempt + 1 < maxAttempts) {
-                Sleep(kVirtualDesktopProbePollDelayMs);
-            }
-        }
-        DestroyWindow(probe);
-        return found;
-    };
-
-    constexpr DWORD kToolProbeExStyle =
-        WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
-    if (tryProbeWithExStyle(kToolProbeExStyle, kVirtualDesktopProbeFirstPassAttempts)) {
-        return true;
-    }
-
-    // Fallback for Windows builds where WS_EX_TOOLWINDOW / WS_EX_NOACTIVATE popups do not receive
-    // a Shell ApplicationView entry; SWP_NOACTIVATE + alpha=0 + offscreen 1x1 stays invisible & non-activating.
-    constexpr DWORD kStandardProbeExStyle = WS_EX_LAYERED | WS_EX_TRANSPARENT;
-    return tryProbeWithExStyle(kStandardProbeExStyle, kVirtualDesktopProbeFallbackAttempts);
+bool App::isHwndTopmost(HWND hwnd) const {
+    return hwnd != nullptr && (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
 }
 
-bool App::resolveCurrentVirtualDesktopId(GUID& out, bool allowRegistry,
-                                         VirtualDesktopMoveSource* outSource) const {
-    if (outSource) *outSource = VirtualDesktopMoveSource::failed;
-    if (destroying_) return false;
-
-    if (window_ && IsWindowVisible(window_) && !isHwndCloaked(window_)
-        && isHwndOnCurrentVirtualDesktop(window_) && queryHwndVirtualDesktopId(window_, out)) {
-        if (outSource) *outSource = VirtualDesktopMoveSource::ownWindowGuid;
-        return true;
-    }
-    if (veil_ && IsWindowVisible(veil_) && !isHwndCloaked(veil_)
-        && isHwndOnCurrentVirtualDesktop(veil_) && queryHwndVirtualDesktopId(veil_, out)) {
-        if (outSource) *outSource = VirtualDesktopMoveSource::ownWindowGuid;
-        return true;
-    }
-    if (allowRegistry && readRegistryVirtualDesktopId(out)) {
-        if (outSource) *outSource = VirtualDesktopMoveSource::registryGuid;
-        return true;
-    }
-    if (probeCurrentVirtualDesktopId(out)) {
-        if (outSource) *outSource = VirtualDesktopMoveSource::probeWindowGuid;
-        return true;
-    }
-    return false;
-}
-
-bool App::migrateHwndToCurrentVirtualDesktop(HWND hwnd, GUID* outMovedDesktopId,
-                                             VirtualDesktopMoveSource* outSource) const {
-    if (outSource) *outSource = VirtualDesktopMoveSource::failed;
-    if (!hwnd || destroying_) return false;
-
-    const auto verifyLanded = [&]() -> bool {
-        if (!isHwndOnCurrentVirtualDesktop(hwnd)) return false;
-        if (!isHwndCloaked(hwnd)) return true;
-        Sleep(kVirtualDesktopUncloakRetryDelayMs);
-        return isHwndOnCurrentVirtualDesktop(hwnd) && !isHwndCloaked(hwnd);
-    };
-
-    if (isHwndOnCurrentVirtualDesktop(hwnd) && !isHwndCloaked(hwnd)) {
-        if (outMovedDesktopId) {
-            GUID currentId{};
-            if (queryHwndVirtualDesktopId(hwnd, currentId)) {
-                *outMovedDesktopId = currentId;
-            }
-        }
-        if (outSource) *outSource = VirtualDesktopMoveSource::alreadyOnCurrent;
-        return true;
-    }
-
-    GUID regGuid{};
-    if (readRegistryVirtualDesktopId(regGuid)) {
-        if (moveHwndToVirtualDesktopId(hwnd, regGuid) && verifyLanded()) {
-            if (outMovedDesktopId) *outMovedDesktopId = regGuid;
-            if (outSource) *outSource = VirtualDesktopMoveSource::registryGuid;
-            return true;
-        }
-    }
-
-    GUID fallbackGuid{};
-    VirtualDesktopMoveSource fallbackSource = VirtualDesktopMoveSource::failed;
-    if (resolveCurrentVirtualDesktopId(fallbackGuid, false, &fallbackSource)) {
-        if (moveHwndToVirtualDesktopId(hwnd, fallbackGuid) && verifyLanded()) {
-            if (outMovedDesktopId) *outMovedDesktopId = fallbackGuid;
-            if (outSource) *outSource = fallbackSource;
-            return true;
-        }
-    }
-    return false;
+bool App::isHwndToolWindow(HWND hwnd) const {
+    return hwnd != nullptr && (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) != 0;
 }
 
 bool App::isHwndVisibleOnActiveDesktop(HWND hwnd) const {
-    return !destroying_
-        && hwnd != nullptr
-        && IsWindowVisible(hwnd) != FALSE
-        && !IsIconic(hwnd)
-        && !isHwndCloaked(hwnd)
-        && isHwndOnCurrentVirtualDesktop(hwnd);
+    return !destroying_ && hwnd != nullptr
+        && isMainWindowActiveOnDesktop(
+            IsWindowVisible(hwnd) != FALSE,
+            IsIconic(hwnd) != FALSE,
+            isHwndCloaked(hwnd),
+            queryVirtualDesktopPresence(hwnd));
+}
+
+bool App::isVeilVisibleOnActiveDesktop(HWND veil) const {
+    if (destroying_ || !veil || veil != veil_) return false;
+    if (options_.testHooks && options_.testForceVeilSettleTimeout) return false;
+    return isToolWindowActiveOnDesktop(
+        IsWindowVisible(veil) != FALSE,
+        IsIconic(veil) != FALSE,
+        isHwndCloaked(veil),
+        isHwndToolWindow(veil),
+        isHwndVisibleOnActiveDesktop(window_),
+        isHwndTopmost(veil),
+        GetWindow(window_, GW_HWNDNEXT) == veil,
+        queryVirtualDesktopPresence(veil));
 }
 
 bool App::isHudVisibleForPhase() const {
     if (!isHwndVisibleOnActiveDesktop(window_)) return false;
+    if ((phase_ == Phase::preparing || phase_ == Phase::locked) && !isHwndTopmost(window_)) {
+        return false;
+    }
     if (phase_ == Phase::locked && showsVeil(activeTargets_)) {
-        return veil_ != nullptr && isHwndVisibleOnActiveDesktop(veil_);
+        if (isVeilSettleActiveForCurrentSession()) return true;
+        return isVeilVisibleOnActiveDesktop(veil_);
     }
     return true;
 }
 
-bool App::show(WindowRevealMode revealMode, MonitorFollow follow, HMONITOR preferredMonitor,
-               std::uint32_t expectedSessionId, std::uint64_t expectedOpenSeq) {
-    if (!window_ || destroying_) return false;
-    const bool isInteractive = (revealMode == WindowRevealMode::interactiveActivate);
-    const bool isHud = (revealMode == WindowRevealMode::hudTopmostNoActivate);
-    const std::uint32_t entryCloseSeq = closeGate_.cancelTokenSeq;
-    const auto stillValidToReveal = [&]() -> bool {
-        if (destroying_ || !window_) return false;
-        const auto liveSnap = worker_.snapshot();
-        if (!isHud) {
-            if (liveSnap.phase != Phase::ready && liveSnap.phase != Phase::draining) {
-                return false;
-            }
-            if (expectedOpenSeq == 0) {
-                return closeGate_.cancelTokenSeq == entryCloseSeq
-                    && (phase_ == Phase::ready || phase_ == Phase::draining)
-                    && windowTracker_.activeHudSessionId == 0;
-            }
-            return liveSnap.sessionId <= windowTracker_.explicitOpenSessionFloor
-                && windowTracker_.canRevealInteractive(expectedOpenSeq, entryCloseSeq, closeGate_, phase_);
+bool App::stillValidToReveal(const PendingReveal& req) const {
+    if (destroying_ || !window_) return false;
+    const bool isHud = (req.revealMode == WindowRevealMode::hudTopmostNoActivate);
+    const auto liveSnap = worker_.snapshot();
+    if (!isHud) {
+        if (liveSnap.phase != Phase::ready && liveSnap.phase != Phase::draining) {
+            return false;
         }
-        return (liveSnap.phase == Phase::preparing || liveSnap.phase == Phase::locked)
-            && (expectedSessionId == 0 || liveSnap.sessionId == expectedSessionId)
-            && closeGate_.allowsShowFromWorker(liveSnap.ackedCancelToken)
-            && windowTracker_.canRevealHud(expectedSessionId, entryCloseSeq, closeGate_,
-                                           lastAckedCancelToken_, phase_, sessionId_);
-    };
-    const auto hideBothAndFail = [&]() -> bool {
+        if (req.expectedOpenSeq == 0) {
+            return closeGate_.cancelTokenSeq == req.entryCloseSeq
+                && (phase_ == Phase::ready || phase_ == Phase::draining)
+                && windowTracker_.activeHudSessionId == 0;
+        }
+        return liveSnap.sessionId <= windowTracker_.explicitOpenSessionFloor
+            && windowTracker_.canRevealInteractive(req.expectedOpenSeq, req.entryCloseSeq, closeGate_, phase_);
+    }
+    return (liveSnap.phase == Phase::preparing || liveSnap.phase == Phase::locked)
+        && (req.expectedSessionId == 0 || liveSnap.sessionId == req.expectedSessionId)
+        && closeGate_.allowsShowFromWorker(liveSnap.ackedCancelToken)
+        && windowTracker_.canRevealHud(req.expectedSessionId, req.entryCloseSeq, closeGate_,
+                                       lastAckedCancelToken_, phase_, sessionId_);
+}
+
+void App::destroyRevealProbe(PendingReveal& r) {
+    if (r.probeHwnd) {
+        DestroyWindow(r.probeHwnd);
+        r.probeHwnd = nullptr;
+    }
+}
+
+void App::cancelPendingReveal(bool hideSurface) {
+    if (window_) {
+        KillTimer(window_, revealRetryTimerId);
+    }
+    destroyRevealProbe(pendingReveal_);
+    pendingReveal_ = {};
+    if (hideSurface) {
         hideWindowNoActivate(veil_, false);
         hideWindowNoActivate(window_, true);
         syncAnimationTimer();
-        return false;
+    }
+}
+
+RevealObservation App::sampleRevealObservation(const PendingReveal& req) const {
+    RevealObservation obs{};
+    const ULONGLONG now = GetTickCount64();
+    if (req.deadlineTick > 0 && now >= req.deadlineTick) {
+        obs.elapsedMs = kVirtualDesktopRevealDeadlineMs;
+    } else if (now >= req.startTick) {
+        obs.elapsedMs = static_cast<DWORD>(
+            std::min<ULONGLONG>(now - req.startTick, kVirtualDesktopRevealDeadlineMs));
+    }
+    if (req.moveRequestedTick > 0 && now >= req.moveRequestedTick) {
+        obs.moveElapsedMs = static_cast<DWORD>(
+            std::min<ULONGLONG>(now - req.moveRequestedTick, kVirtualDesktopRevealDeadlineMs));
+    }
+    if (req.lastMoveAttemptTick > 0 && now >= req.lastMoveAttemptTick) {
+        obs.sinceLastMoveAttemptMs = static_cast<DWORD>(
+            std::min<ULONGLONG>(now - req.lastMoveAttemptTick, kVirtualDesktopRevealDeadlineMs));
+    }
+    obs.visible = window_ != nullptr && IsWindowVisible(window_) != FALSE;
+    obs.iconic = window_ != nullptr && IsIconic(window_) != FALSE;
+    obs.cloaked = isHwndCloaked(window_);
+    obs.isTopmost = isHwndTopmost(window_);
+    obs.presence = queryVirtualDesktopPresence(window_);
+    obs.hasActualDesktopGuid = queryHwndVirtualDesktopId(window_, obs.actualDesktopGuid);
+    return obs;
+}
+
+App::RevealResult App::show(WindowRevealMode revealMode, MonitorFollow follow, HMONITOR preferredMonitor,
+                            std::uint32_t expectedSessionId, std::uint64_t expectedOpenSeq,
+                            bool isNewSessionForHud) {
+    if (!window_ || destroying_) return RevealResult::failed;
+
+    const bool isInteractive = (revealMode == WindowRevealMode::interactiveActivate);
+    const bool isHud = (revealMode == WindowRevealMode::hudTopmostNoActivate);
+    PendingReveal req{};
+    req.revealMode = revealMode;
+    req.expectedSessionId = expectedSessionId;
+    req.expectedOpenSeq = expectedOpenSeq;
+    req.entryCloseSeq = closeGate_.cancelTokenSeq;
+    req.isNewSessionForHud = isNewSessionForHud;
+    req.progress.requireTopmost = isHud;
+
+    if (!stillValidToReveal(req)) return RevealResult::failed;
+
+    const std::uint64_t gen = ++revealGenerationSeq_;
+    activeRevealGeneration_ = gen;
+    req.generation = gen;
+    cancelPendingReveal(false);
+    cancelPendingVeilSettle();
+    if (veil_ && IsWindowVisible(veil_)) {
+        hideWindowNoActivate(veil_, false);
+    }
+
+    const auto stillOwnsAndValid = [&]() -> bool {
+        return gen == activeRevealGeneration_ && stillValidToReveal(req);
     };
-    if (!stillValidToReveal()) return false;
+    if (!stillOwnsAndValid()) return RevealResult::failed;
 
-    const bool initialWasVisible = IsWindowVisible(window_) != FALSE;
-    const bool initialWasCloaked = initialWasVisible ? isHwndCloaked(window_) : false;
-    const bool currentlyOnActiveDesktop =
-        initialWasVisible && !initialWasCloaked && isHwndOnCurrentVirtualDesktop(window_);
+    enum class PreFinishOutcome {
+        aborted,
+        completeNow,
+        failFrameRetirement,
+        failDeadline,
+        needsPending
+    };
+    PreFinishOutcome outcome = PreFinishOutcome::aborted;
 
-    GUID activeDesktop{};
-    bool haveActiveDesktop = false;
-    bool activeDesktopTrusted = false;
-    if (currentlyOnActiveDesktop) {
-        haveActiveDesktop = queryHwndVirtualDesktopId(window_, activeDesktop);
-        activeDesktopTrusted = haveActiveDesktop;
-    } else if (!initialWasVisible && hasLastPresentedDesktopId_) {
-        if (resolveCurrentVirtualDesktopId(activeDesktop, false)) {
-            haveActiveDesktop = true;
-            activeDesktopTrusted = true;
-        } else if (readRegistryVirtualDesktopId(activeDesktop)) {
-            haveActiveDesktop = true;
-            activeDesktopTrusted = !options_.testOverrideDesktopId.has_value();
-        }
-    }
+    do {
+        ScopedRenderSuppress suppress(suppressingRender_);
 
-    const bool desktopChanged = needsDesktopBackdropRetire(
-        initialWasVisible,
-        currentlyOnActiveDesktop,
-        initialWasCloaked,
-        haveActiveDesktop && hasLastPresentedDesktopId_,
-        lastPresentedDesktopId_,
-        activeDesktop);
-    const bool retireBeforeShow = desktopChanged
-        || (initialWasVisible && !currentlyOnActiveDesktop)
-        || (!initialWasVisible && hasLastPresentedDesktopId_ && !haveActiveDesktop);
+        const bool initialWasVisible = IsWindowVisible(window_) != FALSE;
+        const bool initialWasCloaked = initialWasVisible ? isHwndCloaked(window_) : false;
+        const VirtualDesktopPresence initialPresence = initialWasVisible
+            ? queryVirtualDesktopPresence(window_)
+            : VirtualDesktopPresence::notTrackedByShell;
+        const bool currentlyOnActiveDesktop = isMainWindowActiveOnDesktop(
+            initialWasVisible, IsIconic(window_) != FALSE, initialWasCloaked, initialPresence);
 
-    GUID movedDesktop{};
-    if (retireBeforeShow) {
-        if (veil_ && IsWindowVisible(veil_)) {
-            hideWindowNoActivate(veil_, false);
-        }
-        if (IsWindowVisible(window_)) {
-            hideWindowNoActivate(window_, true);
-        }
-        if (isRendererReady()) {
-            bool cleared = false;
-            {
-                ScopedRenderSuppress suppress(suppressingRender_);
-                cleared = renderer_.clearPresentedFrame();
+        bool retireBeforeShow = false;
+        if (initialWasVisible) {
+            GUID activeDesktop{};
+            bool haveActiveDesktop = false;
+            if (currentlyOnActiveDesktop) {
+                haveActiveDesktop = queryHwndVirtualDesktopId(window_, activeDesktop);
             }
-            if (!cleared) {
-                return hideBothAndFail();
+            const bool desktopChanged = needsDesktopBackdropRetire(
+                initialWasVisible,
+                currentlyOnActiveDesktop,
+                initialWasCloaked,
+                haveActiveDesktop && hasLastPresentedDesktopId_,
+                lastPresentedDesktopId_,
+                activeDesktop);
+            retireBeforeShow = desktopChanged || !currentlyOnActiveDesktop;
+        } else {
+            retireBeforeShow = isRendererReady() && renderer_.hasPresentedFrame();
+        }
+
+        if (retireBeforeShow) {
+            if (veil_ && IsWindowVisible(veil_)) {
+                hideWindowNoActivate(veil_, false);
             }
-        }
-        migrateHwndToCurrentVirtualDesktop(window_, &movedDesktop);
-        if (!stillValidToReveal()) return false;
-    }
-
-    const bool wasVisible = IsWindowVisible(window_) != FALSE;
-    const bool wasIconic = IsIconic(window_) != FALSE;
-    const bool wasZoomed = IsZoomed(window_) != FALSE;
-    const bool wasActiveSelf = (GetForegroundWindow() == window_);
-    const bool shouldFollow = (follow == MonitorFollow::always)
-        || (follow == MonitorFollow::ifInactive && (!wasActiveSelf || wasIconic));
-    if (preferredMonitor) {
-        MONITORINFO pmi{sizeof(pmi)};
-        if (!GetMonitorInfoW(preferredMonitor, &pmi)) {
-            preferredMonitor = nullptr;
-        }
-    }
-    HMONITOR targetMon = nullptr;
-    if (!wasVisible || shouldFollow) {
-        targetMon = preferredMonitor ? preferredMonitor : preferredActiveMonitor(!isInteractive);
-    }
-
-    const auto injectConcurrentLockForTest = [&](bool& firedFlag) {
-        firedFlag = true;
-        worker_.start(LockTargets::keyboardOnly());
-        const auto waitDeadline = Clock::now() + kTestInjectLockWaitTimeout;
-        while (!destroying_ && Clock::now() < waitDeadline) {
-            const auto liveSnap = worker_.snapshot();
-            if (liveSnap.phase == Phase::preparing || liveSnap.phase == Phase::locked) {
+            if (IsWindowVisible(window_)) {
+                hideWindowNoActivate(window_, true);
+            }
+            if (isRendererReady()) {
+                if (!renderer_.clearPresentedFrame()) {
+                    outcome = PreFinishOutcome::failFrameRetirement;
+                    break;
+                }
+            }
+            if (!stillOwnsAndValid()) {
+                outcome = PreFinishOutcome::aborted;
                 break;
             }
-            Sleep(kTestInjectLockPollMs);
         }
-    };
 
-    if (options_.testHooks && options_.testInjectLockBeforeRestore && isInteractive
-        && !testInjectedLockBeforeRestoreOnce_ && (IsIconic(window_) || IsZoomed(window_))) {
-        injectConcurrentLockForTest(testInjectedLockBeforeRestoreOnce_);
-    }
-
-    if (!stillValidToReveal()) return false;
-
-    // Complete restore from minimized and/or maximized (including minimized-from-maximized)
-    // BEFORE positioning so SetWindowPos updates the live normal placement.
-    // Always use SW_SHOWNOACTIVATE here so pre-positioning never activates or steals focus
-    // before ensureRendererInitialized() and final live-snapshot revalidation.
-    if (IsIconic(window_) || IsZoomed(window_)) {
-        if (isRendererReady()) renderer_.invalidateWindowBackdrop();
-        WINDOWPLACEMENT wp{sizeof(wp)};
-        if (GetWindowPlacement(window_, &wp)) {
-            wp.flags &= ~WPF_RESTORETOMAXIMIZED;
-            wp.showCmd = SW_SHOWNOACTIVATE;
-            SetWindowPlacement(window_, &wp);
+        const bool wasVisible = IsWindowVisible(window_) != FALSE;
+        const bool wasIconic = IsIconic(window_) != FALSE;
+        const bool wasZoomed = IsZoomed(window_) != FALSE;
+        const bool wasActiveSelf = (GetForegroundWindow() == window_);
+        const bool shouldFollow = (follow == MonitorFollow::always)
+            || (follow == MonitorFollow::ifInactive && (!wasActiveSelf || wasIconic));
+        if (preferredMonitor) {
+            MONITORINFO pmi{sizeof(pmi)};
+            if (!GetMonitorInfoW(preferredMonitor, &pmi)) {
+                preferredMonitor = nullptr;
+            }
         }
-    }
-
-    if (!wasVisible) {
-        if (isRendererReady()) renderer_.invalidateWindowBackdrop();
-        clampWindowToMonitor(targetMon, nullptr, true);
-        if (wasIconic || wasZoomed) {
-            if (isRendererReady()) renderer_.invalidateBackdropCapture(true);
+        HMONITOR targetMon = nullptr;
+        if (!wasVisible || shouldFollow) {
+            targetMon = preferredMonitor ? preferredMonitor : preferredActiveMonitor(!isInteractive);
         }
-    } else if (shouldFollow) {
-        HMONITOR currentMon = MonitorFromWindow(window_, MONITOR_DEFAULTTONEAREST);
-        if (targetMon && targetMon != currentMon) {
-            clampWindowToMonitor(targetMon, nullptr, true);
-            if (isRendererReady()) renderer_.invalidateBackdropCapture(true);
-        } else {
-            clampWindowToMonitor(currentMon, nullptr, false);
+
+        const auto injectConcurrentLockForTest = [&](bool& firedFlag) {
+            firedFlag = true;
+            worker_.start(LockTargets::keyboardOnly());
+            const auto waitDeadline = Clock::now() + kTestInjectLockWaitTimeout;
+            while (!destroying_ && Clock::now() < waitDeadline) {
+                const auto liveSnap = worker_.snapshot();
+                if (liveSnap.phase == Phase::preparing || liveSnap.phase == Phase::locked) {
+                    break;
+                }
+                Sleep(kTestInjectLockPollMs);
+            }
+        };
+
+        if (options_.testHooks && options_.testInjectLockBeforeRestore && isInteractive
+            && !testInjectedLockBeforeRestoreOnce_ && (IsIconic(window_) || IsZoomed(window_))) {
+            injectConcurrentLockForTest(testInjectedLockBeforeRestoreOnce_);
         }
-    } else {
-        HMONITOR mon = MonitorFromWindow(window_, MONITOR_DEFAULTTONEAREST);
-        clampWindowToMonitor(mon, nullptr, false);
-    }
 
-    if (!stillValidToReveal()) return false;
+        if (!stillOwnsAndValid()) {
+            outcome = PreFinishOutcome::aborted;
+            break;
+        }
 
-    // Resolve the monitor, DPI and client size before initializing on the first show.
-    ensureRendererInitialized();
-
-    if (options_.testHooks && options_.testInjectLockDuringOpen && isInteractive && !testInjectedLockDuringOpenOnce_) {
-        injectConcurrentLockForTest(testInjectedLockDuringOpenOnce_);
-    }
-
-    if (!stillValidToReveal()) return false;
-
-    const HWND zOrder = isHud ? HWND_TOPMOST : HWND_NOTOPMOST;
-    if (isInteractive) {
+        // Complete restore from minimized and/or maximized (including minimized-from-maximized)
+        // BEFORE positioning so SetWindowPos updates the live normal placement.
+        // Always use SW_SHOWNOACTIVATE here so pre-positioning never activates or steals focus
+        // before ensureRendererInitialized() and final live-snapshot revalidation.
         if (IsIconic(window_) || IsZoomed(window_)) {
-            if (!stillValidToReveal()) return false;
-            ShowWindow(window_, SW_RESTORE);
+            if (isRendererReady()) renderer_.invalidateWindowBackdrop();
+            WINDOWPLACEMENT wp{sizeof(wp)};
+            if (GetWindowPlacement(window_, &wp)) {
+                wp.flags &= ~WPF_RESTORETOMAXIMIZED;
+                wp.showCmd = SW_SHOWNOACTIVATE;
+                SetWindowPlacement(window_, &wp);
+            }
         }
-        if (!stillValidToReveal()) return false;
-        isActive_ = true;
-        SetWindowPos(window_, HWND_NOTOPMOST, 0, 0, 0, 0,
-                     SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
-        if (!stillValidToReveal()) return false;
-        SetForegroundWindow(window_);
-    } else {
+
+        if (!stillOwnsAndValid()) {
+            outcome = PreFinishOutcome::aborted;
+            break;
+        }
+
+        if (!wasVisible) {
+            if (isRendererReady()) renderer_.invalidateWindowBackdrop();
+            clampWindowToMonitor(targetMon, nullptr, true);
+            if (wasIconic || wasZoomed) {
+                if (isRendererReady()) renderer_.invalidateBackdropCapture(true);
+            }
+        } else if (shouldFollow) {
+            HMONITOR currentMon = MonitorFromWindow(window_, MONITOR_DEFAULTTONEAREST);
+            if (targetMon && targetMon != currentMon) {
+                clampWindowToMonitor(targetMon, nullptr, true);
+                if (isRendererReady()) renderer_.invalidateBackdropCapture(true);
+            } else {
+                clampWindowToMonitor(currentMon, nullptr, false);
+            }
+        } else {
+            HMONITOR mon = MonitorFromWindow(window_, MONITOR_DEFAULTTONEAREST);
+            clampWindowToMonitor(mon, nullptr, false);
+        }
+
+        if (!stillOwnsAndValid()) {
+            outcome = PreFinishOutcome::aborted;
+            break;
+        }
+
+        // Resolve the monitor, DPI and client size before initializing on the first show.
+        ensureRendererInitialized();
+
+        if (options_.testHooks && options_.testInjectLockDuringOpen && isInteractive && !testInjectedLockDuringOpenOnce_) {
+            injectConcurrentLockForTest(testInjectedLockDuringOpenOnce_);
+        }
+
+        if (!stillOwnsAndValid()) {
+            outcome = PreFinishOutcome::aborted;
+            break;
+        }
+
+        const HWND zOrder = isHud ? HWND_TOPMOST : HWND_NOTOPMOST;
         SetWindowPos(window_, zOrder, 0, 0, 0, 0,
                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+
+        if (!stillOwnsAndValid()) {
+            outcome = PreFinishOutcome::aborted;
+            break;
+        }
+
+        req.startTick = GetTickCount64();
+        req.deadlineTick = req.startTick + kVirtualDesktopRevealDeadlineMs;
+
+        const RevealStepAction step0 = evaluateRevealStep(sampleRevealObservation(req), req.progress);
+        if (!stillOwnsAndValid()) {
+            outcome = PreFinishOutcome::aborted;
+            break;
+        }
+        if (step0 == RevealStepAction::complete && GetTickCount64() < req.deadlineTick) {
+            outcome = PreFinishOutcome::completeNow;
+            break;
+        }
+        if (step0 == RevealStepAction::failDeadline) {
+            outcome = PreFinishOutcome::failDeadline;
+            break;
+        }
+
+        pendingReveal_ = req;
+        pendingReveal_.active = true;
+        outcome = PreFinishOutcome::needsPending;
+    } while (false);
+
+    switch (outcome) {
+    case PreFinishOutcome::completeNow:
+        finishReveal(req);
+        return RevealResult::completed;
+    case PreFinishOutcome::failFrameRetirement:
+        failReveal(req, RenderFailureStage::frameRetirement);
+        return RevealResult::failed;
+    case PreFinishOutcome::failDeadline:
+        failReveal(req, RenderFailureStage::hudDesktopPlacement);
+        return RevealResult::failed;
+    case PreFinishOutcome::needsPending:
+        break;
+    case PreFinishOutcome::aborted:
+    default:
+        return RevealResult::failed;
     }
 
-    if (!stillValidToReveal()) return false;
+    if (pendingReveal_.active && pendingReveal_.generation == gen) {
+        executeRevealAction(gen);
+        if (!pendingReveal_.active) {
+            const bool completed = !destroying_ && activeRevealGeneration_ == gen
+                && window_ && IsWindowVisible(window_);
+            return completed ? RevealResult::completed : RevealResult::failed;
+        }
+        if (pendingReveal_.active && pendingReveal_.generation == gen) {
+            if (SetTimer(window_, revealRetryTimerId, kVirtualDesktopRevealPollIntervalMs, nullptr) == 0) {
+                const PendingReveal failedReq = pendingReveal_;
+                cancelPendingReveal(false);
+                failReveal(failedReq, RenderFailureStage::hudDesktopPlacement);
+                return RevealResult::failed;
+            }
+            return RevealResult::pending;
+        }
+    }
+    return RevealResult::failed;
+}
 
-    // Post-show safeguard: if Shell kept the window bound to a previous virtual desktop,
-    // retire any stale composed frame first and move it onto the active desktop now.
-    bool retiredPostShow = false;
-    if (!isHwndOnCurrentVirtualDesktop(window_) || isHwndCloaked(window_)) {
+void App::executeRevealAction(std::uint64_t gen) {
+    if (!pendingReveal_.active || pendingReveal_.generation != gen || gen != activeRevealGeneration_) {
+        return;
+    }
+    if (!stillValidToReveal(pendingReveal_)) {
+        const bool hide = (pendingReveal_.revealMode == WindowRevealMode::hudTopmostNoActivate
+                           && !windowTracker_.userOpenedWindow);
+        cancelPendingReveal(hide);
+        return;
+    }
+
+    const auto stillOwnsValidBeforeDeadline = [&]() -> bool {
+        if (!pendingReveal_.active || pendingReveal_.generation != gen || gen != activeRevealGeneration_) {
+            return false;
+        }
+        if (!stillValidToReveal(pendingReveal_)) {
+            const bool hide = (pendingReveal_.revealMode == WindowRevealMode::hudTopmostNoActivate
+                               && !windowTracker_.userOpenedWindow);
+            cancelPendingReveal(hide);
+            return false;
+        }
+        if (GetTickCount64() >= pendingReveal_.deadlineTick) {
+            const PendingReveal failedReq = pendingReveal_;
+            cancelPendingReveal(false);
+            failReveal(failedReq, RenderFailureStage::hudDesktopPlacement);
+            return false;
+        }
+        return true;
+    };
+
+    const RevealObservation obs = sampleRevealObservation(pendingReveal_);
+    if (!pendingReveal_.active || pendingReveal_.generation != gen || gen != activeRevealGeneration_) {
+        return;
+    }
+    if (!stillValidToReveal(pendingReveal_)) {
+        const bool hide = (pendingReveal_.revealMode == WindowRevealMode::hudTopmostNoActivate
+                           && !windowTracker_.userOpenedWindow);
+        cancelPendingReveal(hide);
+        return;
+    }
+    const RevealStepAction action = evaluateRevealStep(obs, pendingReveal_.progress);
+    switch (action) {
+    case RevealStepAction::failDeadline: {
+        const PendingReveal failedReq = pendingReveal_;
+        cancelPendingReveal(false);
+        failReveal(failedReq, RenderFailureStage::hudDesktopPlacement);
+        return;
+    }
+
+    case RevealStepAction::complete: {
+        if (!stillOwnsValidBeforeDeadline()) return;
+        const PendingReveal completedReq = pendingReveal_;
+        cancelPendingReveal(false);
+        finishReveal(completedReq);
+        return;
+    }
+
+    case RevealStepAction::wait:
+        return;
+
+    case RevealStepAction::dropTopmostBootstrap: {
+        {
+            ScopedRenderSuppress suppress(suppressingRender_);
+            SetWindowPos(window_, HWND_NOTOPMOST, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+        if (!stillOwnsValidBeforeDeadline()) return;
+        pendingReveal_.progress.triedNonTopmostBootstrap = true;
+        return;
+    }
+
+    case RevealStepAction::promoteTopmost: {
+        BOOL promoted = FALSE;
+        {
+            ScopedRenderSuppress suppress(suppressingRender_);
+            promoted = SetWindowPos(window_, HWND_TOPMOST, 0, 0, 0, 0,
+                                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+        if (!stillOwnsValidBeforeDeadline()) return;
+        if (promoted != FALSE) {
+            const RevealStepAction postPromote = evaluateRevealStep(
+                sampleRevealObservation(pendingReveal_), pendingReveal_.progress);
+            if (!pendingReveal_.active || pendingReveal_.generation != gen || gen != activeRevealGeneration_) {
+                return;
+            }
+            if (postPromote == RevealStepAction::failDeadline) {
+                const PendingReveal failedReq = pendingReveal_;
+                cancelPendingReveal(false);
+                failReveal(failedReq, RenderFailureStage::hudDesktopPlacement);
+                return;
+            }
+            if (postPromote == RevealStepAction::complete && stillOwnsValidBeforeDeadline()) {
+                const PendingReveal completedReq = pendingReveal_;
+                cancelPendingReveal(false);
+                finishReveal(completedReq);
+                return;
+            }
+        }
+        return;
+    }
+
+    case RevealStepAction::migrateRegistry: {
         if (isRendererReady() && renderer_.hasPresentedFrame()) {
             bool cleared = false;
             {
@@ -1420,92 +1793,380 @@ bool App::show(WindowRevealMode revealMode, MonitorFollow follow, HMONITOR prefe
                 cleared = renderer_.clearPresentedFrame();
             }
             if (!cleared) {
-                return hideBothAndFail();
-            }
-            retiredPostShow = true;
-        }
-        if (migrateHwndToCurrentVirtualDesktop(window_, &movedDesktop)) {
-            if (!stillValidToReveal()) return false;
-            const UINT swpFlags = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW
-                | (isInteractive ? 0u : SWP_NOACTIVATE);
-            SetWindowPos(window_, zOrder, 0, 0, 0, 0, swpFlags);
-            if (isInteractive) {
-                if (!stillValidToReveal()) return false;
-                SetForegroundWindow(window_);
+                if (pendingReveal_.active && pendingReveal_.generation == gen && gen == activeRevealGeneration_) {
+                    const PendingReveal failedReq = pendingReveal_;
+                    cancelPendingReveal(false);
+                    failReveal(failedReq, RenderFailureStage::frameRetirement);
+                }
+                return;
             }
         }
+        if (!stillOwnsValidBeforeDeadline()) return;
+
+        GUID regGuid{};
+        if (!readRegistryVirtualDesktopId(regGuid)) {
+            pendingReveal_.progress.registryMoveExhausted = true;
+            return;
+        }
+        HRESULT moveHr = E_FAIL;
+        const bool moved = moveHwndToVirtualDesktopId(window_, regGuid, &moveHr);
+        if (!stillOwnsValidBeforeDeadline()) return;
+
+        const ULONGLONG now = GetTickCount64();
+        pendingReveal_.lastMoveAttemptTick = now;
+        ++pendingReveal_.progress.registryMoveAttempts;
+        if (moved) {
+            pendingReveal_.progress.hasMoveTargetGuid = true;
+            pendingReveal_.progress.moveTargetGuid = regGuid;
+            pendingReveal_.progress.moveSource = RevealMoveSource::registry;
+            pendingReveal_.moveRequestedTick = now;
+        } else if (moveHr == TYPE_E_ELEMENTNOTFOUND) {
+            if (pendingReveal_.progress.registryMoveAttempts >= kVirtualDesktopMaxRegistryMoveRetries) {
+                pendingReveal_.progress.registryMoveExhausted = true;
+            }
+        } else {
+            pendingReveal_.progress.registryMoveExhausted = true;
+        }
+        return;
     }
 
-    if (!stillValidToReveal()) return false;
+    case RevealStepAction::advanceProbe: {
+        const auto spawnProbeWindow = [&](DWORD exStyle) -> HWND {
+            ScopedRenderSuppress suppress(suppressingRender_);
+            HWND probe = CreateWindowExW(
+                exStyle,
+                L"STATIC",
+                L"",
+                WS_POPUP,
+                kVirtualDesktopProbeOriginPx,
+                kVirtualDesktopProbeOriginPx,
+                kVirtualDesktopProbeExtentPx,
+                kVirtualDesktopProbeExtentPx,
+                nullptr,
+                nullptr,
+                instance_,
+                nullptr);
+            if (!probe) return nullptr;
+            SetLayeredWindowAttributes(probe, kProbeColorKey, kProbeAlpha, LWA_ALPHA);
+            SetWindowPos(probe, nullptr,
+                         kVirtualDesktopProbeOriginPx, kVirtualDesktopProbeOriginPx,
+                         kVirtualDesktopProbeExtentPx, kVirtualDesktopProbeExtentPx,
+                         SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            return probe;
+        };
 
-    const bool verifiedOnActiveDesktop = isHwndVisibleOnActiveDesktop(window_);
-    if (!verifiedOnActiveDesktop) {
-        return hideBothAndFail();
+        if (pendingReveal_.probeStage == ProbeStage::inactive) {
+            HWND probe = spawnProbeWindow(kToolProbeExStyle);
+            if (!stillOwnsValidBeforeDeadline()) {
+                if (probe) DestroyWindow(probe);
+                return;
+            }
+            if (probe) {
+                pendingReveal_.probeHwnd = probe;
+                pendingReveal_.probeStage = ProbeStage::toolWindowPass;
+                pendingReveal_.probePassAttempts = 0;
+                return;
+            }
+            probe = spawnProbeWindow(kStandardProbeExStyle);
+            if (!stillOwnsValidBeforeDeadline()) {
+                if (probe) DestroyWindow(probe);
+                return;
+            }
+            if (probe) {
+                pendingReveal_.probeHwnd = probe;
+                pendingReveal_.probeStage = ProbeStage::standardWindowPass;
+                pendingReveal_.probePassAttempts = 0;
+            } else {
+                pendingReveal_.probeStage = ProbeStage::failed;
+                pendingReveal_.progress.probeFinished = true;
+                pendingReveal_.progress.probeSucceeded = false;
+            }
+            return;
+        }
+
+        if (pendingReveal_.probeStage == ProbeStage::toolWindowPass
+            || pendingReveal_.probeStage == ProbeStage::standardWindowPass) {
+            HWND probe = pendingReveal_.probeHwnd;
+            GUID candidate{};
+            const bool found = (probe != nullptr
+                && queryVirtualDesktopPresence(probe) == VirtualDesktopPresence::onCurrent
+                && queryHwndVirtualDesktopId(probe, candidate));
+            if (!stillOwnsValidBeforeDeadline()) return;
+
+            if (found) {
+                destroyRevealProbe(pendingReveal_);
+                pendingReveal_.probedDesktopGuid = candidate;
+                pendingReveal_.probeStage = ProbeStage::succeeded;
+                pendingReveal_.progress.probeFinished = true;
+                pendingReveal_.progress.probeSucceeded = true;
+                if (pendingReveal_.progress.moveSource == RevealMoveSource::registry) {
+                    pendingReveal_.progress.hasMoveTargetGuid = false;
+                    pendingReveal_.progress.moveTargetGuid = GUID{};
+                    pendingReveal_.progress.moveSource = RevealMoveSource::none;
+                }
+                return;
+            }
+
+            ++pendingReveal_.probePassAttempts;
+            if (pendingReveal_.probeStage == ProbeStage::toolWindowPass
+                && pendingReveal_.probePassAttempts >= kVirtualDesktopProbeFirstPassAttempts) {
+                destroyRevealProbe(pendingReveal_);
+                HWND fallbackProbe = spawnProbeWindow(kStandardProbeExStyle);
+                if (!stillOwnsValidBeforeDeadline()) {
+                    if (fallbackProbe) DestroyWindow(fallbackProbe);
+                    return;
+                }
+                if (fallbackProbe) {
+                    pendingReveal_.probeHwnd = fallbackProbe;
+                    pendingReveal_.probeStage = ProbeStage::standardWindowPass;
+                    pendingReveal_.probePassAttempts = 0;
+                } else {
+                    pendingReveal_.probeStage = ProbeStage::failed;
+                    pendingReveal_.progress.probeFinished = true;
+                    pendingReveal_.progress.probeSucceeded = false;
+                }
+            } else if (pendingReveal_.probeStage == ProbeStage::standardWindowPass
+                       && pendingReveal_.probePassAttempts >= kVirtualDesktopProbeFallbackAttempts) {
+                destroyRevealProbe(pendingReveal_);
+                pendingReveal_.probeStage = ProbeStage::failed;
+                pendingReveal_.progress.probeFinished = true;
+                pendingReveal_.progress.probeSucceeded = false;
+            }
+            return;
+        }
+        return;
+    }
+
+    case RevealStepAction::migrateProbe: {
+        if (isRendererReady() && renderer_.hasPresentedFrame()) {
+            bool cleared = false;
+            {
+                ScopedRenderSuppress suppress(suppressingRender_);
+                cleared = renderer_.clearPresentedFrame();
+            }
+            if (!cleared) {
+                if (pendingReveal_.active && pendingReveal_.generation == gen && gen == activeRevealGeneration_) {
+                    const PendingReveal failedReq = pendingReveal_;
+                    cancelPendingReveal(false);
+                    failReveal(failedReq, RenderFailureStage::frameRetirement);
+                }
+                return;
+            }
+        }
+        if (!stillOwnsValidBeforeDeadline()) return;
+
+        const bool alreadyOnActive = isMainWindowActiveOnDesktop(
+            IsWindowVisible(window_) != FALSE,
+            IsIconic(window_) != FALSE,
+            isHwndCloaked(window_),
+            queryVirtualDesktopPresence(window_));
+        if (!stillOwnsValidBeforeDeadline()) return;
+
+        if (alreadyOnActive) {
+            pendingReveal_.progress.hasMoveTargetGuid = false;
+            pendingReveal_.progress.moveTargetGuid = GUID{};
+            pendingReveal_.progress.moveSource = RevealMoveSource::none;
+            if (!pendingReveal_.progress.requireTopmost || isHwndTopmost(window_)) {
+                const PendingReveal completedReq = pendingReveal_;
+                cancelPendingReveal(false);
+                finishReveal(completedReq);
+            }
+            return;
+        }
+
+        const GUID targetGuid = pendingReveal_.probedDesktopGuid;
+        HRESULT moveHr = E_FAIL;
+        const bool moved = moveHwndToVirtualDesktopId(window_, targetGuid, &moveHr);
+        if (!stillOwnsValidBeforeDeadline()) return;
+
+        const ULONGLONG now = GetTickCount64();
+        pendingReveal_.lastMoveAttemptTick = now;
+        ++pendingReveal_.progress.probeMoveAttempts;
+        if (moved) {
+            pendingReveal_.progress.hasMoveTargetGuid = true;
+            pendingReveal_.progress.moveTargetGuid = targetGuid;
+            pendingReveal_.progress.moveSource = RevealMoveSource::probe;
+            pendingReveal_.moveRequestedTick = now;
+        } else if (moveHr != TYPE_E_ELEMENTNOTFOUND) {
+            pendingReveal_.progress.probeMoveExhausted = true;
+        }
+        return;
+    }
+    }
+}
+
+void App::finishReveal(const PendingReveal& req) {
+    if (req.generation != activeRevealGeneration_ || !stillValidToReveal(req)) {
+        return;
     }
 
     GUID presentedDesktop{};
     if (queryHwndVirtualDesktopId(window_, presentedDesktop)) {
         lastPresentedDesktopId_ = presentedDesktop;
         hasLastPresentedDesktopId_ = true;
-    } else if (!isNullGuid(movedDesktop)) {
-        lastPresentedDesktopId_ = movedDesktop;
-        hasLastPresentedDesktopId_ = true;
-    } else if (activeDesktopTrusted && !isNullGuid(activeDesktop)) {
-        lastPresentedDesktopId_ = activeDesktop;
+    } else if (req.progress.hasMoveTargetGuid && !isNullGuid(req.progress.moveTargetGuid)) {
+        lastPresentedDesktopId_ = req.progress.moveTargetGuid;
         hasLastPresentedDesktopId_ = true;
     }
 
-    if (retireBeforeShow || retiredPostShow || !wasVisible) {
-        InvalidateRect(window_, nullptr, FALSE);
+    if (req.generation != activeRevealGeneration_ || pendingReveal_.active || !stillValidToReveal(req)) {
+        return;
     }
 
-    syncVeil();
+    if (req.revealMode == WindowRevealMode::hudTopmostNoActivate) {
+        if (req.isNewSessionForHud) {
+            positionedSessionId_ = req.expectedSessionId;
+        }
+        if (isRendererReady()) {
+            renderer_.invalidateBackdropCapture();
+        }
+        syncVeil();
+
+        const auto isSameLiveHudSession = [&](InputSnapshot* outLiveSnap = nullptr) -> bool {
+            if (req.generation != activeRevealGeneration_ || pendingReveal_.active || destroying_) {
+                return false;
+            }
+            const auto liveSnap = worker_.snapshot();
+            if (outLiveSnap) *outLiveSnap = liveSnap;
+            return closeGate_.cancelTokenSeq == req.entryCloseSeq
+                && closeGate_.allowsShowFromWorker(lastAckedCancelToken_)
+                && closeGate_.allowsShowFromWorker(liveSnap.ackedCancelToken)
+                && sessionId_ == req.expectedSessionId
+                && liveSnap.sessionId == req.expectedSessionId
+                && (phase_ == Phase::preparing || phase_ == Phase::locked)
+                && (liveSnap.phase == Phase::preparing || liveSnap.phase == Phase::locked);
+        };
+
+        if (req.generation != activeRevealGeneration_ || pendingReveal_.active || destroying_) {
+            return;
+        }
+        if (!isHwndVisibleOnActiveDesktop(window_) || !isHwndTopmost(window_)) {
+            if (isSameLiveHudSession()) {
+                worker_.cancelSession(req.expectedSessionId, Issue::renderFailed,
+                                      RenderFailureStage::hudDesktopPlacement);
+            }
+            return;
+        }
+        if (phase_ == Phase::locked && showsVeil(activeTargets_)
+            && !isVeilSettleActiveForCurrentSession()
+            && !isVeilVisibleOnActiveDesktop(veil_)) {
+            if (isSameLiveHudSession()) {
+                worker_.cancelSession(req.expectedSessionId, Issue::renderFailed,
+                                      RenderFailureStage::veilPlacement);
+            }
+            return;
+        }
+        if (!isSameLiveHudSession()) {
+            return;
+        }
+
+        const bool painted = renderCurrentFrame();
+
+        InputSnapshot liveSnap{};
+        if (!isSameLiveHudSession(&liveSnap)) {
+            return;
+        }
+        if (!painted) {
+            worker_.cancelSession(req.expectedSessionId, Issue::renderFailed,
+                                  RenderFailureStage::frameRender);
+            return;
+        }
+        if (!isHwndVisibleOnActiveDesktop(window_) || !isHwndTopmost(window_)) {
+            if (isSameLiveHudSession()) {
+                worker_.cancelSession(req.expectedSessionId, Issue::renderFailed,
+                                      RenderFailureStage::hudDesktopPlacement);
+            }
+            return;
+        }
+        if (phase_ == Phase::locked && showsVeil(activeTargets_)
+            && !isVeilSettleActiveForCurrentSession()
+            && !isVeilVisibleOnActiveDesktop(veil_)) {
+            if (isSameLiveHudSession()) {
+                worker_.cancelSession(req.expectedSessionId, Issue::renderFailed,
+                                      RenderFailureStage::veilPlacement);
+            }
+            return;
+        }
+        if (!isSameLiveHudSession(&liveSnap)) {
+            return;
+        }
+
+        syncAnimationTimer();
+        if (phase_ == Phase::preparing && liveSnap.phase == Phase::preparing) {
+            std::uint32_t verifySeq = 0;
+            if (stashedVerify_.consume(req.expectedSessionId, req.entryCloseSeq, verifySeq)) {
+                worker_.confirmHudRendered(req.expectedSessionId, verifySeq);
+            }
+        }
+        return;
+    }
+
+    if (req.revealMode == WindowRevealMode::interactiveActivate) {
+        isActive_ = true;
+        SetForegroundWindow(window_);
+    }
+    if (req.generation != activeRevealGeneration_ || pendingReveal_.active || destroying_) {
+        return;
+    }
+    const auto postSnap = worker_.snapshot();
+    if (postSnap.sessionId != sessionId_ || postSnap.phase != phase_) {
+        applyWorkerSnapshot(SnapshotSyncMode::afterExplicitOpen);
+    }
+    if (req.generation != activeRevealGeneration_ || pendingReveal_.active || destroying_) {
+        return;
+    }
+    if (closeGate_.cancelTokenSeq == req.entryCloseSeq
+        && (phase_ == Phase::ready || phase_ == Phase::draining)
+        && window_ && IsWindowVisible(window_)) {
+        renderCurrentFrame();
+        syncAnimationTimer();
+    }
+}
+
+void App::failReveal(const PendingReveal& req, RenderFailureStage stage) {
+    if (req.generation != activeRevealGeneration_) {
+        return;
+    }
+    hideWindowNoActivate(veil_, false);
+    hideWindowNoActivate(window_, true);
     syncAnimationTimer();
-    return stillValidToReveal();
+    if (req.revealMode == WindowRevealMode::hudTopmostNoActivate
+        && req.generation == activeRevealGeneration_
+        && !destroying_
+        && closeGate_.cancelTokenSeq == req.entryCloseSeq
+        && closeGate_.allowsShowFromWorker(lastAckedCancelToken_)
+        && sessionId_ == req.expectedSessionId
+        && (phase_ == Phase::preparing || phase_ == Phase::locked)) {
+        const auto liveSnap = worker_.snapshot();
+        if ((liveSnap.phase == Phase::preparing || liveSnap.phase == Phase::locked)
+            && liveSnap.sessionId == req.expectedSessionId) {
+            worker_.cancelSession(req.expectedSessionId, Issue::renderFailed, stage);
+        }
+    }
 }
 
 void App::openFromTray(HMONITOR preferredMonitor) {
     applyWorkerSnapshot(SnapshotSyncMode::beforeExplicitOpen);
     const bool hudLockActive = (phase_ == Phase::preparing || phase_ == Phase::locked);
     if (!hudLockActive) {
-        const std::uint32_t entryCloseSeq = closeGate_.cancelTokenSeq;
         const std::uint64_t openSeq = windowTracker_.onExplicitOpenReadyOrDraining(sessionId_);
         refreshAutoStart(false);
         recomputeLayout();
-        if (!show(WindowRevealMode::interactiveActivate, MonitorFollow::always, preferredMonitor, 0, openSeq)) {
-            return;
-        }
-        applyWorkerSnapshot(SnapshotSyncMode::afterExplicitOpen);
-        if (!destroying_ && closeGate_.cancelTokenSeq == entryCloseSeq
-            && (phase_ == Phase::ready || phase_ == Phase::draining)
-            && window_ && IsWindowVisible(window_)) {
-            renderCurrentFrame();
-        }
+        show(WindowRevealMode::interactiveActivate, MonitorFollow::always, preferredMonitor, 0, openSeq);
         return;
     }
     if (!closeGate_.allowsShowFromWorker(lastAckedCancelToken_)) {
         return;
     }
     const std::uint32_t shownSid = sessionId_;
-    const std::uint32_t entryCloseSeq = closeGate_.cancelTokenSeq;
-    if (!show(WindowRevealMode::hudTopmostNoActivate, MonitorFollow::always, preferredMonitor, shownSid, 0)) {
-        applyWorkerSnapshot(SnapshotSyncMode::normal);
-        return;
-    }
-    syncVeil();
-    if (!destroying_ && sessionId_ == shownSid && closeGate_.cancelTokenSeq == entryCloseSeq
-        && (phase_ == Phase::preparing || phase_ == Phase::locked)) {
-        const bool rendered = isHudVisibleForPhase() && renderCurrentFrame();
-        if (!rendered && !destroying_ && sessionId_ == shownSid
-            && closeGate_.cancelTokenSeq == entryCloseSeq
-            && (phase_ == Phase::preparing || phase_ == Phase::locked)) {
-            worker_.cancelSession(shownSid, Issue::renderFailed);
-        }
-    }
+    show(WindowRevealMode::hudTopmostNoActivate, MonitorFollow::always, preferredMonitor, shownSid, 0, false);
 }
 
 void App::hideWindowSurface() {
     ScopedRenderSuppress suppress(suppressingRender_);
+    activeRevealGeneration_ = ++revealGenerationSeq_;
+    cancelPendingVeilSettle();
+    cancelPendingReveal(false);
     isActive_ = false;
     hovered_ = HitTarget::none;
     pressed_ = HitTarget::none;
@@ -1533,6 +2194,9 @@ void App::hideWindowSurface() {
 
 void App::hideToTray() {
     ScopedRenderSuppress suppress(suppressingRender_);
+    cancelPendingVeilSettle();
+    cancelPendingReveal(false);
+    stashedVerify_.clear();
     windowTracker_.onExplicitClose();
     cancelShortcutRecording();
     if (page_ != AppPage::main) {
@@ -1698,7 +2362,7 @@ GlassViewModel App::buildViewModel() const {
 }
 
 bool App::renderCurrentFrame() {
-    if (destroying_ || suppressingRender_ || !window_ || !IsWindowVisible(window_)) return false;
+    if (isRenderSuppressed() || !window_ || !IsWindowVisible(window_)) return false;
     if (rendererState_ == RendererState::initializing) return false;
     if (options_.testFailRenderPreparing && phase_ == Phase::preparing) {
         ++renderFailCount_;
@@ -2110,17 +2774,9 @@ bool App::handleCommand(UINT command, HMONITOR preferredMonitor, std::uint32_t t
     case openSettings: {
         applyWorkerSnapshot(SnapshotSyncMode::beforeSettingsOpen);
         if (phase_ != Phase::ready) return true;
-        const std::uint32_t entryCloseSeq = closeGate_.cancelTokenSeq;
         const std::uint64_t openSeq = windowTracker_.onExplicitOpenReadyOrDraining(sessionId_);
         openSettingsPage();
-        if (!show(WindowRevealMode::interactiveActivate, MonitorFollow::always, preferredMonitor, 0, openSeq)) {
-            return true;
-        }
-        applyWorkerSnapshot(SnapshotSyncMode::afterExplicitOpen);
-        if (!destroying_ && closeGate_.cancelTokenSeq == entryCloseSeq
-            && phase_ == Phase::ready && window_ && IsWindowVisible(window_)) {
-            renderCurrentFrame();
-        }
+        show(WindowRevealMode::interactiveActivate, MonitorFollow::always, preferredMonitor, 0, openSeq);
         return true;
     }
     case closeSettings:
@@ -2445,6 +3101,7 @@ void App::applyWorkerSnapshot(SnapshotSyncMode mode) {
     seconds_ = snap.seconds;
     hold_ = snap.hold;
     sessionId_ = snap.sessionId;
+    stashedVerify_.prune(phase_, sessionId_, closeGate_.cancelTokenSeq);
     const std::uint32_t nextBtSession = (phase_ == Phase::locked && activeTargets_.keyboard)
         ? sessionId_ : 0;
     bluetoothKeyboards_.setLockedSession(nextBtSession);
@@ -2506,50 +3163,97 @@ void App::applyWorkerSnapshot(SnapshotSyncMode mode) {
             const std::uint32_t shownSid = sessionId_;
             const std::uint32_t entryCloseSeq = closeGate_.cancelTokenSeq;
             const bool isNewSessionForHud = (shownSid != 0 && shownSid != positionedSessionId_);
-            const bool needsShow = isNewSessionForHud
-                || (lastPhase != phase_)
-                || !isHudVisibleForPhase();
-            bool showAborted = false;
-            if (needsShow) {
-                const HMONITOR sessionMon = isNewSessionForHud ? snap.sessionMonitor : nullptr;
-                const bool shouldSelectMonitor = isNewSessionForHud
-                    || (shownSid == 0 && lastPhase == Phase::ready)
-                    || !IsWindowVisible(window_);
-                const MonitorFollow follow = sessionMon
-                    ? MonitorFollow::always
-                    : (shouldSelectMonitor ? MonitorFollow::ifInactive : MonitorFollow::none);
-                const bool shown = show(WindowRevealMode::hudTopmostNoActivate, follow, sessionMon, shownSid, 0);
-                if (!shown) {
-                    showAborted = true;
+            if (pendingReveal_.active
+                && pendingReveal_.revealMode == WindowRevealMode::hudTopmostNoActivate
+                && pendingReveal_.expectedSessionId == shownSid
+                && pendingReveal_.entryCloseSeq == entryCloseSeq) {
+                // Coalesce into active reveal (do not restart show, syncVeil, or renderCurrentFrame).
+            } else {
+                const bool mainHudVisible = isHwndVisibleOnActiveDesktop(window_) && isHwndTopmost(window_);
+                const bool needsShow = isNewSessionForHud
+                    || (lastPhase != phase_)
+                    || !mainHudVisible;
+                if (needsShow) {
+                    const HMONITOR sessionMon = isNewSessionForHud ? snap.sessionMonitor : nullptr;
+                    const bool shouldSelectMonitor = isNewSessionForHud
+                        || (shownSid == 0 && lastPhase == Phase::ready)
+                        || !IsWindowVisible(window_);
+                    const MonitorFollow follow = sessionMon
+                        ? MonitorFollow::always
+                        : (shouldSelectMonitor ? MonitorFollow::ifInactive : MonitorFollow::none);
+                    show(WindowRevealMode::hudTopmostNoActivate, follow, sessionMon, shownSid, 0, isNewSessionForHud);
                 } else {
-                    if (isNewSessionForHud) {
-                        positionedSessionId_ = shownSid;
+                    if (phase_ == Phase::locked && secondsChanged) {
+                        SetWindowPos(window_, HWND_TOPMOST, 0, 0, 0, 0,
+                                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
                     }
-                    if (isRendererReady()) renderer_.invalidateBackdropCapture();
-                }
-            } else if (phase_ == Phase::locked && secondsChanged) {
-                SetWindowPos(window_, HWND_TOPMOST, 0, 0, 0, 0,
-                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-            }
+                    if (phase_ == Phase::locked && showsVeil(activeTargets_)
+                        && !isVeilSettleActiveForCurrentSession()
+                        && !isVeilVisibleOnActiveDesktop(veil_)) {
+                        syncVeil();
+                    }
 
-            const auto stillSameHudSession = [&]() -> bool {
-                return !destroying_
-                    && closeGate_.cancelTokenSeq == entryCloseSeq
-                    && closeGate_.allowsShowFromWorker(lastAckedCancelToken_)
-                    && sessionId_ == shownSid
-                    && (phase_ == Phase::preparing || phase_ == Phase::locked);
-            };
-            if (stillSameHudSession()) {
-                syncVeil();
-                const bool rendered = !showAborted && isHudVisibleForPhase() && renderCurrentFrame();
-                if (!rendered && stillSameHudSession()) {
-                    worker_.cancelSession(shownSid, Issue::renderFailed);
+                    const std::uint64_t entryGen = activeRevealGeneration_;
+                    const auto stillSameHudSession = [&]() -> bool {
+                        return !destroying_
+                            && entryGen == activeRevealGeneration_
+                            && !pendingReveal_.active
+                            && closeGate_.cancelTokenSeq == entryCloseSeq
+                            && closeGate_.allowsShowFromWorker(lastAckedCancelToken_)
+                            && sessionId_ == shownSid
+                            && (phase_ == Phase::preparing || phase_ == Phase::locked);
+                    };
+
+                    if (stillSameHudSession()) {
+                        if (!isHudVisibleForPhase()) {
+                            const bool hudOk = isHwndVisibleOnActiveDesktop(window_) && isHwndTopmost(window_);
+                            const RenderFailureStage stage = hudOk
+                                ? RenderFailureStage::veilPlacement
+                                : RenderFailureStage::hudDesktopPlacement;
+                            if (stillSameHudSession()) {
+                                worker_.cancelSession(shownSid, Issue::renderFailed, stage);
+                            }
+                        } else if (!renderCurrentFrame()) {
+                            if (stillSameHudSession()) {
+                                worker_.cancelSession(shownSid, Issue::renderFailed,
+                                                      RenderFailureStage::frameRender);
+                            }
+                        } else if (stillSameHudSession()) {
+                            if (!isHudVisibleForPhase()) {
+                                const bool hudOk = isHwndVisibleOnActiveDesktop(window_) && isHwndTopmost(window_);
+                                const RenderFailureStage stage = hudOk
+                                    ? RenderFailureStage::veilPlacement
+                                    : RenderFailureStage::hudDesktopPlacement;
+                                if (stillSameHudSession()) {
+                                    worker_.cancelSession(shownSid, Issue::renderFailed, stage);
+                                }
+                            } else if (phase_ == Phase::preparing) {
+                                const auto liveSnap = worker_.snapshot();
+                                if (stillSameHudSession()
+                                    && liveSnap.phase == Phase::preparing
+                                    && liveSnap.sessionId == shownSid
+                                    && closeGate_.allowsShowFromWorker(liveSnap.ackedCancelToken)) {
+                                    std::uint32_t verifySeq = 0;
+                                    if (stashedVerify_.consume(shownSid, entryCloseSeq, verifySeq)) {
+                                        worker_.confirmHudRendered(shownSid, verifySeq);
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         } else {
+            if (pendingReveal_.active && pendingReveal_.revealMode == WindowRevealMode::hudTopmostNoActivate) {
+                cancelPendingReveal(false);
+            }
             syncVeil();
         }
     } else {
+        if (pendingReveal_.active && pendingReveal_.revealMode == WindowRevealMode::hudTopmostNoActivate) {
+            cancelPendingReveal(false);
+        }
+        cancelPendingVeilSettle();
         if (lastPhase == Phase::locked || lastPhase == Phase::preparing
             || decision != SessionWindowDecision::none) {
             simulatedLossFired_ = false;
@@ -2583,17 +3287,9 @@ void App::applyWorkerSnapshot(SnapshotSyncMode mode) {
             }
             const bool wasVis = window_ && IsWindowVisible(window_) != FALSE;
             const std::uint64_t noticeOpenSeq = windowTracker_.onExplicitOpenReadyOrDraining(sessionId_);
-            if (show(WindowRevealMode::noticeNoActivate, wasVis ? MonitorFollow::none : MonitorFollow::always,
-                     snap.sessionMonitor, 0, noticeOpenSeq)) {
-                const auto postSnap = worker_.snapshot();
-                if (postSnap.sessionId != sessionId_ || postSnap.phase != phase_) {
-                    applyWorkerSnapshot(SnapshotSyncMode::afterExplicitOpen);
-                }
-                if (!destroying_ && (phase_ == Phase::ready || phase_ == Phase::draining)
-                    && window_ && IsWindowVisible(window_)) {
-                    renderCurrentFrame();
-                }
-            }
+            show(WindowRevealMode::noticeNoActivate,
+                 wasVis ? MonitorFollow::none : MonitorFollow::always,
+                 snap.sessionMonitor, 0, noticeOpenSeq);
         } else {
             if (lastPhase == Phase::locked || lastPhase == Phase::preparing
                 || decision == SessionWindowDecision::dropTopmostOnly) {
@@ -2649,7 +3345,7 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
         return 1;
 
     case WM_PAINT: {
-        if (destroying_ || suppressingRender_ || !IsWindowVisible(window_) || rendererState_ == RendererState::initializing) {
+        if (isRenderSuppressed() || !IsWindowVisible(window_) || rendererState_ == RendererState::initializing) {
             if (rendererState_ == RendererState::initializing) {
                 reentrantPaintDuringInit_ = true;
             }
@@ -2661,25 +3357,35 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
         const bool rendererReady = ensureRendererInitialized();
         PAINTSTRUCT ps{};
         HDC dc = BeginPaint(window_, &ps);
-        if (dc && rendererReady && !destroying_ && !suppressingRender_ && IsWindowVisible(window_)) {
+        bool needFullGdiRepaint = false;
+        if (dc && rendererReady && !isRenderSuppressed() && IsWindowVisible(window_)) {
             if (!renderer_.isUsingGdiFallback()) {
                 renderer_.paintGpuBackingZeroAlpha(dc);
                 EndPaint(window_, &ps);
                 renderCurrentFrame();
                 return 0;
             }
-            if (renderer_.paintFallbackGdi(dc, buildViewModel(), layout_)
+            const bool fullSurface = (ps.rcPaint.left <= 0 && ps.rcPaint.top <= 0
+                                      && ps.rcPaint.right >= widthPx_ && ps.rcPaint.bottom >= heightPx_);
+            const bool painted = renderer_.paintFallbackGdi(dc, buildViewModel(), layout_, fullSurface);
+            if (!fullSurface && renderer_.isGdiSurfaceHidden()) {
+                needFullGdiRepaint = true;
+            }
+            if (painted && !renderer_.isGdiSurfaceHidden()
                 && (phase_ == Phase::ready || phase_ == Phase::draining)) {
                 ++readyFramePaintCount_;
             }
         }
         EndPaint(window_, &ps);
+        if (needFullGdiRepaint && window_ && !destroying_) {
+            InvalidateRect(window_, nullptr, FALSE);
+        }
         return 0;
     }
 
     case WM_SIZE:
-        widthPx_ = std::max(1, static_cast<int>(LOWORD(l)));
-        heightPx_ = std::max(1, static_cast<int>(HIWORD(l)));
+        widthPx_ = std::max<int>(kMinimumWindowExtentPx, static_cast<int>(LOWORD(l)));
+        heightPx_ = std::max<int>(kMinimumWindowExtentPx, static_cast<int>(HIWORD(l)));
         if (isRendererReady()) {
             if (!renderer_.resize(widthPx_, heightPx_, dpi_) && IsWindowVisible(window_)) {
                 InvalidateRect(window_, nullptr, FALSE);
@@ -2688,7 +3394,7 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
         }
         recomputeLayout();
         if (rendererState_ != RendererState::initializing && IsWindowVisible(window_)) {
-            if (suppressingRender_) {
+            if (isRenderSuppressed()) {
                 InvalidateRect(window_, nullptr, FALSE);
             } else {
                 renderCurrentFrame();
@@ -2697,12 +3403,16 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
         return 0;
 
     case WM_MOVE:
-        if (rendererState_ != RendererState::initializing && IsWindowVisible(window_)) renderCurrentFrame();
+        if (!isRenderSuppressed() && rendererState_ != RendererState::initializing && IsWindowVisible(window_)) {
+            renderCurrentFrame();
+        }
         return 0;
 
     case WM_EXITSIZEMOVE:
         if (isRendererReady()) renderer_.invalidateBackdropCapture();
-        if (rendererState_ != RendererState::initializing && IsWindowVisible(window_)) renderCurrentFrame();
+        if (!isRenderSuppressed() && rendererState_ != RendererState::initializing && IsWindowVisible(window_)) {
+            renderCurrentFrame();
+        }
         return 0;
 
     case WM_DPICHANGED: {
@@ -2715,7 +3425,7 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
         updateTray();
         clampWindowToMonitor(mon, suggested, false);
         if (rendererState_ != RendererState::initializing && IsWindowVisible(window_)) {
-            if (suppressingRender_) {
+            if (isRenderSuppressed()) {
                 InvalidateRect(window_, nullptr, FALSE);
             } else {
                 renderCurrentFrame();
@@ -2735,7 +3445,9 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
             recomputeLayout();
             if (isRendererReady()) renderer_.invalidateBackdropCapture();
         }
-        if (rendererState_ != RendererState::initializing && IsWindowVisible(window_)) renderCurrentFrame();
+        if (!isRenderSuppressed() && rendererState_ != RendererState::initializing && IsWindowVisible(window_)) {
+            renderCurrentFrame();
+        }
         return 0;
     }
 
@@ -2891,6 +3603,22 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
         break;
 
     case WM_TIMER:
+        if (w == revealRetryTimerId) {
+            if (pendingReveal_.active) {
+                executeRevealAction(pendingReveal_.generation);
+            } else if (window_) {
+                KillTimer(window_, revealRetryTimerId);
+            }
+            return 0;
+        }
+        if (w == veilSettleTimerId) {
+            if (pendingVeilSettle_.active) {
+                stepPendingVeilSettle();
+            } else if (window_) {
+                KillTimer(window_, veilSettleTimerId);
+            }
+            return 0;
+        }
         if (w == bluetoothNoticeTimerId) {
             if (bluetoothKeyboards_.advanceNotices(BluetoothKeyboards::Clock::now())) {
                 PostMessageW(window_, bluetoothNoticeMessage, 0, 0);
@@ -2921,10 +3649,10 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
             togglePos_ += (target - togglePos_) * 0.30f;
             if (std::fabs(target - togglePos_) < 0.01f) togglePos_ = target;
 
-            if (!suppressingRender_ && rendererState_ != RendererState::initializing && IsWindowVisible(window_)) {
+            if (!isRenderSuppressed() && rendererState_ != RendererState::initializing && IsWindowVisible(window_)) {
                 const std::uint32_t animSid = sessionId_;
                 if (!renderCurrentFrame() && !destroying_ && phase_ == Phase::locked && animSid != 0 && sessionId_ == animSid) {
-                    worker_.cancelSession(animSid, Issue::renderFailed);
+                    worker_.cancelSession(animSid, Issue::renderFailed, RenderFailureStage::frameRender);
                 }
             }
             syncAnimationTimer();
@@ -2937,7 +3665,7 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
         refreshSystemAppearance();
         if (isRendererReady()) renderer_.invalidateWindowBackdrop();
         if (rendererState_ != RendererState::initializing && IsWindowVisible(window_)) {
-            if (suppressingRender_) {
+            if (isRenderSuppressed()) {
                 InvalidateRect(window_, nullptr, FALSE);
             } else {
                 renderCurrentFrame();
@@ -2952,27 +3680,83 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
     case verifyHudForLockMessage: {
         const auto sid = static_cast<std::uint32_t>(w);
         const auto verifySeq = static_cast<std::uint32_t>(l);
-        if (destroying_ || suppressingRender_ || phase_ != Phase::preparing || sid == 0 || sid != sessionId_ || verifySeq == 0
+        if (destroying_ || phase_ != Phase::preparing || sid == 0 || sid != sessionId_ || verifySeq == 0
             || !closeGate_.allowsShowFromWorker(lastAckedCancelToken_)) {
             return 0;
         }
-        const bool rendered = isHudVisibleForPhase() && renderCurrentFrame();
-        if (rendered) {
-            worker_.confirmHudRendered(sid, verifySeq);
-        } else if (!destroying_ && phase_ == Phase::preparing && sid == sessionId_
-                   && closeGate_.allowsShowFromWorker(lastAckedCancelToken_)) {
-            worker_.cancelSession(sid, Issue::renderFailed);
+        if (suppressingRender_
+            || (pendingReveal_.active
+                && pendingReveal_.revealMode == WindowRevealMode::hudTopmostNoActivate
+                && pendingReveal_.expectedSessionId == sid
+                && pendingReveal_.entryCloseSeq == closeGate_.cancelTokenSeq)) {
+            stashedVerify_.stash(sid, verifySeq, closeGate_.cancelTokenSeq);
+            return 0;
         }
+
+        const std::uint64_t entryGen = activeRevealGeneration_;
+        const std::uint32_t entryCloseSeq = closeGate_.cancelTokenSeq;
+        const auto stillOwnedPreparing = [&]() -> bool {
+            return entryGen == activeRevealGeneration_
+                && !pendingReveal_.active
+                && !destroying_
+                && closeGate_.cancelTokenSeq == entryCloseSeq
+                && closeGate_.allowsShowFromWorker(lastAckedCancelToken_)
+                && phase_ == Phase::preparing
+                && sid == sessionId_;
+        };
+
+        if (!isHudVisibleForPhase()) {
+            if (stillOwnedPreparing()) {
+                const auto liveSnap = worker_.snapshot();
+                if (liveSnap.phase == Phase::preparing && liveSnap.sessionId == sid
+                    && closeGate_.allowsShowFromWorker(liveSnap.ackedCancelToken)) {
+                    worker_.cancelSession(sid, Issue::renderFailed, RenderFailureStage::hudVerify);
+                }
+            }
+            return 0;
+        }
+
+        if (!stillOwnedPreparing()) {
+            return 0;
+        }
+
+        const bool painted = renderCurrentFrame();
+        if (!stillOwnedPreparing()) {
+            return 0;
+        }
+        if (!painted) {
+            const auto liveSnap = worker_.snapshot();
+            if (liveSnap.phase == Phase::preparing && liveSnap.sessionId == sid
+                && closeGate_.allowsShowFromWorker(liveSnap.ackedCancelToken)) {
+                worker_.cancelSession(sid, Issue::renderFailed, RenderFailureStage::frameRender);
+            }
+            return 0;
+        }
+
+        const bool visibleAfterRender = isHudVisibleForPhase();
+        if (!stillOwnedPreparing()) {
+            return 0;
+        }
+        const auto liveSnap = worker_.snapshot();
+        if (liveSnap.phase != Phase::preparing || liveSnap.sessionId != sid
+            || !closeGate_.allowsShowFromWorker(liveSnap.ackedCancelToken)) {
+            return 0;
+        }
+        if (!visibleAfterRender) {
+            worker_.cancelSession(sid, Issue::renderFailed, RenderFailureStage::hudVerify);
+            return 0;
+        }
+        worker_.confirmHudRendered(sid, verifySeq);
         return 0;
     }
 
     case backdropFrameMessage:
-        if (isRendererReady() && IsWindowVisible(window_) && !destroying_) renderCurrentFrame();
+        if (isRendererReady() && !isRenderSuppressed() && IsWindowVisible(window_)) renderCurrentFrame();
         return 0;
 
     case diagnosticsChangedMessage:
         recomputeLayout();
-        if (IsWindowVisible(window_)) renderCurrentFrame();
+        if (!isRenderSuppressed() && IsWindowVisible(window_)) renderCurrentFrame();
         return 0;
 
     case queryTestStateMessage:
@@ -2983,7 +3767,7 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
         case queryUsingGdiFallback: return (isRendererReady() && renderer_.isUsingGdiFallback()) ? 1 : 0;
         case queryGpuRecoveryCount: return static_cast<LRESULT>(renderer_.gpuRecoveryCount());
         case queryRenderFailCount: return static_cast<LRESULT>(renderFailCount_);
-        case queryVeilVisible: return (veil_ && isHwndVisibleOnActiveDesktop(veil_)) ? 1 : 0;
+        case queryVeilVisible: return (veil_ && !pendingVeilSettle_.active && isVeilVisibleOnActiveDesktop(veil_)) ? 1 : 0;
         case querySettingsOpen: return (page_ == AppPage::settings) ? 1 : 0;
         case queryLockTargetsMask: return static_cast<LRESULT>(settings_.targets.mask());
         case queryLockShortcutPacked: return static_cast<LRESULT>(settings_.lockShortcut.pack());
@@ -3002,6 +3786,8 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
         case queryReadyFramePaintCount: return static_cast<LRESULT>(readyFramePaintCount_);
         case queryWindowHasCapture: return (window_ && GetCapture() == window_) ? 1 : 0;
         case querySessionId: return static_cast<LRESULT>(sessionId_);
+        case queryPendingRevealActive: return pendingReveal_.active ? 1 : 0;
+        case queryPendingVeilSettleActive: return pendingVeilSettle_.active ? 1 : 0;
         default: return 0;
         }
 
@@ -3055,7 +3841,7 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
     case bluetoothNoticeMessage:
         if (!destroying_ && phase_ == Phase::locked && activeTargets_.keyboard) {
             recomputeLayout();
-            if (IsWindowVisible(window_)) renderCurrentFrame();
+            if (!isRenderSuppressed() && IsWindowVisible(window_)) renderCurrentFrame();
             uia_.notifyPhaseOrStatusChanged();
         }
         return 0;
@@ -3127,7 +3913,7 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
         if (IsWindowVisible(window_) && !IsIconic(window_)) {
             HMONITOR mon = MonitorFromWindow(window_, MONITOR_DEFAULTTONEAREST);
             clampWindowToMonitor(mon, nullptr, false);
-            if (suppressingRender_) {
+            if (isRenderSuppressed()) {
                 InvalidateRect(window_, nullptr, FALSE);
             } else {
                 renderCurrentFrame();
@@ -3145,6 +3931,9 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
 
     case WM_DESTROY: {
         destroying_ = true;
+        cancelPendingVeilSettle();
+        cancelPendingReveal(false);
+        stashedVerify_.clear();
         pendingTrayCommands_.clear();
         KillTimer(window_, bluetoothNoticeTimerId);
         uia_.detachAndDestroy();

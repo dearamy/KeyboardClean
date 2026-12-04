@@ -111,7 +111,7 @@ public:
     bool resize(int widthPx, int heightPx, int dpi);
 
     bool render(const GlassViewModel& vm, const GlassLayout& layout);
-    bool paintFallbackGdi(HDC dc, const GlassViewModel& vm, const GlassLayout& layout);
+    bool paintFallbackGdi(HDC dc, const GlassViewModel& vm, const GlassLayout& layout, bool fullSurfacePaint = true);
     void paintGpuBackingZeroAlpha(HDC dc) const;
 
     void invalidateBackdropCapture(bool dropExisting = false);
@@ -134,6 +134,7 @@ public:
     [[nodiscard]] std::uint32_t backdropPixelDiscardCount() const { return backdropPixelDiscardCount_; }
     [[nodiscard]] std::uint32_t presentedFrameClearCount() const { return presentedFrameClearCount_; }
     [[nodiscard]] bool hasPresentedFrame() const { return hasPresentedFrame_; }
+    [[nodiscard]] bool isGdiSurfaceHidden() const { return gdiSurfaceHidden_; }
     [[nodiscard]] static bool isWin11HostBackdropSupported();
     [[nodiscard]] static bool isWin11AcrylicSupported();
 
@@ -162,6 +163,7 @@ private:
     void loadIconBitmaps();
     void teardownGpuResources();
     void enterGdiFallback();
+    void restoreGdiLayeredStyleIfNeeded();
     bool ensureCountdownFormat(const GlassLayout& layout);
     ID2D1BitmapBrush* ensureFrostedGrainBrush(bool isDark);
     bool renderGpuFrame(const GlassViewModel& vm, const GlassLayout& layout);
@@ -215,6 +217,8 @@ private:
     bool surfaceVisualHidden_ = false;
     bool dcompContentAttached_ = false;
     bool hasPresentedFrame_ = false;
+    bool gdiSurfaceHidden_ = false;
+    bool gdiAddedLayeredStyle_ = false;
     bool pendingFirstFrameCommit_ = false;
     bool clearingPresentedFrame_ = false;
     bool committingComposition_ = false;

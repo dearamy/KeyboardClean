@@ -282,6 +282,23 @@ bool isHwndOnCurrentDesktopIndependent(IVirtualDesktopManager* vdm, HWND hwnd) {
     return SUCCEEDED(vdm->IsWindowOnCurrentVirtualDesktop(hwnd, &onCurrent)) && onCurrent != FALSE;
 }
 
+bool isToolWindowOnCurrentDesktopIndependent(IVirtualDesktopManager* vdm, HWND veil, HWND mainHud) {
+    if (!vdm || !veil || !mainHud) return false;
+    if (IsWindowVisible(veil) == FALSE || IsIconic(veil) != FALSE || isHwndCloakedIndependent(veil)) {
+        return false;
+    }
+    constexpr LONG_PTR kRequiredVeilExStyle = WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
+    if ((GetWindowLongPtrW(veil, GWL_EXSTYLE) & kRequiredVeilExStyle) != kRequiredVeilExStyle) {
+        return false;
+    }
+    if (GetWindow(mainHud, GW_HWNDNEXT) != veil) {
+        return false;
+    }
+    BOOL onCurrent = FALSE;
+    const HRESULT hr = vdm->IsWindowOnCurrentVirtualDesktop(veil, &onCurrent);
+    return SUCCEEDED(hr) ? (onCurrent != FALSE) : (hr == TYPE_E_ELEMENTNOTFOUND);
+}
+
 bool probeCurrentDesktopGuid(IVirtualDesktopManager* vdm, GUID& out) {
     if (!vdm) return false;
     const auto tryProbe = [&](DWORD exStyle, int maxAttempts) -> bool {
@@ -1421,12 +1438,15 @@ void testMultiMonitorAndVirtualDesktops(const wchar_t* exe, HWND probe,
                     "Lock shortcut on Desktop 1 did not produce visible locked HUD under wrong-desktop override");
             require(isHwndOnCurrentDesktopIndependent(vdm, app.window) && !isHwndCloakedIndependent(app.window),
                     "Locked HUD was cloaked or off-desktop on Desktop 1");
+            require(isTopmost(app.window),
+                    "Locked HUD was not topmost on Desktop 1");
+            require(GetForegroundWindow() == probe,
+                    "Locked HUD on Desktop 1 unexpectedly stole foreground focus from probe");
 
             HWND veil = FindWindowW(clean::veilWindowClass, nullptr);
-            require(veil != nullptr && IsWindowVisible(veil)
-                    && isHwndOnCurrentDesktopIndependent(vdm, veil)
-                    && !isHwndCloakedIndependent(veil),
-                    "Fullscreen veil was not visible and uncloaked on Desktop 1");
+            require(veil != nullptr
+                    && isToolWindowOnCurrentDesktopIndependent(vdm, veil, app.window),
+                    "Fullscreen veil was not visible, topmost, directly below HUD, and uncloaked on Desktop 1");
             require(queryState(app.window, clean::queryVeilVisible) == 1,
                     "App did not report veil visible on Desktop 1");
 
@@ -1515,12 +1535,15 @@ void testMultiMonitorAndVirtualDesktops(const wchar_t* exe, HWND probe,
                 "Virtual-desktop lock did not remain on the same physical monitor");
         require(isHwndOnCurrentDesktopIndependent(vdm, app.window) && !isHwndCloakedIndependent(app.window),
                 "Locked HUD did not land uncloaked on Desktop 2");
+        require(isTopmost(app.window),
+                "Locked HUD was not topmost on Desktop 2");
+        require(GetForegroundWindow() == probe,
+                "Locked HUD on Desktop 2 unexpectedly stole foreground focus from probe");
 
         HWND veil = FindWindowW(clean::veilWindowClass, nullptr);
-        require(veil != nullptr && IsWindowVisible(veil)
-                && isHwndOnCurrentDesktopIndependent(vdm, veil)
-                && !isHwndCloakedIndependent(veil),
-                "Fullscreen veil did not land visibly and uncloaked on Desktop 2");
+        require(veil != nullptr
+                && isToolWindowOnCurrentDesktopIndependent(vdm, veil, app.window),
+                "Fullscreen veil did not land visibly, topmost, directly below HUD, and uncloaked on Desktop 2");
         require(queryState(app.window, clean::queryVeilVisible) == 1,
                 "App did not report veil visible on Desktop 2");
 
@@ -1528,8 +1551,52 @@ void testMultiMonitorAndVirtualDesktops(const wchar_t* exe, HWND probe,
         require(until([&] {
             return ready(app.window)
                 && !IsWindowVisible(app.window)
+                && queryState(app.window, clean::queryVeilVisible) == 0
                 && queryState(app.window, clean::queryPendingCancelToken) == 0;
         }, 3s), "WM_CLOSE on Desktop 2 did not unlock and hide");
+        focus(probe);
+        {
+            const int vdKeysBefore = keys;
+            const int vdClicksBefore = clicks;
+            sendProbe(probe);
+            require(keys > vdKeysBefore && clicks > vdClicksBefore,
+                    "WM_CLOSE unlock on Desktop 2 did not restore keyboard and mouse input on probe");
+        }
+
+        // Second shortcut from auto-hidden state on Desktop 2 must re-enter locked cleanly and restore input
+        SetCursorPos(primaryCenterX, primaryCenterY);
+        shortcut(true);
+        shortcut(false);
+        require(until([&] { return locked(app.window) && IsWindowVisible(app.window); }, 5s),
+                "Second global lock shortcut on Desktop 2 did not produce visible locked HUD");
+        require(isHwndOnCurrentDesktopIndependent(vdm, app.window) && !isHwndCloakedIndependent(app.window),
+                "Second locked HUD did not land uncloaked on Desktop 2");
+        require(isTopmost(app.window),
+                "Second locked HUD was not topmost on Desktop 2");
+        require(GetForegroundWindow() == probe,
+                "Second locked HUD on Desktop 2 unexpectedly stole foreground focus from probe");
+        HWND veil2 = FindWindowW(clean::veilWindowClass, nullptr);
+        require(veil2 != nullptr
+                && isToolWindowOnCurrentDesktopIndependent(vdm, veil2, app.window),
+                "Second fullscreen veil did not land visibly, topmost, directly below HUD, and uncloaked on Desktop 2");
+        require(queryState(app.window, clean::queryVeilVisible) == 1,
+                "App did not report veil visible on second Desktop 2 lock");
+
+        PostMessageW(app.window, WM_CLOSE, 0, 0);
+        require(until([&] {
+            return ready(app.window)
+                && !IsWindowVisible(app.window)
+                && queryState(app.window, clean::queryVeilVisible) == 0
+                && queryState(app.window, clean::queryPendingCancelToken) == 0;
+        }, 3s), "Second WM_CLOSE on Desktop 2 did not unlock and hide");
+        focus(probe);
+        {
+            const int vdKeysBefore2 = keys;
+            const int vdClicksBefore2 = clicks;
+            sendProbe(probe);
+            require(keys > vdKeysBefore2 && clicks > vdClicksBefore2,
+                    "Second WM_CLOSE unlock on Desktop 2 did not restore keyboard and mouse input on probe");
+        }
 
         // Also verify trayOpen on Desktop 2
         command(app.window, clean::trayOpen);
@@ -2194,6 +2261,183 @@ void testAutoHideAndSessionEdgeCases(const wchar_t* exe, HWND probe) {
     std::cout << "PASS: auto-hide & session edge cases (Esc preparing, hidden renderFailed notice, held capture zero-Ready-paint, stale trayEnd, draining cancelSession/openSettings/trayOpen, nested & minimized show(true) HUD guards, worker-independent deadline during UI stall)" << std::endl;
 }
 
+void testRevealAndVeilSettleLifecycle(const wchar_t* exe, HWND probe) {
+    constexpr auto kBackgroundSettlePause = 150ms;
+    constexpr auto kPreparingAppearTimeout = 2s;
+    constexpr auto kUnlockHideTimeout = 3s;
+    constexpr auto kLockEnterTimeout = 4s;
+    constexpr auto kVeilTimeoutAbortWait = 5s;
+    constexpr LONG kConfinedCursorExtentPx = 1;
+
+    const RECT original = clip();
+    IVirtualDesktopManager* vdm = nullptr;
+    require(SUCCEEDED(CoCreateInstance(CLSID_VirtualDesktopManager, nullptr, CLSCTX_INPROC_SERVER,
+                                       IID_PPV_ARGS(&vdm))) && vdm,
+            "Could not create IVirtualDesktopManager for reveal/veil settle lifecycle test");
+    struct VdmReleaseGuard {
+        IVirtualDesktopManager* ptr = nullptr;
+        ~VdmReleaseGuard() { if (ptr) ptr->Release(); }
+    } vdmGuard{vdm};
+
+    // 1. Forced veil settle expiry (--test-force-veil-settle-timeout):
+    //    aborts to ready with renderFailed notice visible and immediately restores keyboard & mouse input.
+    focus(probe);
+    {
+        PrimaryProcess app(exe, L"--background --test-hooks --test-force-veil-settle-timeout");
+        pause(kBackgroundSettlePause);
+        require(!IsWindowVisible(app.window) && GetForegroundWindow() == probe,
+                "Forced veil-settle-timeout background launch unexpectedly showed window or stole focus");
+        setTargets(app.window, clean::LockTargets::both());
+        focus(probe);
+
+        shortcut(true);
+        shortcut(false);
+        require(until([&] {
+            return IsWindowVisible(app.window) != FALSE
+                && !isTopmost(app.window)
+                && ready(app.window)
+                && hasText(app.window, clean::statusText, L"KeyboardClean could not display")
+                && queryState(app.window, clean::queryVeilVisible) == 0
+                && queryState(app.window, clean::queryPendingRevealActive) == 0
+                && queryState(app.window, clean::queryPendingVeilSettleActive) == 0;
+        }, kVeilTimeoutAbortWait), "Forced veil settle timeout did not abort to ready with non-topmost renderFailed notice");
+        require(GetForegroundWindow() == probe,
+                "Forced veil settle timeout error notice unexpectedly stole foreground focus from probe");
+        const RECT afterClip = clip();
+        require(EqualRect(&original, &afterClip) != FALSE,
+                "Forced veil settle timeout left cursor bounds confined");
+
+        const int keysBefore = keys;
+        const int clicksBefore = clicks;
+        sendProbe(probe);
+        require(keys > keysBefore && clicks > clicksBefore,
+                "Forced veil settle timeout did not immediately restore keyboard and mouse input on probe");
+    }
+    require(until([] { return FindWindowW(clean::windowClass, nullptr) == nullptr; }, kUnlockHideTimeout),
+            "Forced veil-settle-timeout test instance did not exit cleanly");
+
+    // 2. Hidden --background first reveal -> locked topmost HUD without focus theft + veil
+    //    -> auto-hide on unlock -> preparing-phase trayOpen preserves verifySeq -> second locked
+    //    -> unlock & input restoration.
+    focus(probe);
+    {
+        PrimaryProcess app(exe, L"--background --test-hooks");
+        pause(kBackgroundSettlePause);
+        require(!IsWindowVisible(app.window) && GetForegroundWindow() == probe,
+                "Hidden reveal lifecycle launch unexpectedly showed window or stole focus");
+        setTargets(app.window, clean::LockTargets::both());
+        focus(probe);
+
+        shortcut(true);
+        shortcut(false);
+        require(until([&] { return locked(app.window) && IsWindowVisible(app.window); }, kLockEnterTimeout),
+                "Hidden --background first shortcut did not enter visible locked HUD");
+        require(isTopmost(app.window),
+                "First locked HUD from hidden --background was not WS_EX_TOPMOST");
+        require(GetForegroundWindow() == probe,
+                "First locked HUD from hidden --background stole foreground focus from probe");
+        require(isHwndOnCurrentDesktopIndependent(vdm, app.window) && !isHwndCloakedIndependent(app.window),
+                "First locked HUD from hidden --background was cloaked or off-desktop");
+        HWND veil1 = FindWindowW(clean::veilWindowClass, nullptr);
+        require(veil1 != nullptr && isToolWindowOnCurrentDesktopIndependent(vdm, veil1, app.window),
+                "First locked fullscreen veil did not settle visibly, topmost, directly below HUD, and uncloaked");
+        require(queryState(app.window, clean::queryVeilVisible) == 1,
+                "App did not report veil visible on first hidden shortcut lock");
+        require(queryState(app.window, clean::queryPendingRevealActive) == 0
+                && queryState(app.window, clean::queryPendingVeilSettleActive) == 0,
+                "Pending reveal or veil settle timer remained active after entering locked");
+        require(queryState(app.window, clean::queryHasPresentedFrame) == 1,
+                "First hidden shortcut lock did not present a frame");
+        const RECT confined1 = clip();
+        require((confined1.right - confined1.left) == kConfinedCursorExtentPx
+                && (confined1.bottom - confined1.top) == kConfinedCursorExtentPx,
+                "First hidden shortcut lock did not confine cursor");
+
+        PostMessageW(app.window, WM_CLOSE, 0, 0);
+        require(until([&] {
+            return ready(app.window)
+                && !IsWindowVisible(app.window)
+                && queryState(app.window, clean::queryVeilVisible) == 0
+                && queryState(app.window, clean::queryPendingCancelToken) == 0;
+        }, kUnlockHideTimeout), "WM_CLOSE after first hidden shortcut lock did not unlock and auto-hide to tray");
+        const RECT restored1 = clip();
+        require(EqualRect(&original, &restored1) != FALSE,
+                "First hidden shortcut unlock did not restore cursor bounds");
+        require(GetForegroundWindow() == probe,
+                "First hidden shortcut unlock changed foreground away from probe");
+        {
+            const int keysBefore1 = keys;
+            const int clicksBefore1 = clicks;
+            sendProbe(probe);
+            require(keys > keysBefore1 && clicks > clicksBefore1,
+                    "First hidden shortcut unlock did not restore keyboard and mouse input on probe");
+        }
+
+        // Hold second shortcut in preparing, send trayOpen, then release -> verifySeq must survive into locked
+        focus(probe);
+        {
+            ShortcutReleaseGuard releaseGuard;
+            shortcut(true);
+            releaseGuard.active = true;
+            require(until([&] {
+                return IsWindowVisible(app.window) != FALSE
+                    && hasText(app.window, clean::statusText, L"Release ");
+            }, kPreparingAppearTimeout), "Second shortcut from auto-hidden state did not enter preparing HUD");
+            require(isTopmost(app.window) && GetForegroundWindow() == probe,
+                    "Preparing HUD on second shortcut lost topmost or stole foreground focus");
+
+            command(app.window, clean::trayOpen);
+            require(IsWindowVisible(app.window) != FALSE && isTopmost(app.window) && GetForegroundWindow() == probe,
+                    "Preparing-phase trayOpen hid HUD, stole focus, or dropped topmost");
+            require(hasText(app.window, clean::statusText, L"Release "),
+                    "Preparing-phase trayOpen disrupted preparing HUD state");
+
+            releaseGuard.active = false;
+            shortcut(false);
+        }
+        require(until([&] { return locked(app.window) && IsWindowVisible(app.window); }, kLockEnterTimeout),
+                "Preparing-phase trayOpen broke verifySeq or prevented transition to locked");
+        require(isTopmost(app.window),
+                "Second locked HUD after preparing-phase trayOpen was not WS_EX_TOPMOST");
+        require(GetForegroundWindow() == probe,
+                "Second locked HUD after preparing-phase trayOpen stole foreground focus from probe");
+        require(isHwndOnCurrentDesktopIndependent(vdm, app.window) && !isHwndCloakedIndependent(app.window),
+                "Second locked HUD was cloaked or off-desktop");
+        HWND veil2 = FindWindowW(clean::veilWindowClass, nullptr);
+        require(veil2 != nullptr && isToolWindowOnCurrentDesktopIndependent(vdm, veil2, app.window),
+                "Second locked fullscreen veil did not settle visibly, topmost, directly below HUD, and uncloaked");
+        require(queryState(app.window, clean::queryVeilVisible) == 1,
+                "App did not report veil visible on second shortcut lock");
+        require(queryState(app.window, clean::queryPendingRevealActive) == 0
+                && queryState(app.window, clean::queryPendingVeilSettleActive) == 0,
+                "Pending reveal or veil settle timer remained active after second lock");
+
+        PostMessageW(app.window, WM_CLOSE, 0, 0);
+        require(until([&] {
+            return ready(app.window)
+                && !IsWindowVisible(app.window)
+                && queryState(app.window, clean::queryVeilVisible) == 0
+                && queryState(app.window, clean::queryPendingCancelToken) == 0;
+        }, kUnlockHideTimeout), "WM_CLOSE after second shortcut lock did not unlock and auto-hide to tray");
+        const RECT restored2 = clip();
+        require(EqualRect(&original, &restored2) != FALSE,
+                "Second shortcut unlock did not restore cursor bounds");
+        require(GetForegroundWindow() == probe,
+                "Second shortcut unlock changed foreground away from probe");
+        {
+            const int keysBefore2 = keys;
+            const int clicksBefore2 = clicks;
+            sendProbe(probe);
+            require(keys > keysBefore2 && clicks > clicksBefore2,
+                    "Second shortcut unlock did not restore keyboard and mouse input on probe");
+        }
+    }
+    require(until([] { return FindWindowW(clean::windowClass, nullptr) == nullptr; }, kUnlockHideTimeout),
+            "Hidden reveal lifecycle test instance did not exit cleanly");
+
+    std::cout << "PASS: forced veil settle expiry & input restoration, hidden first reveal, preparing trayOpen verifySeq preservation, and second shortcut lifecycle" << std::endl;
+}
+
 void testMainFlows(const wchar_t* exe, HWND probe, bool recoveryOnly) {
     const RECT original = clip();
 
@@ -2412,6 +2656,7 @@ void runAll(const wchar_t* exe, HWND probe, bool recoveryOnly,
     testMultiMonitorAndVirtualDesktops(exe, probe, allowVirtualDesktopShortcuts, disposableVirtualDesktopSession);
     testUiAutomationAndSettings(exe, probe);
     testAutoHideAndSessionEdgeCases(exe, probe);
+    testRevealAndVeilSettleLifecycle(exe, probe);
     testMainFlows(exe, probe, recoveryOnly);
     const auto runAfter = snapshotRealRunValue();
     require(runBefore == runAfter, "Isolated --settings-key test modified real HKCU Run key");

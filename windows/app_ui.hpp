@@ -54,6 +54,8 @@ enum TestStateQuery : WPARAM {
     queryHasPresentedFrame = 22,
     queryReadyFramePaintCount = 23,
     queryWindowHasCapture = 24,
-    querySessionId = 25
+    querySessionId = 25,
+    queryPendingRevealActive = 26,
+    queryPendingVeilSettleActive = 27
 };
 }

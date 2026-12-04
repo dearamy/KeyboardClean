@@ -21,7 +21,8 @@ public:
     ~Diagnostics();
     bool launch(HWND window);
     void shutdown();
-    void transition(Phase phase, LockTargets targets, Issue issue) noexcept;
+    void transition(Phase phase, LockTargets targets, Issue issue,
+                    RenderFailureStage failureStage = RenderFailureStage::none) noexcept;
     void counted(ULONGLONG from, ULONGLONG until, InputCounts counts) noexcept;
     void rawInput(HRAWINPUT input) noexcept;
     bool incomplete() const;

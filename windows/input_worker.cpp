@@ -204,9 +204,12 @@ void InputWorker::run(HANDLE ready) {
             }
             case cancelSessionMessage: {
                 const auto sid = static_cast<std::uint32_t>(message.wParam);
-                const auto issue = static_cast<Issue>(message.lParam);
+                const auto payload = static_cast<std::uintptr_t>(message.lParam);
+                const auto issue = unpackSessionCancelIssue(payload);
+                const auto stage = unpackSessionCancelStage(payload);
                 if (shouldAcceptSessionCancel(phase_, currentSessionId_, sid)) {
-                    issue_ = issue == Issue::none ? Issue::cancelled : issue;
+                    issue_ = (issue == Issue::none) ? Issue::cancelled : issue;
+                    renderFailureStage_ = (issue_ == Issue::renderFailed) ? stage : RenderFailureStage::none;
                     end(phase_ == Phase::locked);
                 }
                 break;
@@ -218,9 +221,11 @@ void InputWorker::run(HANDLE ready) {
                 if (recordingActive_) endRecording();
                 if (phase_ == Phase::locked) {
                     issue_ = issue == Issue::none ? Issue::cancelled : issue;
+                    renderFailureStage_ = RenderFailureStage::none;
                     end(true);
                 } else if (phase_ == Phase::preparing) {
                     issue_ = issue == Issue::none ? Issue::cancelled : issue;
+                    renderFailureStage_ = RenderFailureStage::none;
                     end(false);
                 }
                 publish(true);
@@ -246,6 +251,7 @@ void InputWorker::run(HANDLE ready) {
     if (recordingActive_) endRecording();
     if (phase_ != Phase::ready) {
         issue_ = Issue::applicationExit;
+        renderFailureStage_ = RenderFailureStage::none;
         end(false);
     }
     unregisterHotkeys();
@@ -292,10 +298,11 @@ void InputWorker::cancel(Issue issue, std::uint32_t closeToken) {
     }
 }
 
-void InputWorker::cancelSession(std::uint32_t sessionId, Issue issue) {
+void InputWorker::cancelSession(std::uint32_t sessionId, Issue issue, RenderFailureStage stage) {
     if (threadId_ && sessionId != 0) {
         PostThreadMessageW(threadId_, cancelSessionMessage,
-                           static_cast<WPARAM>(sessionId), static_cast<LPARAM>(issue));
+                           static_cast<WPARAM>(sessionId),
+                           static_cast<LPARAM>(packSessionCancelPayload(issue, stage)));
     }
 }
 
@@ -405,6 +412,7 @@ void InputWorker::begin(LockTargets targets, HMONITOR preferredMonitor) {
     sessionShortcut_ = configuredShortcut_;
     sessionMonitor_ = preferredMonitor;
     issue_ = Issue::none;
+    renderFailureStage_ = RenderFailureStage::none;
     phase_ = Phase::preparing;
     currentSessionId_ = ++nextSessionId_;
     if (currentSessionId_ == 0) currentSessionId_ = ++nextSessionId_;
@@ -439,6 +447,7 @@ void InputWorker::tick() {
             const auto preparation = cursor_.preparation();
             if (now >= *cursorWaitDeadline_ || preparation == CursorLock::Preparation::failed) {
                 issue_ = Issue::cursor;
+                renderFailureStage_ = RenderFailureStage::none;
                 end(false);
                 break;
             }
@@ -456,6 +465,9 @@ void InputWorker::tick() {
         // Enforce 3-second preparation deadline FIRST so an expired request can never lock!
         if (now >= limit_) {
             issue_ = inputHeld ? Issue::releaseInput : Issue::renderFailed;
+            renderFailureStage_ = (issue_ == Issue::renderFailed)
+                ? RenderFailureStage::prepareTimeout
+                : RenderFailureStage::none;
             end(false);
             break;
         }
@@ -483,6 +495,7 @@ void InputWorker::tick() {
             const auto preparation = cursor_.preparation();
             if (preparation == CursorLock::Preparation::failed) {
                 issue_ = Issue::cursor;
+                renderFailureStage_ = RenderFailureStage::none;
                 end(false);
                 break;
             }
@@ -498,6 +511,9 @@ void InputWorker::tick() {
         // Check deadline AFTER both defaultInputDesktop() and key-state read!
         if (Clock::now() >= limit_) {
             issue_ = heldAfterDesktop ? Issue::releaseInput : Issue::renderFailed;
+            renderFailureStage_ = (issue_ == Issue::renderFailed)
+                ? RenderFailureStage::prepareTimeout
+                : RenderFailureStage::none;
             end(false);
             break;
         }
@@ -511,6 +527,9 @@ void InputWorker::tick() {
         const bool heldAfterUnreg = isStartInputHeld();
         if (Clock::now() >= limit_) {
             issue_ = heldAfterUnreg ? Issue::releaseInput : Issue::renderFailed;
+            renderFailureStage_ = (issue_ == Issue::renderFailed)
+                ? RenderFailureStage::prepareTimeout
+                : RenderFailureStage::none;
             end(false);
             break;
         }
@@ -522,10 +541,17 @@ void InputWorker::tick() {
         issue_ = onDefaultDesktop
             ? acquire(sessionTargets_, *this, [&]() { return Clock::now() < limit_; }, Issue::renderFailed)
             : Issue::desktopUnavailable;
-        if (issue_ != Issue::none) { end(false); break; }
+        if (issue_ != Issue::none) {
+            renderFailureStage_ = (issue_ == Issue::renderFailed)
+                ? RenderFailureStage::prepareTimeout
+                : RenderFailureStage::none;
+            end(false);
+            break;
+        }
         const auto lockNow = Clock::now();
         if (lockNow >= limit_) {
             issue_ = Issue::renderFailed;
+            renderFailureStage_ = RenderFailureStage::prepareTimeout;
             end(false);
             break;
         }
@@ -540,6 +566,7 @@ void InputWorker::tick() {
         if (nextCountFlush_ && now >= *nextCountFlush_) flushInputCounts(now);
         if (auto reason = timeline_->ended(now)) {
             issue_ = *reason == End::timeout ? Issue::timedOut : Issue::shortcutUnlock;
+            renderFailureStage_ = RenderFailureStage::none;
             end(true);
         }
         break;
@@ -627,8 +654,12 @@ void InputWorker::publishAt(Clock::time_point now, bool force) {
 
     if (lastLoggedPhase_ != phase_) {
         lastLoggedPhase_ = phase_;
-        diagnostics_.transition(phase_, sessionTargets_, issue_);
-        if (phase_ == Phase::locked) countStart_ = GetTickCount64();
+        diagnostics_.transition(phase_, sessionTargets_, issue_, renderFailureStage_);
+        if (phase_ == Phase::locked) {
+            countStart_ = GetTickCount64();
+        } else if (phase_ == Phase::ready) {
+            renderFailureStage_ = RenderFailureStage::none;
+        }
     }
 
     if (next.phase == Phase::locked) {

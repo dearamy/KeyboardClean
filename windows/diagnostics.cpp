@@ -47,6 +47,19 @@ const char* endReason(Issue issue) {
     }
 }
 
+const char* failureStageName(RenderFailureStage stage) {
+    switch (stage) {
+    case RenderFailureStage::hudDesktopPlacement: return "hud_desktop_placement";
+    case RenderFailureStage::veilPlacement: return "veil_placement";
+    case RenderFailureStage::frameRetirement: return "frame_retirement";
+    case RenderFailureStage::frameRender: return "frame_render";
+    case RenderFailureStage::hudVerify: return "hud_verify";
+    case RenderFailureStage::prepareTimeout: return "prepare_timeout";
+    case RenderFailureStage::none:
+    default: return nullptr;
+    }
+}
+
 fs::path logDirectory() {
     wchar_t* path = nullptr;
     if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &path))) return {};
@@ -150,6 +163,7 @@ struct Entry {
     std::wstring windowClass{};
     ULONGLONG lockTime = 0;
     ULONGLONG duration = 0;
+    RenderFailureStage failureStage = RenderFailureStage::none;
 };
 
 std::string serialize(const Entry& entry, bool incomplete) {
@@ -183,8 +197,13 @@ std::string serialize(const Entry& entry, bool incomplete) {
         if (entry.phase == Phase::draining) row << ",\"reason\":\"" << endReason(entry.issue) << '"';
         break;
     case EntryType::end:
-        row << ",\"event\":\"session_ended\",\"reason\":\"" << endReason(entry.issue)
-            << "\",\"diagnostics_incomplete\":" << (incomplete ? "true" : "false");
+        row << ",\"event\":\"session_ended\",\"reason\":\"" << endReason(entry.issue) << '"';
+        if (entry.issue == Issue::renderFailed) {
+            if (const char* stage = failureStageName(entry.failureStage)) {
+                row << ",\"failure_stage\":\"" << stage << '"';
+            }
+        }
+        row << ",\"diagnostics_incomplete\":" << (incomplete ? "true" : "false");
         break;
     case EntryType::count:
         row << ",\"event\":\"input_counts\",\"duration_ms\":" << entry.duration
@@ -369,7 +388,8 @@ void Diagnostics::shutdown() {
     if (state_->writer.joinable()) state_->writer.join();
 }
 
-void Diagnostics::transition(Phase phase, LockTargets targets, Issue issue) noexcept {
+void Diagnostics::transition(Phase phase, LockTargets targets, Issue issue,
+                             RenderFailureStage failureStage) noexcept {
     try {
         const auto now = GetTickCount64();
         std::lock_guard lock(state_->mutex);
@@ -395,10 +415,14 @@ void Diagnostics::transition(Phase phase, LockTargets targets, Issue issue) noex
             if (phase == Phase::draining) active->unlocking = now;
             if (phase == Phase::ready) {
                 active->end = now;
-                state_->enqueue({active, EntryType::end, now, phase, issue});
+                Entry entry{active, EntryType::end, now, phase, issue};
+                entry.failureStage = failureStage;
+                state_->enqueue(std::move(entry));
                 state_->finished = std::move(active);
             } else {
-                state_->enqueue({active, EntryType::phase, now, phase, issue});
+                Entry entry{active, EntryType::phase, now, phase, issue};
+                entry.failureStage = failureStage;
+                state_->enqueue(std::move(entry));
             }
         }
     } catch (...) {

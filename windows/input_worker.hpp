@@ -54,7 +54,8 @@ public:
     void stopRecordingShortcut();
     void resetShortcutToDefault();
     void cancel(Issue issue = Issue::none, std::uint32_t closeToken = 0);
-    void cancelSession(std::uint32_t sessionId, Issue issue);
+    void cancelSession(std::uint32_t sessionId, Issue issue,
+                       RenderFailureStage stage = RenderFailureStage::none);
     void confirmHudRendered(std::uint32_t sessionId, std::uint32_t verifySeq);
     [[nodiscard]] InputSnapshot snapshot() const;
 
@@ -125,6 +126,7 @@ private:
     Shortcut sessionShortcut_ = Shortcut::defaultLock();
     HMONITOR sessionMonitor_ = nullptr;
     Issue issue_ = Issue::none;
+    RenderFailureStage renderFailureStage_ = RenderFailureStage::none;
     int activeHotkeyId_ = 1;
     bool startRegistered_ = false;
     bool startConflict_ = false;

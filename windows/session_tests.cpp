@@ -1711,6 +1711,683 @@ void testWindowPlacementAndVirtualDesktopHelpers() {
            "Visible cloaked window must retire backdrop");
 }
 
+void testVirtualDesktopRevealVeilAndCancelPayload() {
+    constexpr GUID kDesktop1{
+        0x11111111UL,
+        0x2222,
+        0x3333,
+        {0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB}
+    };
+    constexpr GUID kDesktop2{
+        0xAABBCCDDUL,
+        0xEEFF,
+        0x0123,
+        {0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF, 0x10, 0x20}
+    };
+    constexpr DWORD kOneMs = 1u;
+
+    // 1. classifyVirtualDesktopQuery
+    static_assert(classifyVirtualDesktopQuery(S_OK, TRUE) == VirtualDesktopPresence::onCurrent);
+    static_assert(classifyVirtualDesktopQuery(S_OK, FALSE) == VirtualDesktopPresence::onOtherDesktop);
+    static_assert(classifyVirtualDesktopQuery(TYPE_E_ELEMENTNOTFOUND, FALSE) == VirtualDesktopPresence::notTrackedByShell);
+    static_assert(classifyVirtualDesktopQuery(E_FAIL, FALSE) == VirtualDesktopPresence::comError);
+    static_assert(classifyVirtualDesktopQuery(RPC_E_DISCONNECTED, TRUE) == VirtualDesktopPresence::comError);
+
+    expect(classifyVirtualDesktopQuery(S_OK, TRUE) == VirtualDesktopPresence::onCurrent,
+           "S_OK + TRUE must classify as onCurrent");
+    expect(classifyVirtualDesktopQuery(S_OK, FALSE) == VirtualDesktopPresence::onOtherDesktop,
+           "S_OK + FALSE must classify as onOtherDesktop");
+    expect(classifyVirtualDesktopQuery(TYPE_E_ELEMENTNOTFOUND, FALSE) == VirtualDesktopPresence::notTrackedByShell,
+           "TYPE_E_ELEMENTNOTFOUND + FALSE must classify as notTrackedByShell");
+    expect(classifyVirtualDesktopQuery(TYPE_E_ELEMENTNOTFOUND, TRUE) == VirtualDesktopPresence::notTrackedByShell,
+           "TYPE_E_ELEMENTNOTFOUND must take precedence over BOOL output");
+    expect(classifyVirtualDesktopQuery(E_FAIL, FALSE) == VirtualDesktopPresence::comError
+           && classifyVirtualDesktopQuery(RPC_E_DISCONNECTED, FALSE) == VirtualDesktopPresence::comError
+           && classifyVirtualDesktopQuery(RPC_E_DISCONNECTED, TRUE) == VirtualDesktopPresence::comError,
+           "Unexpected COM HRESULT must classify as comError");
+
+    // 2. isMainWindowActiveOnDesktop & isToolWindowActiveOnDesktop
+    static_assert(isMainWindowActiveOnDesktop(true, false, false, VirtualDesktopPresence::onCurrent));
+    static_assert(!isMainWindowActiveOnDesktop(true, false, false, VirtualDesktopPresence::notTrackedByShell));
+    static_assert(!isMainWindowActiveOnDesktop(true, false, false, VirtualDesktopPresence::onOtherDesktop));
+    static_assert(!isMainWindowActiveOnDesktop(true, false, false, VirtualDesktopPresence::comError));
+    static_assert(!isMainWindowActiveOnDesktop(true, false, true, VirtualDesktopPresence::onCurrent));
+    static_assert(!isMainWindowActiveOnDesktop(true, true, false, VirtualDesktopPresence::onCurrent));
+    static_assert(!isMainWindowActiveOnDesktop(false, false, false, VirtualDesktopPresence::onCurrent));
+
+    expect(isMainWindowActiveOnDesktop(true, false, false, VirtualDesktopPresence::onCurrent),
+           "Visible uncloaked non-iconic onCurrent main window must be active");
+    for (const auto badPresence : {VirtualDesktopPresence::notTrackedByShell,
+                                   VirtualDesktopPresence::onOtherDesktop,
+                                   VirtualDesktopPresence::comError}) {
+        expect(!isMainWindowActiveOnDesktop(true, false, false, badPresence),
+               "Main window must reject non-onCurrent virtual desktop presence");
+    }
+    expect(!isMainWindowActiveOnDesktop(false, false, false, VirtualDesktopPresence::onCurrent)
+           && !isMainWindowActiveOnDesktop(true, true, false, VirtualDesktopPresence::onCurrent)
+           && !isMainWindowActiveOnDesktop(true, false, true, VirtualDesktopPresence::onCurrent),
+           "Main window must reject hidden, iconic, or cloaked state");
+
+    for (const auto acceptedToolPresence : {VirtualDesktopPresence::onCurrent,
+                                            VirtualDesktopPresence::notTrackedByShell}) {
+        expect(isToolWindowActiveOnDesktop(true, false, false, true, true, true, true, acceptedToolPresence),
+               "Tool window with all preconditions satisfied must be active on current/untracked presence");
+        expect(!isToolWindowActiveOnDesktop(false, false, false, true, true, true, true, acceptedToolPresence),
+               "Tool window must reject !visible");
+        expect(!isToolWindowActiveOnDesktop(true, true, false, true, true, true, true, acceptedToolPresence),
+               "Tool window must reject iconic");
+        expect(!isToolWindowActiveOnDesktop(true, false, true, true, true, true, true, acceptedToolPresence),
+               "Tool window must reject cloaked");
+        expect(!isToolWindowActiveOnDesktop(true, false, false, false, true, true, true, acceptedToolPresence),
+               "Tool window must reject !isToolWindow");
+        expect(!isToolWindowActiveOnDesktop(true, false, false, true, false, true, true, acceptedToolPresence),
+               "Tool window must reject !hudActiveOnDesktop");
+        expect(!isToolWindowActiveOnDesktop(true, false, false, true, true, false, true, acceptedToolPresence),
+               "Tool window must reject !topmost");
+        expect(!isToolWindowActiveOnDesktop(true, false, false, true, true, true, false, acceptedToolPresence),
+               "Tool window must reject !directlyBelowHud");
+    }
+    expect(!isToolWindowActiveOnDesktop(true, false, false, true, true, true, true,
+                                        VirtualDesktopPresence::onOtherDesktop),
+           "Tool window must reject onOtherDesktop");
+    expect(!isToolWindowActiveOnDesktop(true, false, false, true, true, true, true,
+                                        VirtualDesktopPresence::comError),
+           "Tool window must reject comError");
+
+    // 3. evaluateRevealStep deterministic scenarios
+    // 3a. Fast path -> complete
+    {
+        RevealObservation obs{};
+        obs.visible = true;
+        obs.iconic = false;
+        obs.cloaked = false;
+        obs.isTopmost = true;
+        obs.presence = VirtualDesktopPresence::onCurrent;
+        obs.elapsedMs = 0u;
+
+        RevealProgress prog{};
+        prog.requireTopmost = true;
+        expect(evaluateRevealStep(obs, prog) == RevealStepAction::complete,
+               "Visible uncloaked onCurrent topmost window must complete immediately");
+        prog.requireTopmost = false;
+        obs.isTopmost = false;
+        expect(evaluateRevealStep(obs, prog) == RevealStepAction::complete,
+               "Visible uncloaked onCurrent non-topmost window without requireTopmost must complete");
+    }
+
+    // 3b. Deadline checked FIRST even if window is already ready or only needs promoteTopmost
+    {
+        RevealObservation obs{};
+        obs.visible = true;
+        obs.iconic = false;
+        obs.cloaked = false;
+        obs.isTopmost = true;
+        obs.presence = VirtualDesktopPresence::onCurrent;
+        obs.elapsedMs = kVirtualDesktopRevealDeadlineMs;
+
+        RevealProgress prog{};
+        prog.requireTopmost = true;
+        expect(evaluateRevealStep(obs, prog) == RevealStepAction::failDeadline,
+               "Deadline must take priority over fast-path complete");
+
+        obs.isTopmost = false;
+        expect(evaluateRevealStep(obs, prog) == RevealStepAction::failDeadline,
+               "Deadline must take priority over promoteTopmost");
+
+        obs.elapsedMs = kVirtualDesktopRevealDeadlineMs + kOneMs;
+        obs.isTopmost = true;
+        expect(evaluateRevealStep(obs, prog) == RevealStepAction::failDeadline,
+               "Past-deadline observation must failDeadline");
+    }
+
+    // 3c. Delayed uncloak (onCurrent && cloaked, no move in flight) waits without migrating, then completes
+    {
+        constexpr DWORD kDelayedUncloakSampleMs[] = {
+            0u, 100u, 200u, 400u, kVirtualDesktopRevealDeadlineMs - kOneMs
+        };
+        RevealObservation obs{};
+        obs.visible = true;
+        obs.iconic = false;
+        obs.cloaked = true;
+        obs.isTopmost = true;
+        obs.presence = VirtualDesktopPresence::onCurrent;
+
+        RevealProgress prog{};
+        prog.requireTopmost = true;
+        prog.hasMoveTargetGuid = false;
+
+        for (const DWORD sampleMs : kDelayedUncloakSampleMs) {
+            obs.elapsedMs = sampleMs;
+            expect(evaluateRevealStep(obs, prog) == RevealStepAction::wait,
+                   "Delayed uncloak on current desktop must wait and never issue migrateRegistry");
+        }
+        obs.cloaked = false;
+        obs.elapsedMs = kVirtualDesktopRevealDeadlineMs - kOneMs;
+        expect(evaluateRevealStep(obs, prog) == RevealStepAction::complete,
+               "Uncloaking before deadline must complete cleanly");
+    }
+
+    // 3d. Topmost bootstrap: notTrackedByShell + requireTopmost -> dropTopmostBootstrap at 60ms -> promoteTopmost -> complete
+    {
+        RevealObservation obs{};
+        obs.visible = true;
+        obs.iconic = false;
+        obs.cloaked = false;
+        obs.isTopmost = true;
+        obs.presence = VirtualDesktopPresence::notTrackedByShell;
+
+        RevealProgress prog{};
+        prog.requireTopmost = true;
+        prog.triedNonTopmostBootstrap = false;
+
+        obs.elapsedMs = 0u;
+        expect(evaluateRevealStep(obs, prog) == RevealStepAction::wait,
+               "Topmost bootstrap must wait at 0ms");
+        obs.elapsedMs = kVirtualDesktopTopmostBootstrapAfterMs - kOneMs;
+        expect(evaluateRevealStep(obs, prog) == RevealStepAction::wait,
+               "Topmost bootstrap must wait strictly before kVirtualDesktopTopmostBootstrapAfterMs");
+        obs.elapsedMs = kVirtualDesktopTopmostBootstrapAfterMs;
+        expect(evaluateRevealStep(obs, prog) == RevealStepAction::dropTopmostBootstrap,
+               "Topmost bootstrap must drop topmost at kVirtualDesktopTopmostBootstrapAfterMs");
+
+        prog.triedNonTopmostBootstrap = true;
+        obs.isTopmost = false;
+        obs.elapsedMs = kVirtualDesktopRegistrationFallbackMs - kOneMs;
+        expect(evaluateRevealStep(obs, prog) == RevealStepAction::wait,
+               "After dropping topmost, notTrackedByShell must wait before registration fallback");
+
+        obs.presence = VirtualDesktopPresence::onCurrent;
+        obs.cloaked = false;
+        expect(evaluateRevealStep(obs, prog) == RevealStepAction::promoteTopmost,
+               "Once Shell tracks window onCurrent && !cloaked && !isTopmost, must promoteTopmost");
+
+        obs.isTopmost = true;
+        expect(evaluateRevealStep(obs, prog) == RevealStepAction::complete,
+               "Once re-promoted to topmost onCurrent && !cloaked, must complete");
+    }
+
+    // 3e. Destination-GUID verification after move
+    {
+        RevealObservation obs{};
+        obs.visible = true;
+        obs.iconic = false;
+        obs.cloaked = false;
+        obs.isTopmost = true;
+        obs.presence = VirtualDesktopPresence::onCurrent;
+        obs.elapsedMs = kVirtualDesktopMoveRetryCooldownMs;
+
+        RevealProgress prog{};
+        prog.requireTopmost = true;
+        prog.hasMoveTargetGuid = true;
+        prog.moveTargetGuid = kDesktop2;
+        prog.moveSource = RevealMoveSource::registry;
+
+        obs.hasActualDesktopGuid = false;
+        expect(evaluateRevealStep(obs, prog) == RevealStepAction::wait,
+               "Move in flight without readable actualDesktopGuid must not complete");
+
+        obs.hasActualDesktopGuid = true;
+        obs.actualDesktopGuid = kDesktop1;
+        expect(evaluateRevealStep(obs, prog) == RevealStepAction::wait,
+               "Move in flight still reporting pre-move Desktop1 GUID must wait");
+
+        obs.actualDesktopGuid = kDesktop2;
+        expect(evaluateRevealStep(obs, prog) == RevealStepAction::complete,
+               "Move in flight reporting target Desktop2 GUID while onCurrent && !cloaked must complete");
+
+        obs.isTopmost = false;
+        expect(evaluateRevealStep(obs, prog) == RevealStepAction::promoteTopmost,
+               "Move completed on target GUID without topmost must promoteTopmost");
+    }
+
+    // 3f. Wrong registry GUID bailout -> advanceProbe -> migrateProbe -> complete
+    {
+        RevealObservation obs{};
+        obs.visible = true;
+        obs.iconic = false;
+        obs.cloaked = true;
+        obs.isTopmost = true;
+        obs.presence = VirtualDesktopPresence::onOtherDesktop;
+        obs.hasActualDesktopGuid = true;
+        obs.actualDesktopGuid = kDesktop1;
+        obs.elapsedMs = kVirtualDesktopMoveRetryCooldownMs;
+
+        RevealProgress prog{};
+        prog.requireTopmost = true;
+        prog.hasMoveTargetGuid = true;
+        prog.moveTargetGuid = kDesktop1;
+        prog.moveSource = RevealMoveSource::registry;
+        prog.registryMoveAttempts = 1;
+
+        obs.moveElapsedMs = 0u;
+        expect(evaluateRevealStep(obs, prog) == RevealStepAction::wait,
+               "Registry move must wait at moveElapsedMs == 0");
+        obs.moveElapsedMs = kVirtualDesktopWrongGuidBailoutMs - kOneMs;
+        expect(evaluateRevealStep(obs, prog) == RevealStepAction::wait,
+               "Registry move must wait strictly before kVirtualDesktopWrongGuidBailoutMs");
+        obs.moveElapsedMs = kVirtualDesktopWrongGuidBailoutMs;
+        expect(evaluateRevealStep(obs, prog) == RevealStepAction::advanceProbe,
+               "Confirmed wrong registry GUID at bailout threshold must yield to advanceProbe");
+
+        prog.probeFinished = true;
+        prog.probeSucceeded = true;
+        prog.probeMoveAttempts = 0;
+        expect(evaluateRevealStep(obs, prog) == RevealStepAction::migrateProbe,
+               "Once probe succeeds after wrong registry GUID bailout, must issue migrateProbe");
+
+        prog.moveSource = RevealMoveSource::probe;
+        prog.moveTargetGuid = kDesktop2;
+        prog.probeMoveAttempts = 1;
+        obs.moveElapsedMs = 0u;
+        expect(evaluateRevealStep(obs, prog) == RevealStepAction::wait,
+               "Active probe move settling on old desktop must wait");
+
+        obs.presence = VirtualDesktopPresence::onCurrent;
+        obs.cloaked = false;
+        obs.actualDesktopGuid = kDesktop2;
+        obs.elapsedMs = kVirtualDesktopRegistryMoveCutoffMs;
+        expect(evaluateRevealStep(obs, prog) == RevealStepAction::complete,
+               "Probe move landing uncloaked on Desktop2 must complete");
+    }
+
+    // 3g. Persistent registry TYPE_E_ELEMENTNOTFOUND: cooldown retries + max-retry cap + cutoff -> probe well before deadline
+    {
+        RevealObservation obs{};
+        obs.visible = true;
+        obs.iconic = false;
+        obs.cloaked = false;
+        obs.isTopmost = false;
+        obs.presence = VirtualDesktopPresence::notTrackedByShell;
+        obs.elapsedMs = kVirtualDesktopRegistrationFallbackMs;
+
+        RevealProgress prog{};
+        prog.requireTopmost = true;
+        prog.triedNonTopmostBootstrap = true;
+
+        expect(evaluateRevealStep(obs, prog) == RevealStepAction::migrateRegistry,
+               "First registry move attempt at registration fallback must run immediately");
+
+        for (int attempt = 1; attempt < kVirtualDesktopMaxRegistryMoveRetries; ++attempt) {
+            prog.registryMoveAttempts = attempt;
+            obs.sinceLastMoveAttemptMs = kVirtualDesktopMoveRetryCooldownMs - kOneMs;
+            expect(evaluateRevealStep(obs, prog) == RevealStepAction::wait,
+                   "Registry retry before cooldown must wait");
+            obs.sinceLastMoveAttemptMs = kVirtualDesktopMoveRetryCooldownMs;
+            expect(evaluateRevealStep(obs, prog) == RevealStepAction::migrateRegistry,
+                   "Registry retry at cooldown must issue migrateRegistry");
+        }
+
+        // Retry cap reached well before deadline -> yields to advanceProbe -> migrateProbe
+        prog.registryMoveAttempts = kVirtualDesktopMaxRegistryMoveRetries;
+        obs.sinceLastMoveAttemptMs = kVirtualDesktopMoveRetryCooldownMs;
+        expect(obs.elapsedMs < kVirtualDesktopRevealDeadlineMs,
+               "Retry cap fallback must happen well before reveal deadline");
+        expect(evaluateRevealStep(obs, prog) == RevealStepAction::advanceProbe,
+               "Exhausting kVirtualDesktopMaxRegistryMoveRetries must yield to advanceProbe");
+        prog.probeFinished = true;
+        prog.probeSucceeded = true;
+        expect(evaluateRevealStep(obs, prog) == RevealStepAction::migrateProbe,
+               "Finished successful probe after retry cap must issue migrateProbe");
+
+        // Probe retry cooldown when first probe move failed synchronously (no moveTargetGuid recorded)
+        prog.probeMoveAttempts = 1;
+        obs.sinceLastMoveAttemptMs = kVirtualDesktopMoveRetryCooldownMs - kOneMs;
+        expect(evaluateRevealStep(obs, prog) == RevealStepAction::wait,
+               "Probe retry before cooldown must wait");
+        obs.sinceLastMoveAttemptMs = kVirtualDesktopMoveRetryCooldownMs;
+        expect(evaluateRevealStep(obs, prog) == RevealStepAction::migrateProbe,
+               "Probe retry at cooldown must issue migrateProbe");
+
+        // Time cutoff reached even with remaining registry retries -> yields to advanceProbe -> migrateProbe
+        RevealProgress cutoffProg{};
+        cutoffProg.requireTopmost = true;
+        cutoffProg.triedNonTopmostBootstrap = true;
+        cutoffProg.registryMoveAttempts = 1;
+        obs.elapsedMs = kVirtualDesktopRegistryMoveCutoffMs;
+        obs.sinceLastMoveAttemptMs = kVirtualDesktopMoveRetryCooldownMs;
+        expect(kVirtualDesktopRegistryMoveCutoffMs < kVirtualDesktopRevealDeadlineMs,
+               "Registry cutoff must leave ample budget before reveal deadline");
+        expect(evaluateRevealStep(obs, cutoffProg) == RevealStepAction::advanceProbe,
+               "Reaching kVirtualDesktopRegistryMoveCutoffMs must yield to advanceProbe");
+        cutoffProg.probeFinished = true;
+        cutoffProg.probeSucceeded = true;
+        expect(evaluateRevealStep(obs, cutoffProg) == RevealStepAction::migrateProbe,
+               "Reaching cutoff with finished probe must issue migrateProbe");
+
+        // Stalled in-flight registry move reaching kVirtualDesktopRegistryMoveCutoffMs also yields to probe
+        RevealProgress stalledMoveProg{};
+        stalledMoveProg.requireTopmost = true;
+        stalledMoveProg.hasMoveTargetGuid = true;
+        stalledMoveProg.moveTargetGuid = kDesktop2;
+        stalledMoveProg.moveSource = RevealMoveSource::registry;
+        stalledMoveProg.registryMoveAttempts = 1;
+        RevealObservation stalledObs = obs;
+        stalledObs.presence = VirtualDesktopPresence::onOtherDesktop;
+        stalledObs.hasActualDesktopGuid = false;
+        stalledObs.elapsedMs = kVirtualDesktopRegistryMoveCutoffMs - kOneMs;
+        expect(evaluateRevealStep(stalledObs, stalledMoveProg) == RevealStepAction::wait,
+               "In-flight registry move without confirmed wrong GUID must wait before cutoff");
+        stalledObs.elapsedMs = kVirtualDesktopRegistryMoveCutoffMs;
+        expect(evaluateRevealStep(stalledObs, stalledMoveProg) == RevealStepAction::advanceProbe,
+               "Stalled in-flight registry move at cutoff must yield to advanceProbe");
+
+        // comError must wait before registration fallback without triggering dropTopmostBootstrap
+        RevealObservation comErrObs{};
+        comErrObs.visible = true;
+        comErrObs.isTopmost = true;
+        comErrObs.presence = VirtualDesktopPresence::comError;
+        comErrObs.elapsedMs = kVirtualDesktopTopmostBootstrapAfterMs;
+        RevealProgress comErrProg{};
+        comErrProg.requireTopmost = true;
+        expect(evaluateRevealStep(comErrObs, comErrProg) == RevealStepAction::wait,
+               "comError must not trigger dropTopmostBootstrap before registration fallback");
+        comErrObs.elapsedMs = kVirtualDesktopRegistrationFallbackMs;
+        expect(evaluateRevealStep(comErrObs, comErrProg) == RevealStepAction::migrateRegistry,
+               "Persistent comError at registration fallback must attempt migrateRegistry");
+
+        // Failed probe yields cleanly to wait until deadline (no migrateProbe loop)
+        RevealProgress failedProbeProg{};
+        failedProbeProg.registryMoveExhausted = true;
+        failedProbeProg.probeFinished = true;
+        failedProbeProg.probeSucceeded = false;
+        RevealObservation otherDesktopObs = comErrObs;
+        otherDesktopObs.presence = VirtualDesktopPresence::onOtherDesktop;
+        expect(evaluateRevealStep(otherDesktopObs, failedProbeProg) == RevealStepAction::wait,
+               "Exhausted registry + failed probe must wait instead of issuing migrateProbe");
+    }
+
+    // 4. evaluateVeilSettleStep deterministic scenarios
+    const auto makeReadyVeilObs = []() {
+        VeilObservation obs{};
+        obs.hudVisibleOnActiveDesktop = true;
+        obs.hudTopmost = true;
+        obs.hasHudDesktopGuid = true;
+        obs.visible = true;
+        obs.iconic = false;
+        obs.cloaked = false;
+        obs.isToolWindow = true;
+        obs.topmost = true;
+        obs.directlyBelowHud = true;
+        obs.presence = VirtualDesktopPresence::onCurrent;
+        obs.elapsedMs = 0u;
+        return obs;
+    };
+
+    // 4a. Fast settled for both onCurrent and notTrackedByShell
+    {
+        VeilObservation obs = makeReadyVeilObs();
+        VeilProgress prog{};
+        expect(evaluateVeilSettleStep(obs, prog) == VeilSettleAction::settled,
+               "Ready veil onCurrent must settle immediately");
+        obs.presence = VirtualDesktopPresence::notTrackedByShell;
+        expect(evaluateVeilSettleStep(obs, prog) == VeilSettleAction::settled,
+               "Ready toolwindow veil notTrackedByShell must settle immediately");
+    }
+
+    // 4b. failHudLost takes top priority (even at 0ms when ready or past deadline)
+    {
+        VeilProgress prog{};
+        VeilObservation obs = makeReadyVeilObs();
+        obs.hudVisibleOnActiveDesktop = false;
+        expect(evaluateVeilSettleStep(obs, prog) == VeilSettleAction::failHudLost,
+               "!hudVisibleOnActiveDesktop must immediately failHudLost");
+        obs.elapsedMs = kVeilSettleDeadlineMs;
+        expect(evaluateVeilSettleStep(obs, prog) == VeilSettleAction::failHudLost,
+               "failHudLost must outrank failDeadline when HUD is not visible");
+
+        obs = makeReadyVeilObs();
+        obs.hudTopmost = false;
+        expect(evaluateVeilSettleStep(obs, prog) == VeilSettleAction::failHudLost,
+               "!hudTopmost must immediately failHudLost");
+        obs.elapsedMs = kVeilSettleDeadlineMs;
+        expect(evaluateVeilSettleStep(obs, prog) == VeilSettleAction::failHudLost,
+               "failHudLost must outrank failDeadline when HUD loses topmost");
+    }
+
+    // 4c. failDeadline at kVeilSettleDeadlineMs even if veil looks ready
+    {
+        VeilObservation obs = makeReadyVeilObs();
+        obs.elapsedMs = kVeilSettleDeadlineMs;
+        VeilProgress prog{};
+        expect(evaluateVeilSettleStep(obs, prog) == VeilSettleAction::failDeadline,
+               "Veil settle deadline must failDeadline even when veil looks ready");
+        obs.elapsedMs = kVeilSettleDeadlineMs + kOneMs;
+        expect(evaluateVeilSettleStep(obs, prog) == VeilSettleAction::failDeadline,
+               "Past-deadline veil observation must failDeadline");
+    }
+
+    // 4d. Delayed veil uncloak after recoverMove (does not destroy/recreate prematurely)
+    {
+        VeilObservation obs = makeReadyVeilObs();
+        obs.cloaked = true;
+        obs.presence = VirtualDesktopPresence::onOtherDesktop;
+        obs.hasHudDesktopGuid = true;
+        obs.elapsedMs = 0u;
+
+        VeilProgress prog{};
+        expect(evaluateVeilSettleStep(obs, prog) == VeilSettleAction::recoverMove,
+               "Off-desktop veil with HUD desktop GUID must attempt recoverMove");
+
+        prog.attemptedMove = true;
+        prog.hasMoveTargetGuid = true;
+        prog.moveTargetGuid = kDesktop2;
+
+        // While settling before kVeilMoveFallbackAfterMs, both onOtherDesktop and cloaked onCurrent must wait
+        obs.elapsedMs = kVeilInitialSettleMs;
+        obs.moveElapsedMs = kVeilMoveFallbackAfterMs - kOneMs;
+        expect(evaluateVeilSettleStep(obs, prog) == VeilSettleAction::wait,
+               "Veil move still settling before kVeilMoveFallbackAfterMs must wait");
+
+        obs.presence = VirtualDesktopPresence::onCurrent;
+        obs.cloaked = true;
+        obs.moveElapsedMs = kVeilMoveFallbackAfterMs - kOneMs;
+        expect(evaluateVeilSettleStep(obs, prog) == VeilSettleAction::wait,
+               "Cloaked veil on target desktop during move settle must wait without recreating");
+
+        // Uncloaked but stale pre-move actualDesktopGuid still waits
+        obs.cloaked = false;
+        obs.hasActualDesktopGuid = true;
+        obs.actualDesktopGuid = kDesktop1;
+        expect(evaluateVeilSettleStep(obs, prog) == VeilSettleAction::wait,
+               "Veil still reporting stale pre-move Desktop1 GUID must not settle prematurely");
+
+        // Target GUID reached and uncloaked -> settled
+        obs.actualDesktopGuid = kDesktop2;
+        expect(evaluateVeilSettleStep(obs, prog) == VeilSettleAction::settled,
+               "Veil uncloaked on target Desktop2 GUID must settle");
+
+        // Toolwindow veil without readable actualDesktopGuid after move also settles once uncloaked & active
+        obs.hasActualDesktopGuid = false;
+        obs.presence = VirtualDesktopPresence::notTrackedByShell;
+        expect(evaluateVeilSettleStep(obs, prog) == VeilSettleAction::settled,
+               "Active uncloaked toolwindow veil without GetWindowDesktopId must settle");
+    }
+
+    // 4e. Move failure or lingering onOtherDesktop past kVeilMoveFallbackAfterMs -> single recoverRecreate -> wait -> settled
+    {
+        // Case 1: synchronous moveCallFailed -> immediate recoverRecreate
+        VeilObservation obs = makeReadyVeilObs();
+        obs.cloaked = true;
+        obs.presence = VirtualDesktopPresence::onOtherDesktop;
+        obs.elapsedMs = kVeilInitialSettleMs;
+        obs.moveElapsedMs = 0u;
+
+        VeilProgress prog{};
+        prog.attemptedMove = true;
+        prog.moveCallFailed = true;
+        expect(evaluateVeilSettleStep(obs, prog) == VeilSettleAction::recoverRecreate,
+               "Failed MoveWindowToDesktop call on veil must trigger recoverRecreate");
+
+        // Case 2: lingering onOtherDesktop past kVeilMoveFallbackAfterMs -> recoverRecreate
+        prog.moveCallFailed = false;
+        obs.moveElapsedMs = kVeilMoveFallbackAfterMs;
+        expect(evaluateVeilSettleStep(obs, prog) == VeilSettleAction::recoverRecreate,
+               "Veil lingering onOtherDesktop at kVeilMoveFallbackAfterMs must trigger recoverRecreate");
+
+        // After single recreate, must wait while replacement settles (never recreate a second time)
+        prog.recreated = true;
+        prog.hasMoveTargetGuid = false;
+        obs.presence = VirtualDesktopPresence::notTrackedByShell;
+        obs.cloaked = true;
+        obs.elapsedMs = kVeilSettleDeadlineMs - kOneMs;
+        expect(evaluateVeilSettleStep(obs, prog) == VeilSettleAction::wait,
+               "Recreated veil still cloaked before deadline must wait without recreating again");
+
+        obs.cloaked = false;
+        expect(evaluateVeilSettleStep(obs, prog) == VeilSettleAction::settled,
+               "Recreated veil uncloaking before deadline must settle");
+
+        // Case 3: Initial cloaked untracked veil waits before kVeilInitialSettleMs then recreates
+        VeilObservation initObs = makeReadyVeilObs();
+        initObs.cloaked = true;
+        initObs.presence = VirtualDesktopPresence::notTrackedByShell;
+        initObs.elapsedMs = kVeilInitialSettleMs - kOneMs;
+        VeilProgress freshProg{};
+        expect(evaluateVeilSettleStep(initObs, freshProg) == VeilSettleAction::wait,
+               "Initial cloaked veil must wait before kVeilInitialSettleMs");
+        initObs.elapsedMs = kVeilInitialSettleMs;
+        expect(evaluateVeilSettleStep(initObs, freshProg) == VeilSettleAction::recoverRecreate,
+               "Initial cloaked veil still not active at kVeilInitialSettleMs must recoverRecreate");
+
+        // Case 4: Off-desktop veil without HUD desktop GUID skips recoverMove and recreates after initial settle
+        VeilObservation noGuidObs = makeReadyVeilObs();
+        noGuidObs.cloaked = true;
+        noGuidObs.presence = VirtualDesktopPresence::onOtherDesktop;
+        noGuidObs.hasHudDesktopGuid = false;
+        noGuidObs.elapsedMs = kVeilInitialSettleMs - kOneMs;
+        expect(evaluateVeilSettleStep(noGuidObs, freshProg) == VeilSettleAction::wait,
+               "Off-desktop veil without HUD GUID must wait before kVeilInitialSettleMs");
+        noGuidObs.elapsedMs = kVeilInitialSettleMs;
+        expect(evaluateVeilSettleStep(noGuidObs, freshProg) == VeilSettleAction::recoverRecreate,
+               "Off-desktop veil without HUD GUID at kVeilInitialSettleMs must recoverRecreate");
+    }
+
+    // 5. StashedHudVerify & RenderFailureStage cancel payload
+    {
+        constexpr std::uint32_t kSessionA = 7u;
+        constexpr std::uint32_t kSessionB = 8u;
+        constexpr std::uint32_t kCloseToken1 = 2u;
+        constexpr std::uint32_t kCloseToken2 = 3u;
+        constexpr std::uint32_t kVerifySeqOld = 9u;
+        constexpr std::uint32_t kVerifySeqInitial = 11u;
+        constexpr std::uint32_t kVerifySeqNewer = 15u;
+        constexpr std::uint32_t kSentinelOut = 999u;
+
+        StashedHudVerify stashed{};
+        std::uint32_t consumedSeq = kSentinelOut;
+        expect(!stashed.active && !stashed.matches(kSessionA, kCloseToken1)
+               && !stashed.consume(kSessionA, kCloseToken1, consumedSeq)
+               && consumedSeq == kSentinelOut,
+               "Default StashedHudVerify must be inactive and not mutate outVerifySeq");
+
+        // Zero sessionId or zero verifySeq must be ignored
+        stashed.stash(0u, kVerifySeqInitial, kCloseToken1);
+        expect(!stashed.active, "stash with zero sessionId must be ignored");
+        stashed.stash(kSessionA, 0u, kCloseToken1);
+        expect(!stashed.active, "stash with zero verifySeq must be ignored");
+
+        // Stash and preserve across same-session reveal replacement
+        stashed.stash(kSessionA, kVerifySeqInitial, kCloseToken1);
+        expect(stashed.active && stashed.matches(kSessionA, kCloseToken1)
+               && stashed.verifySeq == kVerifySeqInitial,
+               "Valid stash must activate and match session/closeToken");
+        stashed.prune(Phase::preparing, kSessionA, kCloseToken1);
+        expect(stashed.active && stashed.verifySeq == kVerifySeqInitial,
+               "Same-session preparing prune must preserve stashed verifySeq");
+
+        // Older/lower verifySeq for same session+closeToken must NOT overwrite newer verifySeq
+        stashed.stash(kSessionA, kVerifySeqOld, kCloseToken1);
+        expect(stashed.active && stashed.verifySeq == kVerifySeqInitial,
+               "Lower verifySeq for same session/closeToken must not regress stashed verifySeq");
+
+        // Newer/higher verifySeq must update stashed verifySeq
+        stashed.stash(kSessionA, kVerifySeqNewer, kCloseToken1);
+        expect(stashed.active && stashed.verifySeq == kVerifySeqNewer,
+               "Higher verifySeq for same session/closeToken must update stashed verifySeq");
+
+        // Mismatched consume must fail without clearing stash
+        consumedSeq = kSentinelOut;
+        expect(!stashed.consume(kSessionB, kCloseToken1, consumedSeq)
+               && !stashed.consume(kSessionA, kCloseToken2, consumedSeq)
+               && consumedSeq == kSentinelOut && stashed.active,
+               "Mismatched consume must not clear stash or modify output");
+
+        // Matching consume succeeds exactly once
+        expect(stashed.consume(kSessionA, kCloseToken1, consumedSeq) && consumedSeq == kVerifySeqNewer,
+               "Matching consume must return stashed verifySeq");
+        expect(!stashed.active && !stashed.matches(kSessionA, kCloseToken1),
+               "Consume must clear stashed state");
+        consumedSeq = kSentinelOut;
+        expect(!stashed.consume(kSessionA, kCloseToken1, consumedSeq) && consumedSeq == kSentinelOut,
+               "Second consume must fail (consume exactly once)");
+
+        // Prune on phase != preparing, sessionId change, or closeTokenSeq change
+        for (const Phase nonPreparing : {Phase::ready, Phase::locked, Phase::draining}) {
+            stashed.stash(kSessionA, kVerifySeqInitial, kCloseToken1);
+            stashed.prune(nonPreparing, kSessionA, kCloseToken1);
+            expect(!stashed.active, "Prune when phase != preparing must clear stash");
+        }
+        stashed.stash(kSessionA, kVerifySeqInitial, kCloseToken1);
+        stashed.prune(Phase::preparing, kSessionB, kCloseToken1);
+        expect(!stashed.active, "Prune on sessionId change must clear stash");
+
+        stashed.stash(kSessionA, kVerifySeqInitial, kCloseToken1);
+        stashed.prune(Phase::preparing, kSessionA, kCloseToken2);
+        expect(!stashed.active, "Prune on closeTokenSeq change must clear stash");
+    }
+
+    // packSessionCancelPayload / unpackSessionCancelIssue / unpackSessionCancelStage exhaustive roundtrip
+    {
+        static_assert(unpackSessionCancelIssue(packSessionCancelPayload(Issue::renderFailed,
+                                                                        RenderFailureStage::veilPlacement))
+                      == Issue::renderFailed);
+        static_assert(unpackSessionCancelStage(packSessionCancelPayload(Issue::renderFailed,
+                                                                        RenderFailureStage::veilPlacement))
+                      == RenderFailureStage::veilPlacement);
+        static_assert(unpackSessionCancelStage(packSessionCancelPayload(Issue::cancelled))
+                      == RenderFailureStage::none);
+
+        constexpr Issue kAllIssues[] = {
+            Issue::none,
+            Issue::releaseInput,
+            Issue::shortcutUnavailable,
+            Issue::desktopUnavailable,
+            Issue::keyboardHook,
+            Issue::mouseHook,
+            Issue::cursor,
+            Issue::sessionChanged,
+            Issue::powerChanged,
+            Issue::displayChanged,
+            Issue::timedOut,
+            Issue::shortcutUnlock,
+            Issue::cancelled,
+            Issue::applicationExit,
+            Issue::renderFailed
+        };
+        constexpr RenderFailureStage kAllStages[] = {
+            RenderFailureStage::none,
+            RenderFailureStage::hudDesktopPlacement,
+            RenderFailureStage::veilPlacement,
+            RenderFailureStage::frameRetirement,
+            RenderFailureStage::frameRender,
+            RenderFailureStage::hudVerify,
+            RenderFailureStage::prepareTimeout
+        };
+        for (const Issue issue : kAllIssues) {
+            const std::uintptr_t defaultPacked = packSessionCancelPayload(issue);
+            expect(unpackSessionCancelIssue(defaultPacked) == issue
+                   && unpackSessionCancelStage(defaultPacked) == RenderFailureStage::none,
+                   "Default packSessionCancelPayload must roundtrip issue with RenderFailureStage::none");
+            for (const RenderFailureStage stage : kAllStages) {
+                const std::uintptr_t packed = packSessionCancelPayload(issue, stage);
+                expect(unpackSessionCancelIssue(packed) == issue
+                       && unpackSessionCancelStage(packed) == stage,
+                       "packSessionCancelPayload roundtrip mismatch across Issue x RenderFailureStage");
+            }
+        }
+    }
+}
+
 void testProductionTextFitAndHighContrast() {
     IDWriteFactory* rawFactory = nullptr;
     expect(SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
@@ -2022,8 +2699,9 @@ int main() {
         testRenderedShaderCtaContrast();
         testRenderedShaderOrbAndFrostedBlur();
         testWindowPlacementAndVirtualDesktopHelpers();
+        testVirtualDesktopRevealVeilAndCancelPayload();
         testProductionTextFitAndHighContrast();
-        std::cout << "All KeyboardClean unit checks passed (session, settings, close-gate, autostart, layout, contrast, rendered-shader, frosted-orb, placement, text-fit-hc)\n";
+        std::cout << "All KeyboardClean unit checks passed (session, settings, close-gate, autostart, layout, contrast, rendered-shader, frosted-orb, placement, reveal-veil-cancel, text-fit-hc)\n";
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';
         return 1;

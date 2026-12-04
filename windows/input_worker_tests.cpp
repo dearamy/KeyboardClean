@@ -534,6 +534,32 @@ void testShouldAcceptSessionCancel() {
             }
         }
     }
+
+    // Verify cancel payload packing/unpacking for renderFailed stages used across worker/UI boundaries.
+    constexpr std::uintptr_t kVeilPlacementPayload =
+        packSessionCancelPayload(Issue::renderFailed, RenderFailureStage::veilPlacement);
+    constexpr std::uintptr_t kPrepareTimeoutPayload =
+        packSessionCancelPayload(Issue::renderFailed, RenderFailureStage::prepareTimeout);
+    static_assert(unpackSessionCancelIssue(kVeilPlacementPayload) == Issue::renderFailed);
+    static_assert(unpackSessionCancelStage(kVeilPlacementPayload) == RenderFailureStage::veilPlacement);
+    static_assert(unpackSessionCancelIssue(kPrepareTimeoutPayload) == Issue::renderFailed);
+    static_assert(unpackSessionCancelStage(kPrepareTimeoutPayload) == RenderFailureStage::prepareTimeout);
+
+    constexpr RenderFailureStage kRenderStages[] = {
+        RenderFailureStage::none,
+        RenderFailureStage::hudDesktopPlacement,
+        RenderFailureStage::veilPlacement,
+        RenderFailureStage::frameRetirement,
+        RenderFailureStage::frameRender,
+        RenderFailureStage::hudVerify,
+        RenderFailureStage::prepareTimeout
+    };
+    for (const RenderFailureStage stage : kRenderStages) {
+        const std::uintptr_t payload = packSessionCancelPayload(Issue::renderFailed, stage);
+        expect(unpackSessionCancelIssue(payload) == Issue::renderFailed
+               && unpackSessionCancelStage(payload) == stage,
+               "packSessionCancelPayload(Issue::renderFailed, stage) roundtrip mismatch");
+    }
 }
 
 void testCustomTestLockDurationOverride() {

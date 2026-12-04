@@ -1,6 +1,7 @@
 #pragma once
 #include "glass_theme.hpp"
 #include <windows.h>
+#include <winerror.h>
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -16,7 +17,17 @@ inline constexpr int kVirtualDesktopProbeExtentPx = 1;
 inline constexpr int kVirtualDesktopProbeFirstPassAttempts = 2;
 inline constexpr int kVirtualDesktopProbeFallbackAttempts = 8;
 inline constexpr DWORD kVirtualDesktopProbePollDelayMs = 5;
-inline constexpr DWORD kVirtualDesktopUncloakRetryDelayMs = 5;
+inline constexpr DWORD kVirtualDesktopRevealPollIntervalMs = 15;
+inline constexpr DWORD kVirtualDesktopRevealDeadlineMs = 700;
+inline constexpr DWORD kVirtualDesktopTopmostBootstrapAfterMs = 60;
+inline constexpr DWORD kVirtualDesktopRegistrationFallbackMs = 180;
+inline constexpr DWORD kVirtualDesktopRegistryMoveCutoffMs = 360;
+inline constexpr DWORD kVirtualDesktopWrongGuidBailoutMs = 45;
+inline constexpr DWORD kVirtualDesktopMoveRetryCooldownMs = 30;
+inline constexpr int kVirtualDesktopMaxRegistryMoveRetries = 4;
+inline constexpr DWORD kVeilSettleDeadlineMs = 300;
+inline constexpr DWORD kVeilInitialSettleMs = 45;
+inline constexpr DWORD kVeilMoveFallbackAfterMs = 120;
 
 inline constexpr std::size_t kBareGuidLength = 36;
 inline constexpr std::size_t kBracedGuidLength = 38;
@@ -172,6 +183,225 @@ template<typename UInt>
         return true;
     }
     return false;
+}
+
+enum class VirtualDesktopPresence { onCurrent, onOtherDesktop, notTrackedByShell, comError };
+
+[[nodiscard]] constexpr VirtualDesktopPresence classifyVirtualDesktopQuery(HRESULT hr, BOOL onCurrent) noexcept {
+    if (SUCCEEDED(hr)) {
+        return (onCurrent != FALSE) ? VirtualDesktopPresence::onCurrent : VirtualDesktopPresence::onOtherDesktop;
+    }
+    if (hr == TYPE_E_ELEMENTNOTFOUND) {
+        return VirtualDesktopPresence::notTrackedByShell;
+    }
+    return VirtualDesktopPresence::comError;
+}
+
+[[nodiscard]] constexpr bool isMainWindowActiveOnDesktop(
+    bool visible, bool iconic, bool cloaked, VirtualDesktopPresence presence) noexcept {
+    return visible && !iconic && !cloaked && presence == VirtualDesktopPresence::onCurrent;
+}
+
+[[nodiscard]] constexpr bool isToolWindowActiveOnDesktop(
+    bool visible, bool iconic, bool cloaked, bool isToolWindow, bool hudActiveOnDesktop,
+    bool topmost, bool directlyBelowHud, VirtualDesktopPresence presence) noexcept {
+    return visible && !iconic && !cloaked && isToolWindow && hudActiveOnDesktop && topmost && directlyBelowHud
+        && (presence == VirtualDesktopPresence::onCurrent || presence == VirtualDesktopPresence::notTrackedByShell);
+}
+
+enum class RevealMoveSource { none, registry, probe };
+enum class RevealStepAction {
+    failDeadline,
+    complete,
+    promoteTopmost,
+    dropTopmostBootstrap,
+    migrateRegistry,
+    advanceProbe,
+    migrateProbe,
+    wait
+};
+
+struct RevealObservation {
+    bool visible = false;
+    bool iconic = false;
+    bool cloaked = false;
+    bool isTopmost = false;
+    VirtualDesktopPresence presence = VirtualDesktopPresence::notTrackedByShell;
+    bool hasActualDesktopGuid = false;
+    GUID actualDesktopGuid{};
+    DWORD elapsedMs = 0;
+    DWORD moveElapsedMs = 0;
+    DWORD sinceLastMoveAttemptMs = 0;
+};
+
+struct RevealProgress {
+    bool requireTopmost = false;
+    bool triedNonTopmostBootstrap = false;
+    bool registryMoveExhausted = false;
+    int registryMoveAttempts = 0;
+    bool probeFinished = false;
+    bool probeSucceeded = false;
+    bool probeMoveExhausted = false;
+    int probeMoveAttempts = 0;
+    bool hasMoveTargetGuid = false;
+    GUID moveTargetGuid{};
+    RevealMoveSource moveSource = RevealMoveSource::none;
+};
+
+[[nodiscard]] constexpr RevealStepAction evaluateRevealStep(
+    const RevealObservation& obs, const RevealProgress& prog) noexcept {
+    if (obs.elapsedMs >= kVirtualDesktopRevealDeadlineMs) {
+        return RevealStepAction::failDeadline;
+    }
+
+    const bool mainActive = isMainWindowActiveOnDesktop(obs.visible, obs.iconic, obs.cloaked, obs.presence);
+    const bool destGuidSatisfied = !prog.hasMoveTargetGuid
+        || (obs.hasActualDesktopGuid && guidsEqual(obs.actualDesktopGuid, prog.moveTargetGuid));
+    if (mainActive && destGuidSatisfied) {
+        return (prog.requireTopmost && !obs.isTopmost)
+            ? RevealStepAction::promoteTopmost
+            : RevealStepAction::complete;
+    }
+
+    if (obs.presence == VirtualDesktopPresence::onCurrent && obs.cloaked && !prog.hasMoveTargetGuid) {
+        return RevealStepAction::wait;
+    }
+
+    const auto probeOrMoveFallback = [&]() noexcept -> RevealStepAction {
+        if (!prog.probeFinished) {
+            return RevealStepAction::advanceProbe;
+        }
+        if (prog.probeSucceeded && !prog.probeMoveExhausted) {
+            return (prog.probeMoveAttempts == 0 || obs.sinceLastMoveAttemptMs >= kVirtualDesktopMoveRetryCooldownMs)
+                ? RevealStepAction::migrateProbe
+                : RevealStepAction::wait;
+        }
+        return RevealStepAction::wait;
+    };
+
+    if (prog.hasMoveTargetGuid) {
+        if (prog.moveSource == RevealMoveSource::registry) {
+            const bool wrongGuidConfirmed = (obs.presence == VirtualDesktopPresence::onOtherDesktop
+                && obs.hasActualDesktopGuid
+                && guidsEqual(obs.actualDesktopGuid, prog.moveTargetGuid)
+                && obs.moveElapsedMs >= kVirtualDesktopWrongGuidBailoutMs);
+            if (wrongGuidConfirmed || obs.elapsedMs >= kVirtualDesktopRegistryMoveCutoffMs) {
+                return probeOrMoveFallback();
+            }
+            return RevealStepAction::wait;
+        }
+        if (prog.moveSource == RevealMoveSource::probe) {
+            return RevealStepAction::wait;
+        }
+        return RevealStepAction::wait;
+    }
+
+    const auto migrateRegistryThenProbe = [&]() noexcept -> RevealStepAction {
+        const bool canTryRegistry = !prog.registryMoveExhausted
+            && prog.registryMoveAttempts < kVirtualDesktopMaxRegistryMoveRetries
+            && obs.elapsedMs < kVirtualDesktopRegistryMoveCutoffMs;
+        if (canTryRegistry) {
+            return (prog.registryMoveAttempts == 0 || obs.sinceLastMoveAttemptMs >= kVirtualDesktopMoveRetryCooldownMs)
+                ? RevealStepAction::migrateRegistry
+                : RevealStepAction::wait;
+        }
+        return probeOrMoveFallback();
+    };
+
+    if (obs.presence == VirtualDesktopPresence::onOtherDesktop) {
+        return migrateRegistryThenProbe();
+    }
+
+    if (obs.presence == VirtualDesktopPresence::notTrackedByShell
+        || obs.presence == VirtualDesktopPresence::comError) {
+        if (obs.presence == VirtualDesktopPresence::notTrackedByShell
+            && prog.requireTopmost
+            && !prog.triedNonTopmostBootstrap
+            && obs.elapsedMs >= kVirtualDesktopTopmostBootstrapAfterMs) {
+            return RevealStepAction::dropTopmostBootstrap;
+        }
+        if (obs.elapsedMs < kVirtualDesktopRegistrationFallbackMs) {
+            return RevealStepAction::wait;
+        }
+        return migrateRegistryThenProbe();
+    }
+
+    return RevealStepAction::wait;
+}
+
+enum class VeilSettleAction {
+    failHudLost,
+    failDeadline,
+    settled,
+    recoverMove,
+    recoverRecreate,
+    wait
+};
+
+struct VeilObservation {
+    bool hudVisibleOnActiveDesktop = false;
+    bool hudTopmost = false;
+    bool hasHudDesktopGuid = false;
+    bool visible = false;
+    bool iconic = false;
+    bool cloaked = false;
+    bool isToolWindow = false;
+    bool topmost = false;
+    bool directlyBelowHud = false;
+    VirtualDesktopPresence presence = VirtualDesktopPresence::notTrackedByShell;
+    bool hasActualDesktopGuid = false;
+    GUID actualDesktopGuid{};
+    DWORD elapsedMs = 0;
+    DWORD moveElapsedMs = 0;
+};
+
+struct VeilProgress {
+    bool attemptedMove = false;
+    bool moveCallFailed = false;
+    bool hasMoveTargetGuid = false;
+    GUID moveTargetGuid{};
+    bool recreated = false;
+};
+
+[[nodiscard]] constexpr VeilSettleAction evaluateVeilSettleStep(
+    const VeilObservation& obs, const VeilProgress& prog) noexcept {
+    if (!obs.hudVisibleOnActiveDesktop || !obs.hudTopmost) {
+        return VeilSettleAction::failHudLost;
+    }
+    if (obs.elapsedMs >= kVeilSettleDeadlineMs) {
+        return VeilSettleAction::failDeadline;
+    }
+
+    const bool veilActive = isToolWindowActiveOnDesktop(
+        obs.visible, obs.iconic, obs.cloaked, obs.isToolWindow,
+        obs.hudVisibleOnActiveDesktop, obs.topmost, obs.directlyBelowHud, obs.presence);
+    const bool destGuidOk = !prog.hasMoveTargetGuid
+        || !obs.hasActualDesktopGuid
+        || guidsEqual(obs.actualDesktopGuid, prog.moveTargetGuid);
+    if (veilActive && destGuidOk) {
+        return VeilSettleAction::settled;
+    }
+
+    if (!prog.attemptedMove && !prog.recreated) {
+        if (obs.presence == VirtualDesktopPresence::onOtherDesktop && obs.hasHudDesktopGuid) {
+            return VeilSettleAction::recoverMove;
+        }
+        if (obs.elapsedMs < kVeilInitialSettleMs) {
+            return VeilSettleAction::wait;
+        }
+        return VeilSettleAction::recoverRecreate;
+    }
+
+    if (prog.attemptedMove && !prog.recreated) {
+        if (prog.moveCallFailed
+            || (obs.presence == VirtualDesktopPresence::onOtherDesktop
+                && obs.moveElapsedMs >= kVeilMoveFallbackAfterMs)) {
+            return VeilSettleAction::recoverRecreate;
+        }
+        return VeilSettleAction::wait;
+    }
+
+    return VeilSettleAction::wait;
 }
 
 }

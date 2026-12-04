@@ -64,6 +64,8 @@ constexpr DWORD kWinRtCommitTimeoutMs = 500;
 constexpr DWORD kWinRtCommitPollMs = 5;
 constexpr float kHostBackdropSaturation = 1.24f;
 constexpr float kTransparentClearColor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+constexpr BYTE kGdiHiddenAlpha = 0;
+constexpr BYTE kGdiOpaqueAlpha = 255;
 constexpr float kGdiArcRayLength = 1000.0f;
 constexpr float kMiniKeycapGapDip = 6.0f;
 constexpr float kMiniKeycapMinWidthDip = 26.0f;
@@ -398,6 +400,7 @@ void GlassRenderer::ensureWin32Icons() {
 
 bool GlassRenderer::initialize(HWND hwnd, int widthPx, int heightPx, int dpi) {
     stopCaptureWorker();
+    restoreGdiLayeredStyleIfNeeded();
     hwnd_ = hwnd;
     widthPx_ = std::max(1, widthPx);
     heightPx_ = std::max(1, heightPx);
@@ -439,6 +442,7 @@ bool GlassRenderer::initialize(HWND hwnd, int widthPx, int heightPx, int dpi) {
 void GlassRenderer::shutdown() {
     stopCaptureWorker();
     teardownGpuResources();
+    restoreGdiLayeredStyleIfNeeded();
     if (hIconReady_) { DestroyIcon(hIconReady_); hIconReady_ = nullptr; }
     if (hIconLocked_) { DestroyIcon(hIconLocked_); hIconLocked_ = nullptr; }
     dispatcherQueue_.reset();
@@ -608,6 +612,10 @@ bool GlassRenderer::commitWinRtComposition() {
             }
             MSG msg{};
             while (PeekMessageW(&msg, hw, 0, 0, PM_REMOVE)) {
+                if (msg.message == WM_QUIT) {
+                    PostQuitMessage(static_cast<int>(msg.wParam));
+                    return false;
+                }
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
                 dispatched = true;
@@ -929,6 +937,7 @@ bool GlassRenderer::updateWinRtBackdropGeometry(const GlassViewModel& /*vm*/, co
 
 bool GlassRenderer::createGpuPipeline() {
     if (!hwnd_ || !d2dFactory_) return false;
+    restoreGdiLayeredStyleIfNeeded();
     teardownGpuResources();
     backdropApplied_ = false;
 
@@ -1088,6 +1097,30 @@ bool GlassRenderer::clearPresentedFrame() {
                         && SUCCEEDED(dcompDevice_->Commit())
                         && SUCCEEDED(dcompDevice_->WaitForCommitCompletion());
                 }
+            }
+        }
+    } else {
+        if (!hwnd_) {
+            retired = false;
+        } else {
+            const LONG_PTR exStyle = GetWindowLongPtrW(hwnd_, GWL_EXSTYLE);
+            bool layeredReady = (exStyle & WS_EX_LAYERED) != 0;
+            if (!layeredReady) {
+                SetLastError(0);
+                const LONG_PTR prev = SetWindowLongPtrW(hwnd_, GWL_EXSTYLE,
+                                                        exStyle | static_cast<LONG_PTR>(WS_EX_LAYERED));
+                layeredReady = (prev != 0 || GetLastError() == 0)
+                    && ((GetWindowLongPtrW(hwnd_, GWL_EXSTYLE) & WS_EX_LAYERED) != 0);
+                if (layeredReady) {
+                    gdiAddedLayeredStyle_ = true;
+                }
+            }
+            if (!layeredReady
+                || SetLayeredWindowAttributes(hwnd_, 0, kGdiHiddenAlpha, LWA_ALPHA) == FALSE
+                || FAILED(DwmFlush())) {
+                retired = false;
+            } else {
+                gdiSurfaceHidden_ = true;
             }
         }
     }
@@ -2114,6 +2147,17 @@ bool GlassRenderer::createSwapChainTarget() {
     d2dContext_->SetDpi(static_cast<float>(dpi_), static_cast<float>(dpi_));
     d2dContext_->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
     return true;
+}
+
+void GlassRenderer::restoreGdiLayeredStyleIfNeeded() {
+    if (gdiAddedLayeredStyle_ && hwnd_) {
+        const LONG_PTR exStyle = GetWindowLongPtrW(hwnd_, GWL_EXSTYLE);
+        if ((exStyle & WS_EX_LAYERED) != 0) {
+            SetWindowLongPtrW(hwnd_, GWL_EXSTYLE, exStyle & ~static_cast<LONG_PTR>(WS_EX_LAYERED));
+        }
+    }
+    gdiAddedLayeredStyle_ = false;
+    gdiSurfaceHidden_ = false;
 }
 
 void GlassRenderer::enterGdiFallback() {
@@ -3498,7 +3542,7 @@ bool GlassRenderer::render(const GlassViewModel& vm, const GlassLayout& layout) 
     }
     HDC dc = GetDC(hwnd_);
     if (!dc) return false;
-    const bool ok = paintFallbackGdi(dc, vm, layout);
+    const bool ok = paintFallbackGdi(dc, vm, layout, true);
     ReleaseDC(hwnd_, dc);
     return ok;
 }
@@ -3878,7 +3922,7 @@ void GlassRenderer::paintGpuBackingZeroAlpha(HDC dc) const {
     DeleteObject(dib);
 }
 
-bool GlassRenderer::paintFallbackGdi(HDC dc, const GlassViewModel& vm, const GlassLayout& layout) {
+bool GlassRenderer::paintFallbackGdi(HDC dc, const GlassViewModel& vm, const GlassLayout& layout, bool fullSurfacePaint) {
     if (!dc || clearingPresentedFrame_ || committingComposition_) return false;
     if (pendingResize_) {
         resize(pendingWidthPx_, pendingHeightPx_, pendingDpi_);
@@ -4311,16 +4355,31 @@ bool GlassRenderer::paintFallbackGdi(HDC dc, const GlassViewModel& vm, const Gla
     }
 
     const BOOL blitted = BitBlt(dc, 0, 0, widthPx_, heightPx_, mem, 0, 0, SRCCOPY);
-    if (blitted != FALSE) {
-        hasPresentedFrame_ = true;
-    }
     DeleteObject(fTitle);
     DeleteObject(fBody);
     DeleteObject(fCta);
     SelectObject(mem, oldBmp);
     DeleteObject(bmp);
     DeleteDC(mem);
-    return blitted != FALSE;
+
+    bool ok = (blitted != FALSE);
+    if (ok) {
+        if (gdiSurfaceHidden_) {
+            if (fullSurfacePaint) {
+                if (GdiFlush() != FALSE
+                    && hwnd_ != nullptr
+                    && SetLayeredWindowAttributes(hwnd_, 0, kGdiOpaqueAlpha, LWA_ALPHA) != FALSE) {
+                    gdiSurfaceHidden_ = false;
+                    hasPresentedFrame_ = true;
+                } else {
+                    ok = false;
+                }
+            }
+        } else {
+            hasPresentedFrame_ = true;
+        }
+    }
+    return ok;
 }
 
 }
