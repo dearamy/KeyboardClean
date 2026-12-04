@@ -53,6 +53,14 @@ namespace clean {
 namespace {
 
 constexpr float kPi = 3.14159265358979323846f;
+constexpr DWORD kWin10ImmersiveDarkModeBuild = 19041;
+constexpr DWORD kWin11HostBackdropBuild = 22000;
+constexpr DWORD kWin11SystemBackdropBuild = 22621;
+constexpr DWORD kDwmSystemBackdropNone = 1;    // DWMSBT_NONE
+constexpr DWORD kDwmWindowCornerDoNotRound = 1; // DWMWCP_DONOTROUND
+constexpr float kHostBackdropSaturation = 1.24f;
+constexpr float kTransparentClearColor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+constexpr float kGdiArcRayLength = 1000.0f;
 
 D2D1_COLOR_F toD2D(const ColorRgba& c) {
     return D2D1::ColorF(c.r, c.g, c.b, c.a);
@@ -136,22 +144,15 @@ private:
     HSTRING str_ = nullptr;
 };
 
-struct OpticsProp {
-    enum Kind { F32, U32, ARR6 } kind = F32;
-    float f = 0.0f;
-    UINT32 u = 0;
-    float m[6]{};
-};
-
-// Reusable zero-dependency Direct2D effect descriptor for live Win11 HostBackdropBrush refraction graphs
+// Reusable zero-dependency Direct2D effect descriptor for live Win11 HostBackdropBrush vibrancy graph.
 class OpticsFxNode final : public WGE::IGraphicsEffect,
                            public WGE::IGraphicsEffectSource,
                            public WGE::IGraphicsEffectD2D1Interop {
 public:
     OpticsFxNode(GUID clsid, const wchar_t* name,
                  std::vector<WGE::IGraphicsEffectSource*> sources,
-                 std::vector<OpticsProp> props)
-        : clsid_(clsid), name_(name), sources_(std::move(sources)), props_(std::move(props)) {
+                 std::vector<float> floatProps)
+        : clsid_(clsid), name_(name), sources_(std::move(sources)), floatProps_(std::move(floatProps)) {
         for (auto* s : sources_) if (s) s->AddRef();
     }
     ~OpticsFxNode() {
@@ -197,20 +198,16 @@ public:
         return E_INVALIDARG;
     }
     IFACEMETHODIMP GetPropertyCount(UINT* count) override {
-        *count = static_cast<UINT>(props_.size());
+        *count = static_cast<UINT>(floatProps_.size());
         return S_OK;
     }
     IFACEMETHODIMP GetProperty(UINT index, IPropertyValue** value) override {
-        if (index >= props_.size()) return E_INVALIDARG;
+        if (index >= floatProps_.size()) return E_INVALIDARG;
         ComPtr<IPropertyValueStatics> pvs;
         HStringRef pvCls(RuntimeClass_Windows_Foundation_PropertyValue);
         if (FAILED(RoGetActivationFactory(pvCls.get(), IID_PPV_ARGS(pvs.put()))) || !pvs) return E_FAIL;
         ComPtr<IInspectable> insp;
-        HRESULT hr = E_INVALIDARG;
-        const auto& pr = props_[index];
-        if (pr.kind == OpticsProp::F32) hr = pvs->CreateSingle(pr.f, insp.put());
-        else if (pr.kind == OpticsProp::U32) hr = pvs->CreateUInt32(pr.u, insp.put());
-        else if (pr.kind == OpticsProp::ARR6) hr = pvs->CreateSingleArray(6, const_cast<float*>(pr.m), insp.put());
+        const HRESULT hr = pvs->CreateSingle(floatProps_[index], insp.put());
         if (FAILED(hr) || !insp) return hr;
         return insp->QueryInterface(IID_PPV_ARGS(value));
     }
@@ -230,15 +227,12 @@ private:
     GUID clsid_;
     std::wstring name_;
     std::vector<WGE::IGraphicsEffectSource*> sources_;
-    std::vector<OpticsProp> props_;
+    std::vector<float> floatProps_;
 };
 
-// Creates a live WinRT Composition refractive optical brush over HostBackdropBrush:
-// HostBackdrop -> 2DAffineTransform(scale + shift around pivot) -> GaussianBlur(sigma) -> Saturation(sat)
-ComPtr<WUC::ICompositionBrush> createRefractiveHostBrush(
-    WUC::ICompositor* comp, WUC::ICompositionBrush* hostBase,
-    float scale, float pivotX, float pivotY, float shiftX, float shiftY,
-    float blurSigma, float saturation) {
+// Creates a live WinRT Composition brush over HostBackdropBrush with macOS Vibrancy saturation boost.
+ComPtr<WUC::ICompositionBrush> createVibrantHostBackdropBrush(
+    WUC::ICompositor* comp, WUC::ICompositionBrush* hostBase, float saturation) {
     ComPtr<WUC::ICompositionBrush> out;
     if (!comp || !hostBase) return out;
 
@@ -251,37 +245,8 @@ ComPtr<WUC::ICompositionBrush> createRefractiveHostBrush(
     ComPtr<WGE::IGraphicsEffectSource> srcNode;
     if (FAILED(sp->QueryInterface(IID_PPV_ARGS(srcNode.put()))) || !srcNode) return out;
 
-    WGE::IGraphicsEffectSource* chain = srcNode.get();
-    ComPtr<OpticsFxNode> affNode, blurNode, satNode;
-
-    if (std::fabs(scale - 1.0f) > 0.0005f || std::fabs(shiftX) > 0.05f || std::fabs(shiftY) > 0.05f) {
-        OpticsProp mat{};
-        mat.kind = OpticsProp::ARR6;
-        mat.m[0] = scale; mat.m[1] = 0.0f;
-        mat.m[2] = 0.0f;  mat.m[3] = scale;
-        mat.m[4] = pivotX * (1.0f - scale) + shiftX;
-        mat.m[5] = pivotY * (1.0f - scale) + shiftY;
-        affNode.reset(new OpticsFxNode(CLSID_D2D12DAffineTransform, L"Refract", {chain}, {
-            {OpticsProp::U32, 0.0f, D2D1_2DAFFINETRANSFORM_INTERPOLATION_MODE_LINEAR},
-            {OpticsProp::U32, 0.0f, D2D1_BORDER_MODE_HARD},
-            mat,
-            {OpticsProp::F32, 0.0f, 0}
-        }));
-        chain = static_cast<WGE::IGraphicsEffectSource*>(affNode.get());
-    }
-
-    if (blurSigma > 0.05f) {
-        blurNode.reset(new OpticsFxNode(CLSID_D2D1GaussianBlur, L"Blur", {chain}, {
-            {OpticsProp::F32, blurSigma, 0},
-            {OpticsProp::U32, 0.0f, D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED},
-            {OpticsProp::U32, 0.0f, D2D1_BORDER_MODE_HARD}
-        }));
-        chain = static_cast<WGE::IGraphicsEffectSource*>(blurNode.get());
-    }
-
-    satNode.reset(new OpticsFxNode(CLSID_D2D1Saturation, L"Sat", {chain}, {
-        {OpticsProp::F32, saturation, 0}
-    }));
+    ComPtr<OpticsFxNode> satNode;
+    satNode.reset(new OpticsFxNode(CLSID_D2D1Saturation, L"Sat", {srcNode.get()}, {saturation}));
 
     ComPtr<WUC::ICompositionEffectFactory> fac;
     ComPtr<WUC::ICompositionEffectBrush> effBrush;
@@ -293,24 +258,14 @@ ComPtr<WUC::ICompositionBrush> createRefractiveHostBrush(
     return out;
 }
 
-// Physically exact spherical-cap volume fraction q in [0,1] -> height fraction z = h / (2r) in [0,1]
-// Solves q = z^2 * (3 - 2z) analytically: z = 0.5 - sin(asin(1 - 2q) / 3)
-float sphericalCapHeightFraction(float q) {
-    const float qc = std::clamp(q, 0.0f, 1.0f);
-    if (qc <= 0.0f) return 0.0f;
-    if (qc >= 1.0f) return 1.0f;
-    const float arg = std::clamp(1.0f - 2.0f * qc, -1.0f, 1.0f);
-    return std::clamp(0.5f - std::sin(std::asin(arg) / 3.0f), 0.0f, 1.0f);
-}
-
 } // namespace
 
 bool GlassRenderer::isWin11HostBackdropSupported() {
-    return windowsBuildNumber() >= 22000;
+    return windowsBuildNumber() >= kWin11HostBackdropBuild;
 }
 
 bool GlassRenderer::isWin11AcrylicSupported() {
-    return windowsBuildNumber() >= 22621;
+    return windowsBuildNumber() >= kWin11SystemBackdropBuild;
 }
 
 void GlassRenderer::ensureWin32Icons() {
@@ -332,6 +287,16 @@ bool GlassRenderer::initialize(HWND hwnd, int widthPx, int heightPx, int dpi) {
     useGdiFallback_ = false;
     useWinRtComp_ = false;
     forceGdiAfterLoss_ = false;
+    backdropApplied_ = false;
+    surfaceVisualHidden_ = false;
+    dcompContentAttached_ = false;
+    hasPresentedFrame_ = false;
+    gpuRecoveryCount_ = 0;
+    gpuFrameCount_ = 0;
+    gpuDeviceGeneration_ = 0;
+    lastPresentedGpuGeneration_ = 0;
+    backdropPixelDiscardCount_ = 0;
+    presentedFrameClearCount_ = 0;
 
     // Preload official 256x256 Win32 icons BEFORE GPU init so even first-boot GDI fallback draws real icons!
     ensureWin32Icons();
@@ -365,6 +330,10 @@ void GlassRenderer::shutdown() {
     tabularTypography_.reset();
     dwriteFactory_.reset();
     d2dFactory_.reset();
+    backdropApplied_ = false;
+    surfaceVisualHidden_ = false;
+    dcompContentAttached_ = false;
+    hasPresentedFrame_ = false;
     hwnd_ = nullptr;
 }
 
@@ -440,31 +409,30 @@ void GlassRenderer::resetWinRtCompTree() {
     swapChainSurface_.reset();
     surfaceBrush_.reset();
     surfaceVisual_.reset();
-    orbLiquidClipRect_.reset();
-    orbLiquidVis_.reset();
-    orbInnerClipGeom_.reset();
-    orbLiquidGroup_.reset();
-    for (int i = 0; i < kOrbRefractRings; ++i) {
-        orbRingGeom_[i].reset();
-        orbRingVis_[i].reset();
-    }
-    orbOuterClipGeom_.reset();
-    orbLensGroup_.reset();
     backdropGeom_.reset();
     blurBackdropBrush_.reset();
     backdropVisual_.reset();
-    for (int i = 0; i < kSlabRefractRings; ++i) {
-        slabBevelGeom_[i].reset();
-        slabBevelVis_[i].reset();
-    }
     hostBackdropBase_.reset();
     backdropGroup_.reset();
     rootContainer_.reset();
+    if (desktopTarget_) {
+        ComPtr<ABI::Windows::Foundation::IClosable> closable;
+        if (SUCCEEDED(desktopTarget_->QueryInterface(IID_PPV_ARGS(closable.put()))) && closable) {
+            closable->Close();
+        }
+    }
     desktopTarget_.reset();
+    if (compositor_) {
+        ComPtr<ABI::Windows::Foundation::IClosable> closable;
+        if (SUCCEEDED(compositor_->QueryInterface(IID_PPV_ARGS(closable.put()))) && closable) {
+            closable->Close();
+        }
+    }
     compositor_.reset();
     cachedOpticsW_ = cachedOpticsH_ = cachedOpticsDpi_ = 0;
-    cachedSlabCx_ = cachedSlabCy_ = cachedOrbCx_ = cachedOrbCy_ = -1.0f;
+    cachedSlabCx_ = cachedSlabCy_ = -1.0f;
     useWinRtComp_ = false;
+    surfaceVisualHidden_ = false;
 }
 
 void GlassRenderer::dropMonitorBackdrop() {
@@ -472,21 +440,25 @@ void GlassRenderer::dropMonitorBackdrop() {
     monitorBackdropTex_.reset();
     monitorHandle_ = nullptr;
     monitorOriginX_ = monitorOriginY_ = monitorW_ = monitorH_ = 0;
+    monitorTexW_ = monitorTexH_ = 0;
+    monitorBackdropHasMips_ = false;
 }
 
 void GlassRenderer::teardownGpuResources() {
     setBackdropCaptureActive(false);
-    carvedDigitBmp_.reset();
-    carvedDigitText_.clear();
     iconReadyBmp_.reset();
     iconLockedBmp_.reset();
+    frostedGrainBrushDark_.reset();
+    frostedGrainBrushLight_.reset();
 
     resetWinRtCompTree();
 
-    if (dcompDevice_ && dcompTarget_) {
+    if (dcompTarget_) {
+        dcompTarget_->SetRoot(nullptr);
+    }
+    if (dcompDevice_) {
         BOOL valid = FALSE;
         if (SUCCEEDED(dcompDevice_->CheckDeviceState(&valid)) && valid) {
-            dcompTarget_->SetRoot(nullptr);
             dcompDevice_->Commit();
             dcompDevice_->WaitForCommitCompletion();
         }
@@ -494,6 +466,7 @@ void GlassRenderer::teardownGpuResources() {
     dcompVisual_.reset();
     dcompTarget_.reset();
     dcompDevice_.reset();
+    dcompContentAttached_ = false;
 
     externalBackdropSrv_.reset();
     dropMonitorBackdrop();
@@ -510,12 +483,24 @@ void GlassRenderer::teardownGpuResources() {
     d3dContext_.reset();
     d3dDevice_.reset();
     uploadedBackdropSeq_ = 0;
+    hasPresentedFrame_ = false;
 }
 
 bool GlassRenderer::createWinRtBackdropTree(IDXGIDevice* /*dxgiDevice*/) {
     if (!hwnd_ || !swapChain_ || !dispatcherQueue_ || !isWin11HostBackdropSupported()) return false;
 
-    // CRITICAL Windows 11 22000+ requirement: opt top-level Win32 HWND into live HostBackdropBrush!
+    bool committed = false;
+    struct WinRtCleanupGuard {
+        GlassRenderer* self = nullptr;
+        bool* committedFlag = nullptr;
+        ~WinRtCleanupGuard() {
+            if (self && committedFlag && !*committedFlag) {
+                self->resetWinRtCompTree();
+            }
+        }
+    } cleanupGuard{this, &committed};
+
+    // Windows 11 22000+ requirement: opt top-level Win32 HWND into live HostBackdropBrush.
     const BOOL enableHost = TRUE;
     if (FAILED(DwmSetWindowAttribute(hwnd_, DWMWA_USE_HOSTBACKDROPBRUSH, &enableHost, sizeof(enableHost)))) {
         return false;
@@ -525,13 +510,12 @@ bool GlassRenderer::createWinRtBackdropTree(IDXGIDevice* /*dxgiDevice*/) {
     HStringRef compCls(RuntimeClass_Windows_UI_Composition_Compositor);
     if (FAILED(RoActivateInstance(compCls.get(), compInsp.put())) || !compInsp) return false;
 
-    ComPtr<WUC::ICompositor> comp;
     ComPtr<WUC::ICompositor3> comp3;
     ComPtr<WUC::ICompositor5> comp5;
     ComPtr<WUC::ICompositor6> comp6;
     ComPtr<WUC::Desktop::ICompositorDesktopInterop> desktopInterop;
     ComPtr<WUC::ICompositorInterop> interop;
-    if (FAILED(compInsp->QueryInterface(IID_PPV_ARGS(comp.put())))
+    if (FAILED(compInsp->QueryInterface(IID_PPV_ARGS(compositor_.put()))) || !compositor_
         || FAILED(compInsp->QueryInterface(IID_PPV_ARGS(comp3.put())))
         || FAILED(compInsp->QueryInterface(IID_PPV_ARGS(comp5.put())))
         || FAILED(compInsp->QueryInterface(IID_PPV_ARGS(comp6.put())))
@@ -539,6 +523,7 @@ bool GlassRenderer::createWinRtBackdropTree(IDXGIDevice* /*dxgiDevice*/) {
         || FAILED(compInsp->QueryInterface(IID_PPV_ARGS(interop.put())))) {
         return false;
     }
+    WUC::ICompositor* const comp = compositor_.get();
 
     if (FAILED(desktopInterop->CreateDesktopWindowTarget(hwnd_, TRUE, desktopTarget_.put())) || !desktopTarget_) {
         return false;
@@ -546,13 +531,12 @@ bool GlassRenderer::createWinRtBackdropTree(IDXGIDevice* /*dxgiDevice*/) {
     if (FAILED(comp->CreateContainerVisual(rootContainer_.put())) || !rootContainer_) return false;
     if (FAILED(comp->CreateContainerVisual(backdropGroup_.put())) || !backdropGroup_) return false;
 
-    // 1. Live HostBackdropBrush base + ultra-clear optical crystal fallback (sigma = 1.5 DIP, sat = 1.14)
+    // 1. Live HostBackdropBrush base (Win11 DWM already applies frosted blur; add vibrancy saturation only)
     ComPtr<WUC::ICompositionBackdropBrush> hostBrush;
     if (FAILED(comp3->CreateHostBackdropBrush(hostBrush.put())) || !hostBrush) return false;
     if (FAILED(hostBrush->QueryInterface(IID_PPV_ARGS(hostBackdropBase_.put()))) || !hostBackdropBase_) return false;
 
-    blurBackdropBrush_ = createRefractiveHostBrush(comp.get(), hostBackdropBase_.get(),
-                                                   1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.5f, 1.14f);
+    blurBackdropBrush_ = createVibrantHostBackdropBrush(comp, hostBackdropBase_.get(), kHostBackdropSaturation);
     if (!blurBackdropBrush_) {
         hostBackdropBase_->QueryInterface(IID_PPV_ARGS(blurBackdropBrush_.put()));
     }
@@ -560,108 +544,27 @@ bool GlassRenderer::createWinRtBackdropTree(IDXGIDevice* /*dxgiDevice*/) {
     ComPtr<WUC::IVisualCollection> bgKids;
     if (FAILED(backdropGroup_->get_Children(bgKids.put())) || !bgKids) return false;
 
-    const auto attachRoundedSprite = [&](ComPtr<WUC::ISpriteVisual>& vis,
-                                         ComPtr<WUC::ICompositionRoundedRectangleGeometry>& geom,
-                                         WUC::IVisualCollection* parentKids) -> bool {
-        if (FAILED(comp->CreateSpriteVisual(vis.put())) || !vis) return false;
-        if (FAILED(comp5->CreateRoundedRectangleGeometry(geom.put())) || !geom) return false;
-        ComPtr<WUC::ICompositionGeometry> baseG;
-        ComPtr<WUC::ICompositionGeometricClip> gc;
-        ComPtr<WUC::ICompositionClip> clip;
-        ComPtr<WUC::IVisual> baseV;
-        if (FAILED(geom->QueryInterface(IID_PPV_ARGS(baseG.put())))
-            || FAILED(comp6->CreateGeometricClipWithGeometry(baseG.get(), gc.put()))
-            || FAILED(gc->QueryInterface(IID_PPV_ARGS(clip.put())))
-            || FAILED(vis->QueryInterface(IID_PPV_ARGS(baseV.put())))) {
-            return false;
-        }
-        vis->put_Brush(blurBackdropBrush_.get());
-        baseV->put_Clip(clip.get());
-        parentKids->InsertAtTop(baseV.get());
-        return true;
-    };
-
-    // 8 smooth concentric thick-bevel slab refraction micro-rings + ultra-clear flat crystal interior!
-    for (int i = 0; i < kSlabRefractRings; ++i) {
-        if (!attachRoundedSprite(slabBevelVis_[i], slabBevelGeom_[i], bgKids.get())) return false;
-    }
-    if (!attachRoundedSprite(backdropVisual_, backdropGeom_, bgKids.get())) return false;
-
-    // 2. Convex 336-DIP Crystal Sphere 8-Ring Smooth Optical Lens + Waterline Snell-Break Group
-    if (FAILED(comp->CreateContainerVisual(orbLensGroup_.put())) || !orbLensGroup_
-        || FAILED(comp5->CreateEllipseGeometry(orbOuterClipGeom_.put())) || !orbOuterClipGeom_) {
-        return false;
-    }
+    // Single uniform clipped frosted backdrop visual inside backdropGroup_, strictly below surfaceVisual_
+    if (FAILED(comp->CreateSpriteVisual(backdropVisual_.put())) || !backdropVisual_) return false;
+    if (FAILED(comp5->CreateRoundedRectangleGeometry(backdropGeom_.put())) || !backdropGeom_) return false;
     {
         ComPtr<WUC::ICompositionGeometry> baseG;
         ComPtr<WUC::ICompositionGeometricClip> gc;
         ComPtr<WUC::ICompositionClip> clip;
-        ComPtr<WUC::IVisual> orbGroupVis;
-        if (FAILED(orbOuterClipGeom_->QueryInterface(IID_PPV_ARGS(baseG.put())))
-            || FAILED(comp6->CreateGeometricClipWithGeometry(baseG.get(), gc.put()))
-            || FAILED(gc->QueryInterface(IID_PPV_ARGS(clip.put())))
-            || FAILED(orbLensGroup_->QueryInterface(IID_PPV_ARGS(orbGroupVis.put())))) {
-            return false;
-        }
-        orbGroupVis->put_Clip(clip.get());
-        orbGroupVis->put_Opacity(0.0f);
-        bgKids->InsertAtTop(orbGroupVis.get());
-    }
-
-    ComPtr<WUC::IVisualCollection> orbKids;
-    if (FAILED(orbLensGroup_->get_Children(orbKids.put())) || !orbKids) return false;
-    for (int i = 0; i < kOrbRefractRings; ++i) {
-        if (FAILED(comp->CreateSpriteVisual(orbRingVis_[i].put())) || !orbRingVis_[i]
-            || FAILED(comp5->CreateEllipseGeometry(orbRingGeom_[i].put())) || !orbRingGeom_[i]) {
-            return false;
-        }
-        ComPtr<WUC::ICompositionGeometry> baseG;
-        ComPtr<WUC::ICompositionGeometricClip> gc;
-        ComPtr<WUC::ICompositionClip> clip;
         ComPtr<WUC::IVisual> baseV;
-        if (FAILED(orbRingGeom_[i]->QueryInterface(IID_PPV_ARGS(baseG.put())))
+        if (FAILED(backdropGeom_->QueryInterface(IID_PPV_ARGS(baseG.put())))
             || FAILED(comp6->CreateGeometricClipWithGeometry(baseG.get(), gc.put()))
             || FAILED(gc->QueryInterface(IID_PPV_ARGS(clip.put())))
-            || FAILED(orbRingVis_[i]->QueryInterface(IID_PPV_ARGS(baseV.put())))) {
+            || FAILED(backdropVisual_->QueryInterface(IID_PPV_ARGS(baseV.put())))) {
             return false;
         }
-        orbRingVis_[i]->put_Brush(blurBackdropBrush_.get());
+        backdropVisual_->put_Brush(blurBackdropBrush_.get());
         baseV->put_Clip(clip.get());
-        orbKids->InsertAtTop(baseV.get());
+        baseV->put_Size({static_cast<float>(widthPx_), static_cast<float>(heightPx_)});
+        if (FAILED(bgKids->InsertAtTop(baseV.get()))) return false;
     }
 
-    // Dynamic liquid refraction layer (inner-circle container -> dynamic waterline rectangle clip!)
-    if (FAILED(comp->CreateContainerVisual(orbLiquidGroup_.put())) || !orbLiquidGroup_
-        || FAILED(comp5->CreateEllipseGeometry(orbInnerClipGeom_.put())) || !orbInnerClipGeom_
-        || FAILED(comp->CreateSpriteVisual(orbLiquidVis_.put())) || !orbLiquidVis_
-        || FAILED(comp5->CreateRectangleGeometry(orbLiquidClipRect_.put())) || !orbLiquidClipRect_) {
-        return false;
-    }
-    {
-        ComPtr<WUC::ICompositionGeometry> innerG, rectG;
-        ComPtr<WUC::ICompositionGeometricClip> innerGc, rectGc;
-        ComPtr<WUC::ICompositionClip> innerClip, rectClip;
-        ComPtr<WUC::IVisual> liqGroupVis, liqVis;
-        ComPtr<WUC::IVisualCollection> liqKids;
-        if (FAILED(orbInnerClipGeom_->QueryInterface(IID_PPV_ARGS(innerG.put())))
-            || FAILED(comp6->CreateGeometricClipWithGeometry(innerG.get(), innerGc.put()))
-            || FAILED(innerGc->QueryInterface(IID_PPV_ARGS(innerClip.put())))
-            || FAILED(orbLiquidGroup_->QueryInterface(IID_PPV_ARGS(liqGroupVis.put())))
-            || FAILED(orbLiquidGroup_->get_Children(liqKids.put()))
-            || FAILED(orbLiquidClipRect_->QueryInterface(IID_PPV_ARGS(rectG.put())))
-            || FAILED(comp6->CreateGeometricClipWithGeometry(rectG.get(), rectGc.put()))
-            || FAILED(rectGc->QueryInterface(IID_PPV_ARGS(rectClip.put())))
-            || FAILED(orbLiquidVis_->QueryInterface(IID_PPV_ARGS(liqVis.put())))) {
-            return false;
-        }
-        liqGroupVis->put_Clip(innerClip.get());
-        orbLiquidVis_->put_Brush(blurBackdropBrush_.get());
-        liqVis->put_Clip(rectClip.get());
-        liqKids->InsertAtTop(liqVis.get());
-        orbKids->InsertAtTop(liqGroupVis.get());
-    }
-
-    // 3. Top visual: Premultiplied BGRA8 DXGI SwapChain carrying our thick optical glass & neumorphic HUD
+    // 2. Top visual: Premultiplied BGRA8 DXGI SwapChain carrying the frosted HUD
     if (FAILED(interop->CreateCompositionSurfaceForSwapChain(swapChain_.get(), swapChainSurface_.put()))
         || !swapChainSurface_) {
         return false;
@@ -700,9 +603,11 @@ bool GlassRenderer::createWinRtBackdropTree(IDXGIDevice* /*dxgiDevice*/) {
     rootBaseVis->put_Size({static_cast<float>(widthPx_), static_cast<float>(heightPx_)});
     if (FAILED(baseTarget->put_Root(rootBaseVis.get()))) return false;
 
-    compositor_ = std::move(comp);
     cachedOpticsW_ = cachedOpticsH_ = cachedOpticsDpi_ = 0;
+    cachedSlabCx_ = cachedSlabCy_ = -1.0f;
     useWinRtComp_ = true;
+    surfaceVisualHidden_ = false;
+    committed = true;
     return true;
 }
 
@@ -711,72 +616,60 @@ void GlassRenderer::rebuildWinRtOpticsBrushes(const GlassLayout& layout) {
     const float sc = static_cast<float>(dpi_) / 96.0f;
     const float slabCx = layout.slabRect.centerX() * sc;
     const float slabCy = layout.slabRect.centerY() * sc;
-    const float orbCx = layout.dialCenterX * sc;
-    const float orbCy = layout.dialCenterY * sc;
 
     if (cachedOpticsW_ == widthPx_ && cachedOpticsH_ == heightPx_ && cachedOpticsDpi_ == dpi_
-        && std::fabs(cachedSlabCx_ - slabCx) < 0.5f && std::fabs(cachedSlabCy_ - slabCy) < 0.5f
-        && std::fabs(cachedOrbCx_ - orbCx) < 0.5f && std::fabs(cachedOrbCy_ - orbCy) < 0.5f) {
+        && std::fabs(cachedSlabCx_ - slabCx) < 0.5f && std::fabs(cachedSlabCy_ - slabCy) < 0.5f) {
         return;
     }
 
-    // Smooth 8-ring thick-bevel slab optical refraction (<= 1.4px per micro-step -> silky continuous glass bend!)
-    for (int i = 0; i < kSlabRefractRings; ++i) {
-        const float u = 1.0f - (static_cast<float>(i) / static_cast<float>(kSlabRefractRings)); // 1.0 outer -> 0.125 inner
-        const float sCurve = u * u;
-        const float ringScale = 1.0f + 0.034f * sCurve;
-        const float ringBlur = (1.15f + 0.35f * (1.0f - u)) * sc;
-        const float ringSat = 1.14f + 0.24f * u;
-        auto br = createRefractiveHostBrush(compositor_.get(), hostBackdropBase_.get(),
-                                            ringScale, slabCx, slabCy, 0.0f, 0.0f,
-                                            ringBlur, ringSat);
-        slabBevelVis_[i]->put_Brush(br ? br.get() : blurBackdropBrush_.get());
-    }
-    auto centerBr = createRefractiveHostBrush(compositor_.get(), hostBackdropBase_.get(),
-                                              1.0f, slabCx, slabCy, 0.0f, 0.0f, 1.5f * sc, 1.14f);
+    // Uniform, distortion-free native Win11 HostBackdropBrush + macOS Vibrancy saturation boost
+    auto centerBr = createVibrantHostBackdropBrush(compositor_.get(), hostBackdropBase_.get(), kHostBackdropSaturation);
     if (centerBr) blurBackdropBrush_ = std::move(centerBr);
-    backdropVisual_->put_Brush(blurBackdropBrush_.get());
-
-    // Smooth 8-ring convex crystal sphere lens (continuous spherical curvature, zero sawtooth zigzags!)
-    for (int i = 0; i < kOrbRefractRings; ++i) {
-        const float u = 1.0f - (static_cast<float>(i) / static_cast<float>(kOrbRefractRings - 1)); // 1.0 rim -> 0.0 core
-        const float ringScale = 1.028f + 0.088f * (u * u);
-        const float ringBlur = (0.75f + 0.25f * (1.0f - u)) * sc;
-        const float ringSat = 1.16f + 0.22f * u;
-        auto br = createRefractiveHostBrush(compositor_.get(), hostBackdropBase_.get(),
-                                            ringScale, orbCx, orbCy, 0.0f, 0.0f,
-                                            ringBlur, ringSat);
-        orbRingVis_[i]->put_Brush(br ? br.get() : blurBackdropBrush_.get());
+    if (backdropVisual_) {
+        backdropVisual_->put_Brush(blurBackdropBrush_.get());
     }
-
-    // Waterline Snell's-law refraction break (aquatic index n=1.333 cleanly offsets vertical lines across waterline!)
-    auto liqBr = createRefractiveHostBrush(compositor_.get(), hostBackdropBase_.get(),
-                                           1.072f, orbCx, orbCy, 5.5f * sc, 2.0f * sc,
-                                           0.85f * sc, 1.38f);
-    orbLiquidVis_->put_Brush(liqBr ? liqBr.get() : blurBackdropBrush_.get());
 
     cachedOpticsW_ = widthPx_;
     cachedOpticsH_ = heightPx_;
     cachedOpticsDpi_ = dpi_;
     cachedSlabCx_ = slabCx;
     cachedSlabCy_ = slabCy;
-    cachedOrbCx_ = orbCx;
-    cachedOrbCy_ = orbCy;
 }
 
 bool GlassRenderer::createLegacyDCompTree(IDXGIDevice* dxgiDevice) {
+    dcompContentAttached_ = false;
+    const auto cleanupOnFailure = [&]() {
+        if (dcompTarget_) {
+            dcompTarget_->SetRoot(nullptr);
+        }
+        if (dcompDevice_) {
+            BOOL valid = FALSE;
+            if (SUCCEEDED(dcompDevice_->CheckDeviceState(&valid)) && valid) {
+                dcompDevice_->Commit();
+                dcompDevice_->WaitForCommitCompletion();
+            }
+        }
+        dcompVisual_.reset();
+        dcompTarget_.reset();
+        dcompDevice_.reset();
+        dcompContentAttached_ = false;
+    };
+
     if (FAILED(DCompositionCreateDevice(dxgiDevice, __uuidof(IDCompositionDevice),
                                         reinterpret_cast<void**>(dcompDevice_.put())))
         || FAILED(dcompDevice_->CreateTargetForHwnd(hwnd_, TRUE, dcompTarget_.put()))
         || FAILED(dcompDevice_->CreateVisual(dcompVisual_.put()))
         || FAILED(dcompVisual_->SetContent(swapChain_.get()))
-        || FAILED(dcompTarget_->SetRoot(dcompVisual_.get()))) {
+        || FAILED(dcompTarget_->SetRoot(dcompVisual_.get()))
+        || FAILED(dcompDevice_->Commit())) {
+        cleanupOnFailure();
         return false;
     }
-    return SUCCEEDED(dcompDevice_->Commit());
+    dcompContentAttached_ = true;
+    return true;
 }
 
-void GlassRenderer::updateWinRtBackdropGeometry(const GlassViewModel& vm, const GlassLayout& layout, bool showBlur) {
+void GlassRenderer::updateWinRtBackdropGeometry(const GlassViewModel& /*vm*/, const GlassLayout& layout, bool showBlur) {
     if (!useWinRtComp_ || !backdropGroup_ || !backdropVisual_ || !backdropGeom_ || !surfaceVisual_ || !rootContainer_) return;
 
     const float scale = static_cast<float>(dpi_) / 96.0f;
@@ -796,75 +689,24 @@ void GlassRenderer::updateWinRtBackdropGeometry(const GlassViewModel& vm, const 
     setVisSize(backdropGroup_.get());
     setVisSize(surfaceVisual_.get());
     setVisSize(backdropVisual_.get());
-    setVisSize(orbLensGroup_.get());
-    setVisSize(orbLiquidGroup_.get());
-    setVisSize(orbLiquidVis_.get());
-    for (int i = 0; i < kSlabRefractRings; ++i) setVisSize(slabBevelVis_[i].get());
-    for (int i = 0; i < kOrbRefractRings; ++i) setVisSize(orbRingVis_[i].get());
 
     ComPtr<WUC::IVisual> bgGroupVis;
     if (SUCCEEDED(backdropGroup_->QueryInterface(IID_PPV_ARGS(bgGroupVis.put()))) && bgGroupVis) {
         bgGroupVis->put_Opacity(showBlur ? 1.0f : 0.0f);
     }
 
-    const float maxInset = std::min(layout.slabRect.width(), layout.slabRect.height()) * 0.25f;
-    const float totalBevel = layout.micro ? 6.0f : (layout.compact ? 11.0f : 16.0f);
-    const float step = totalBevel / static_cast<float>(kSlabRefractRings);
-    const auto setSlabGeom = [&](WUC::ICompositionRoundedRectangleGeometry* g, float insetDip) {
-        if (!g) return;
-        const float ins = std::min(insetDip, maxInset);
-        const float rr = std::max(2.0f, layout.slabRadius - ins * 0.72f);
-        g->put_Offset({(layout.slabRect.left + ins) * scale, (layout.slabRect.top + ins) * scale});
-        g->put_Size({std::max(1.0f, (layout.slabRect.width() - ins * 2.0f)) * scale,
-                     std::max(1.0f, (layout.slabRect.height() - ins * 2.0f)) * scale});
-        g->put_CornerRadius({rr * scale, rr * scale});
-    };
-    for (int i = 0; i < kSlabRefractRings; ++i) {
-        setSlabGeom(slabBevelGeom_[i].get(), step * static_cast<float>(i));
-    }
-    setSlabGeom(backdropGeom_.get(), totalBevel);
-
-    const bool showOrb = showBlur && (vm.phase == Phase::locked || vm.phase == Phase::preparing)
-                      && layout.dialOuterRadius >= 16.0f;
-    ComPtr<WUC::IVisual> orbVis, liqGroupVis;
-    if (SUCCEEDED(orbLensGroup_->QueryInterface(IID_PPV_ARGS(orbVis.put()))) && orbVis) {
-        orbVis->put_Opacity(showOrb ? 1.0f : 0.0f);
-    }
-    if (showOrb) {
-        const float cxPx = layout.dialCenterX * scale;
-        const float cyPx = layout.dialCenterY * scale;
-        const float R = layout.dialOuterRadius;
-        const float r = layout.dialInnerRadius;
-        orbOuterClipGeom_->put_Center({cxPx, cyPx});
-        orbOuterClipGeom_->put_Radius({R * scale, R * scale});
-
-        for (int i = 0; i < kOrbRefractRings; ++i) {
-            const float frac = 1.0f - (static_cast<float>(i) / static_cast<float>(kOrbRefractRings)) * 0.42f;
-            const float rrPx = std::max(1.0f, R * frac * scale);
-            orbRingGeom_[i]->put_Center({cxPx, cyPx});
-            orbRingGeom_[i]->put_Radius({rrPx, rrPx});
-        }
-
-        const float q = (vm.phase == Phase::locked) ? std::clamp(vm.remainingRatio, 0.0f, 1.0f) : 1.0f;
-        const bool showLiq = (q > 0.002f);
-        if (SUCCEEDED(orbLiquidGroup_->QueryInterface(IID_PPV_ARGS(liqGroupVis.put()))) && liqGroupVis) {
-            liqGroupVis->put_Opacity(showLiq ? 1.0f : 0.0f);
-        }
-        if (showLiq) {
-            orbInnerClipGeom_->put_Center({cxPx, cyPx});
-            orbInnerClipGeom_->put_Radius({r * scale, r * scale});
-            const float z = sphericalCapHeightFraction(q);
-            const float yWater = (layout.dialCenterY + r - 2.0f * r * z) * scale;
-            const float bottomPx = (layout.dialCenterY + r + 2.0f) * scale;
-            orbLiquidClipRect_->put_Offset({(layout.dialCenterX - r - 2.0f) * scale, yWater});
-            orbLiquidClipRect_->put_Size({(r * 2.0f + 4.0f) * scale, std::max(1.0f, bottomPx - yWater)});
-        }
-    }
+    // Clip single uniform frosted HostBackdropBrush directly to the full slabRect (zero bevel inset)
+    const float rr = std::max(2.0f, layout.slabRadius);
+    backdropGeom_->put_Offset({layout.slabRect.left * scale, layout.slabRect.top * scale});
+    backdropGeom_->put_Size({std::max(1.0f, layout.slabRect.width()) * scale,
+                             std::max(1.0f, layout.slabRect.height()) * scale});
+    backdropGeom_->put_CornerRadius({rr * scale, rr * scale});
 }
 
 bool GlassRenderer::createGpuPipeline() {
     if (!hwnd_ || !d2dFactory_) return false;
     teardownGpuResources();
+    backdropApplied_ = false;
 
     const UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
     const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1};
@@ -930,12 +772,19 @@ bool GlassRenderer::createGpuPipeline() {
 
     createLiquidShaderPipeline();
     loadIconBitmaps();
+    ++gpuDeviceGeneration_;
+    surfaceVisualHidden_ = false;
+    dcompContentAttached_ = !useWinRtComp_;
+    hasPresentedFrame_ = false;
     return true;
 }
 
 void GlassRenderer::invalidateBackdropCapture(bool dropExisting) {
     {
         std::lock_guard<std::mutex> lk(captureMutex_);
+        if (hwnd_) {
+            captureTargetMon_ = MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST);
+        }
         ++captureRequestSeq_;
         ++captureInvalidationEpoch_;
         if (dropExisting) {
@@ -947,8 +796,48 @@ void GlassRenderer::invalidateBackdropCapture(bool dropExisting) {
     if (dropExisting) {
         dropMonitorBackdrop();
         uploadedBackdropSeq_ = 0;
+        ++backdropPixelDiscardCount_;
     }
     captureCv_.notify_one();
+}
+
+void GlassRenderer::invalidateWindowBackdrop() {
+    backdropApplied_ = false;
+}
+
+void GlassRenderer::clearPresentedFrame() {
+    setBackdropCaptureActive(false);
+    invalidateBackdropCapture(true);
+    invalidateWindowBackdrop();
+
+    if (!useGdiFallback_ && d3dContext_ && backBufferRTV_ && swapChain_) {
+        d3dContext_->ClearRenderTargetView(backBufferRTV_.get(), kTransparentClearColor);
+        swapChain_->Present(0, 0);
+
+        if (useWinRtComp_) {
+            const auto hideVisual = [](IUnknown* unk) {
+                if (!unk) return;
+                ComPtr<WUC::IVisual> vis;
+                if (SUCCEEDED(unk->QueryInterface(IID_PPV_ARGS(vis.put()))) && vis) {
+                    vis->put_Opacity(0.0f);
+                }
+            };
+            hideVisual(backdropGroup_.get());
+            hideVisual(surfaceVisual_.get());
+            surfaceVisualHidden_ = true;
+        } else if (dcompVisual_ && dcompDevice_) {
+            dcompVisual_->SetContent(nullptr);
+            BOOL valid = FALSE;
+            if (SUCCEEDED(dcompDevice_->CheckDeviceState(&valid)) && valid) {
+                dcompDevice_->Commit();
+                dcompDevice_->WaitForCommitCompletion();
+            }
+            dcompContentAttached_ = false;
+        }
+    }
+
+    hasPresentedFrame_ = false;
+    ++presentedFrameClearCount_;
 }
 
 void GlassRenderer::setBackdropCaptureActive(bool active) {
@@ -1592,27 +1481,90 @@ bool GlassRenderer::consumeLatestCapturedBackdrop() {
     if (hasFreshData && ready.width > 0 && ready.height > 0
         && ready.bgra.size() == static_cast<std::size_t>(ready.width) * static_cast<std::size_t>(ready.height) * 4) {
         if (monitorBackdropTex_ && monitorBackdropSrv_ && monitorW_ == ready.width && monitorH_ == ready.height) {
-            d3dContext_->UpdateSubresource(monitorBackdropTex_.get(), 0, nullptr,
-                                           ready.bgra.data(), static_cast<UINT>(ready.width * 4), 0);
+            if (monitorBackdropHasMips_) {
+                d3dContext_->UpdateSubresource(monitorBackdropTex_.get(), 0, nullptr,
+                                               ready.bgra.data(), static_cast<UINT>(ready.width * 4), 0);
+                d3dContext_->GenerateMips(monitorBackdropSrv_.get());
+            } else {
+                int downW = 0, downH = 0;
+                std::vector<BYTE> downBgra;
+                clean::downsampleBackdropForSingleMip(ready.bgra.data(), ready.width, ready.height, downW, downH, downBgra);
+                if (downW == monitorTexW_ && downH == monitorTexH_ && !downBgra.empty()) {
+                    d3dContext_->UpdateSubresource(monitorBackdropTex_.get(), 0, nullptr,
+                                                   downBgra.data(),
+                                                   static_cast<UINT>(static_cast<std::size_t>(downW) * kBgraBytesPerPixel),
+                                                   0);
+                }
+            }
             monitorHandle_ = ready.monitor;
             monitorOriginX_ = ready.originX;
             monitorOriginY_ = ready.originY;
             uploadedBackdropSeq_ = ready.seq;
         } else {
-            D3D11_TEXTURE2D_DESC td{};
-            td.Width = static_cast<UINT>(ready.width);
-            td.Height = static_cast<UINT>(ready.height);
-            td.MipLevels = 1;
-            td.ArraySize = 1;
-            td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-            td.SampleDesc.Count = 1;
-            td.Usage = D3D11_USAGE_DEFAULT;
-            td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-            D3D11_SUBRESOURCE_DATA init{ready.bgra.data(), static_cast<UINT>(ready.width * 4), 0};
+            UINT fmtSupport = 0;
+            const bool canAutoGenMips = SUCCEEDED(d3dDevice_->CheckFormatSupport(DXGI_FORMAT_B8G8R8A8_UNORM, &fmtSupport))
+                && (fmtSupport & D3D11_FORMAT_SUPPORT_MIP_AUTOGEN) != 0
+                && (fmtSupport & D3D11_FORMAT_SUPPORT_RENDER_TARGET) != 0;
+
             ComPtr<ID3D11Texture2D> newTex;
             ComPtr<ID3D11ShaderResourceView> newSrv;
-            if (SUCCEEDED(d3dDevice_->CreateTexture2D(&td, &init, newTex.put()))
-                && SUCCEEDED(d3dDevice_->CreateShaderResourceView(newTex.get(), nullptr, newSrv.put()))) {
+            int texW = ready.width;
+            int texH = ready.height;
+            bool hasMips = false;
+
+            if (canAutoGenMips) {
+                D3D11_TEXTURE2D_DESC td{};
+                td.Width = static_cast<UINT>(ready.width);
+                td.Height = static_cast<UINT>(ready.height);
+                td.MipLevels = 0;
+                td.ArraySize = 1;
+                td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+                td.SampleDesc.Count = 1;
+                td.Usage = D3D11_USAGE_DEFAULT;
+                td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+                td.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
+                if (SUCCEEDED(d3dDevice_->CreateTexture2D(&td, nullptr, newTex.put()))
+                    && SUCCEEDED(d3dDevice_->CreateShaderResourceView(newTex.get(), nullptr, newSrv.put()))) {
+                    d3dContext_->UpdateSubresource(newTex.get(), 0, nullptr,
+                                                   ready.bgra.data(), static_cast<UINT>(ready.width * 4), 0);
+                    d3dContext_->GenerateMips(newSrv.get());
+                    hasMips = true;
+                } else {
+                    newTex.reset();
+                    newSrv.reset();
+                }
+            }
+
+            if (!newTex || !newSrv) {
+                int downW = 0, downH = 0;
+                std::vector<BYTE> downBgra;
+                clean::downsampleBackdropForSingleMip(ready.bgra.data(), ready.width, ready.height, downW, downH, downBgra);
+                if (downW > 0 && downH > 0 && !downBgra.empty()) {
+                    texW = downW;
+                    texH = downH;
+                    D3D11_TEXTURE2D_DESC td{};
+                    td.Width = static_cast<UINT>(downW);
+                    td.Height = static_cast<UINT>(downH);
+                    td.MipLevels = 1;
+                    td.ArraySize = 1;
+                    td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+                    td.SampleDesc.Count = 1;
+                    td.Usage = D3D11_USAGE_DEFAULT;
+                    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+                    D3D11_SUBRESOURCE_DATA init{
+                        downBgra.data(),
+                        static_cast<UINT>(static_cast<std::size_t>(downW) * kBgraBytesPerPixel),
+                        0
+                    };
+                    if (FAILED(d3dDevice_->CreateTexture2D(&td, &init, newTex.put()))
+                        || FAILED(d3dDevice_->CreateShaderResourceView(newTex.get(), nullptr, newSrv.put()))) {
+                        newTex.reset();
+                        newSrv.reset();
+                    }
+                }
+            }
+
+            if (newTex && newSrv) {
                 monitorBackdropTex_ = std::move(newTex);
                 monitorBackdropSrv_ = std::move(newSrv);
                 monitorHandle_ = ready.monitor;
@@ -1620,6 +1572,9 @@ bool GlassRenderer::consumeLatestCapturedBackdrop() {
                 monitorOriginY_ = ready.originY;
                 monitorW_ = ready.width;
                 monitorH_ = ready.height;
+                monitorTexW_ = texW;
+                monitorTexH_ = texH;
+                monitorBackdropHasMips_ = hasMips;
                 uploadedBackdropSeq_ = ready.seq;
             }
         }
@@ -1676,13 +1631,11 @@ bool GlassRenderer::renderLiquidGlassPass(const GlassViewModel& vm, const GlassL
 
     if (isLocked || isPreparing) {
         const float q = isLocked ? std::clamp(vm.remainingRatio, 0.0f, 1.0f) : 1.0f;
-        const float z = sphericalCapHeightFraction(q);
-        const float y0 = layout.dialCenterY + layout.dialInnerRadius - 2.0f * layout.dialInnerRadius * z;
         cb.orbGeom[0] = layout.dialCenterX;
         cb.orbGeom[1] = layout.dialCenterY;
         cb.orbGeom[2] = layout.dialOuterRadius;
         cb.orbGeom[3] = layout.dialInnerRadius;
-        cb.orbState[0] = y0;
+        cb.orbState[0] = isPreparing ? 1.0f : 0.0f;
         cb.orbState[1] = q;
         cb.orbState[2] = vm.urgencyMix;
         cb.orbState[3] = isLocked ? std::clamp(static_cast<float>(vm.holdPercent) / 100.0f, 0.0f, 1.0f) : 0.0f;
@@ -1810,6 +1763,7 @@ bool GlassRenderer::renderLiquidGlassPass(const GlassViewModel& vm, const GlassL
 
     ID3D11RenderTargetView* rtv = backBufferRTV_.get();
     d3dContext_->OMSetRenderTargets(1, &rtv, nullptr);
+    d3dContext_->OMSetDepthStencilState(nullptr, 0);
     const float blendFactor[4] = {0, 0, 0, 0};
     d3dContext_->OMSetBlendState(liquidBlend_.get(), blendFactor, 0xFFFFFFFFu);
 
@@ -1817,10 +1771,15 @@ bool GlassRenderer::renderLiquidGlassPass(const GlassViewModel& vm, const GlassL
     vp.Width = static_cast<float>(widthPx_);
     vp.Height = static_cast<float>(heightPx_);
     vp.MaxDepth = 1.0f;
+    d3dContext_->RSSetState(nullptr);
+    d3dContext_->RSSetScissorRects(0, nullptr);
     d3dContext_->RSSetViewports(1, &vp);
     d3dContext_->IASetInputLayout(nullptr);
     d3dContext_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     d3dContext_->VSSetShader(liquidVS_.get(), nullptr, 0);
+    d3dContext_->HSSetShader(nullptr, nullptr, 0);
+    d3dContext_->DSSetShader(nullptr, nullptr, 0);
+    d3dContext_->GSSetShader(nullptr, nullptr, 0);
     d3dContext_->PSSetShader(liquidPS_.get(), nullptr, 0);
     ID3D11Buffer* cbs[1] = {liquidCB_.get()};
     d3dContext_->PSSetConstantBuffers(0, 1, cbs);
@@ -1914,6 +1873,8 @@ void GlassRenderer::enterGdiFallback() {
     }
     teardownGpuResources();
     useGdiFallback_ = true;
+    backdropApplied_ = false;
+    hasPresentedFrame_ = false;
     if (hwnd_) {
         const MARGINS zero{0, 0, 0, 0};
         DwmExtendFrameIntoClientArea(hwnd_, &zero);
@@ -1922,7 +1883,7 @@ void GlassRenderer::enterGdiFallback() {
             DwmSetWindowAttribute(hwnd_, DWMWA_USE_HOSTBACKDROPBRUSH, &disableHost, sizeof(disableHost));
         }
         if (isWin11AcrylicSupported()) {
-            const DWORD none = 1; // DWMSBT_NONE
+            const DWORD none = kDwmSystemBackdropNone;
             DwmSetWindowAttribute(hwnd_, DWMWA_SYSTEMBACKDROP_TYPE, &none, sizeof(none));
         }
         RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW | RDW_FRAME);
@@ -1931,40 +1892,80 @@ void GlassRenderer::enterGdiFallback() {
 
 void GlassRenderer::applyWindowBackdrop(bool /*active*/, bool dark, bool transparencyEnabled, bool highContrast) {
     if (!hwnd_) return;
-    if (useGdiFallback_) {
-        const MARGINS zero{0, 0, 0, 0};
-        DwmExtendFrameIntoClientArea(hwnd_, &zero);
-        if (isWin11AcrylicSupported()) {
-            const DWORD none = 1;
-            DwmSetWindowAttribute(hwnd_, DWMWA_SYSTEMBACKDROP_TYPE, &none, sizeof(none));
-        }
+    if (backdropApplied_
+        && appliedGdiFallback_ == useGdiFallback_
+        && appliedWinRtComp_ == useWinRtComp_
+        && appliedDark_ == dark
+        && appliedTransparency_ == transparencyEnabled
+        && appliedHighContrast_ == highContrast) {
         return;
     }
 
-    const MARGINS margins{-1, -1, -1, -1};
-    DwmExtendFrameIntoClientArea(hwnd_, &margins);
+    // Clear cached state immediately before mutating any DWM attribute so a partial failure
+    // never leaves stale cache state or suppresses a retry on the next frame.
+    backdropApplied_ = false;
+    bool allSucceeded = true;
+    const auto recordDwmResult = [&](HRESULT hr) {
+        if (FAILED(hr)) {
+            allSucceeded = false;
+        }
+    };
 
-    const BOOL darkAttr = dark ? TRUE : FALSE;
-    DwmSetWindowAttribute(hwnd_, DWMWA_USE_IMMERSIVE_DARK_MODE, &darkAttr, sizeof(darkAttr));
+    if (useGdiFallback_) {
+        const MARGINS zero{0, 0, 0, 0};
+        recordDwmResult(DwmExtendFrameIntoClientArea(hwnd_, &zero));
+        if (isWin11HostBackdropSupported()) {
+            const BOOL disableHost = FALSE;
+            recordDwmResult(DwmSetWindowAttribute(hwnd_, DWMWA_USE_HOSTBACKDROPBRUSH, &disableHost, sizeof(disableHost)));
+        }
+        if (isWin11AcrylicSupported()) {
+            const DWORD none = kDwmSystemBackdropNone;
+            recordDwmResult(DwmSetWindowAttribute(hwnd_, DWMWA_SYSTEMBACKDROP_TYPE, &none, sizeof(none)));
+        }
+    } else {
+        const MARGINS margins{-1, -1, -1, -1};
+        recordDwmResult(DwmExtendFrameIntoClientArea(hwnd_, &margins));
 
-    if (isWin11HostBackdropSupported()) {
-        const BOOL useHost = (useWinRtComp_ && transparencyEnabled && !highContrast) ? TRUE : FALSE;
-        DwmSetWindowAttribute(hwnd_, DWMWA_USE_HOSTBACKDROPBRUSH, &useHost, sizeof(useHost));
-        const DWORD noRound = 1; // DWMWCP_DONOTROUND (GPU squircle + HostBackdropBlur clip cleanly!)
-        DwmSetWindowAttribute(hwnd_, DWMWA_WINDOW_CORNER_PREFERENCE, &noRound, sizeof(noRound));
-        const COLORREF noBorder = DWMWA_COLOR_NONE;
-        DwmSetWindowAttribute(hwnd_, DWMWA_BORDER_COLOR, &noBorder, sizeof(noBorder));
+        if (windowsBuildNumber() >= kWin10ImmersiveDarkModeBuild) {
+            const BOOL darkAttr = dark ? TRUE : FALSE;
+            recordDwmResult(DwmSetWindowAttribute(hwnd_, DWMWA_USE_IMMERSIVE_DARK_MODE, &darkAttr, sizeof(darkAttr)));
+        }
+
+        if (isWin11HostBackdropSupported()) {
+            const BOOL useHost = (useWinRtComp_ && transparencyEnabled && !highContrast) ? TRUE : FALSE;
+            recordDwmResult(DwmSetWindowAttribute(hwnd_, DWMWA_USE_HOSTBACKDROPBRUSH, &useHost, sizeof(useHost)));
+            const DWORD noRound = kDwmWindowCornerDoNotRound;
+            recordDwmResult(DwmSetWindowAttribute(hwnd_, DWMWA_WINDOW_CORNER_PREFERENCE, &noRound, sizeof(noRound)));
+            const COLORREF noBorder = DWMWA_COLOR_NONE;
+            recordDwmResult(DwmSetWindowAttribute(hwnd_, DWMWA_BORDER_COLOR, &noBorder, sizeof(noBorder)));
+        }
+        if (isWin11AcrylicSupported()) {
+            const DWORD none = kDwmSystemBackdropNone;
+            recordDwmResult(DwmSetWindowAttribute(hwnd_, DWMWA_SYSTEMBACKDROP_TYPE, &none, sizeof(none)));
+        }
     }
-    if (isWin11AcrylicSupported()) {
-        const DWORD none = 1; // DWMSBT_NONE
-        DwmSetWindowAttribute(hwnd_, DWMWA_SYSTEMBACKDROP_TYPE, &none, sizeof(none));
+
+    if (allSucceeded) {
+        appliedGdiFallback_ = useGdiFallback_;
+        appliedWinRtComp_ = useWinRtComp_;
+        appliedDark_ = dark;
+        appliedTransparency_ = transparencyEnabled;
+        appliedHighContrast_ = highContrast;
+        backdropApplied_ = true;
     }
 }
 
 bool GlassRenderer::resize(int widthPx, int heightPx, int dpi) {
-    widthPx_ = std::max(1, widthPx);
-    heightPx_ = std::max(1, heightPx);
-    dpi_ = std::max(96, dpi);
+    const int newW = std::max(1, widthPx);
+    const int newH = std::max(1, heightPx);
+    const int newDpi = std::max(96, dpi);
+    if (!useGdiFallback_ && swapChain_ && d2dContext_ && d2dTarget_ && backBufferRTV_
+        && widthPx_ == newW && heightPx_ == newH && dpi_ == newDpi) {
+        return true;
+    }
+    widthPx_ = newW;
+    heightPx_ = newH;
+    dpi_ = newDpi;
 
     if (useGdiFallback_) return true;
     if (!swapChain_ || !d2dContext_) {
@@ -2020,9 +2021,9 @@ bool GlassRenderer::ensureCountdownFormat(float safeChordWidthDip, float safeHei
     }
 
     const wchar_t* family = preferredDisplayFontFamily(dwriteFactory_.get());
-    float size = std::max(14.0f, targetFontSizeDip);
+    float size = std::max(5.5f, targetFontSizeDip);
 
-    for (int attempt = 0; attempt < 4; ++attempt) {
+    for (int attempt = 0; attempt < 6; ++attempt) {
         ComPtr<IDWriteTextFormat> candidate;
         if (FAILED(dwriteFactory_->CreateTextFormat(family, nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD,
                                                     DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
@@ -2050,8 +2051,8 @@ bool GlassRenderer::ensureCountdownFormat(float safeChordWidthDip, float safeHei
                 float scale = 1.0f;
                 if (usedW > safeChordWidthDip) scale = std::min(scale, (safeChordWidthDip / usedW) * 0.97f);
                 if (inkH > safeHeightDip) scale = std::min(scale, (safeHeightDip / inkH) * 0.95f);
-                if (scale < 0.995f) {
-                    size = std::max(12.0f, size * scale);
+                if (scale < 0.995f && size > 5.5f) {
+                    size = std::max(5.5f, size * scale);
                     continue;
                 }
                 // Compute true optical ink-center offset from 10:00 anchor so baseline never jumps at 9:59!
@@ -2071,180 +2072,62 @@ bool GlassRenderer::ensureCountdownFormat(float safeChordWidthDip, float safeHei
     return static_cast<bool>(fmtCountdown_);
 }
 
-bool GlassRenderer::ensureCarvedCountdownBitmap(const std::wstring& text, float boxWidthDip, float boxHeightDip,
-                                                float fontSizeDip, bool isDark) {
-    if (!d2dContext_ || !dwriteFactory_ || !fmtCountdown_ || text.empty()) return false;
-    if (carvedDigitBmp_ && carvedDigitText_ == text
-        && std::fabs(carvedDigitBoxW_ - boxWidthDip) < 0.5f
-        && std::fabs(carvedDigitBoxH_ - boxHeightDip) < 0.5f
-        && std::fabs(carvedDigitFont_ - fontSizeDip) < 0.5f
-        && carvedDigitDark_ == isDark && carvedDigitDpi_ == dpi_) {
-        return true;
+ID2D1BitmapBrush* GlassRenderer::ensureFrostedGrainBrush(bool isDark) {
+    if (!d2dContext_) return nullptr;
+    auto& slot = isDark ? frostedGrainBrushDark_ : frostedGrainBrushLight_;
+    if (slot) return slot.get();
+
+    constexpr UINT kTile = 128;
+    std::vector<BYTE> px(static_cast<std::size_t>(kTile) * kTile * 4, 0);
+    const auto hash21 = [](float x, float y) -> float {
+        float pxv = std::fmod(x * 123.34f, 1.0f);
+        float pyv = std::fmod(y * 456.21f, 1.0f);
+        if (pxv < 0.0f) pxv += 1.0f;
+        if (pyv < 0.0f) pyv += 1.0f;
+        const float d = pxv * (pxv + 45.32f) + pyv * (pyv + 45.32f);
+        pxv += d;
+        pyv += d;
+        const float prod = pxv * pyv;
+        return prod - std::floor(prod);
+    };
+
+    const float amp = isDark ? 0.016f : 0.011f;
+    for (UINT y = 0; y < kTile; ++y) {
+        for (UINT x = 0; x < kTile; ++x) {
+            const float n1 = hash21(static_cast<float>(x) + 17.13f, static_cast<float>(y) + 31.71f);
+            const float n2 = hash21(std::floor(static_cast<float>(x) * 0.5f) + 73.41f,
+                                    std::floor(static_cast<float>(y) * 0.5f) + 11.29f);
+            const float delta = ((n1 * 0.72f + n2 * 0.28f) - 0.5f) * amp;
+            const float a = std::min(1.0f, std::fabs(delta) * 2.0f);
+            const float tone = (delta >= 0.0f) ? 1.0f : 0.0f;
+            const BYTE premul = static_cast<BYTE>(std::lround(tone * a * 255.0f));
+            const BYTE alphaB = static_cast<BYTE>(std::lround(a * 255.0f));
+            const std::size_t i = (static_cast<std::size_t>(y) * kTile + x) * 4;
+            px[i + 0] = premul;
+            px[i + 1] = premul;
+            px[i + 2] = premul;
+            px[i + 3] = alphaB;
+        }
     }
 
-    const auto p = GlassPalette::make(isDark, true, false);
-    const float margin = 18.0f;
-    const float totalW = std::max(16.0f, boxWidthDip + margin * 2.0f);
-    const float totalH = std::max(16.0f, boxHeightDip + margin * 2.0f);
-    const UINT pxW = static_cast<UINT>(std::max(16, dipToPx(totalW, dpi_)));
-    const UINT pxH = static_cast<UINT>(std::max(16, dipToPx(totalH, dpi_)));
-
-    D2D1_BITMAP_PROPERTIES1 rtProps = D2D1::BitmapProperties1(
-        D2D1_BITMAP_OPTIONS_TARGET,
+    D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
+        D2D1_BITMAP_OPTIONS_NONE,
         D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
-        static_cast<float>(dpi_), static_cast<float>(dpi_));
-
-    ComPtr<ID2D1Bitmap1> maskBmp, floorBmp, outBmp;
-    if (FAILED(d2dContext_->CreateBitmap(D2D1::SizeU(pxW, pxH), nullptr, 0, &rtProps, maskBmp.put()))
-        || FAILED(d2dContext_->CreateBitmap(D2D1::SizeU(pxW, pxH), nullptr, 0, &rtProps, floorBmp.put()))
-        || FAILED(d2dContext_->CreateBitmap(D2D1::SizeU(pxW, pxH), nullptr, 0, &rtProps, outBmp.put()))) {
-        return false;
+        96.0f, 96.0f);
+    ComPtr<ID2D1Bitmap1> bmp;
+    if (FAILED(d2dContext_->CreateBitmap(D2D1::SizeU(kTile, kTile), px.data(), kTile * 4, &props, bmp.put())) || !bmp) {
+        return nullptr;
     }
 
-    ComPtr<IDWriteTextLayout> numLayout;
-    const UINT32 len = static_cast<UINT32>(text.size());
-    if (FAILED(dwriteFactory_->CreateTextLayout(text.c_str(), len, fmtCountdown_.get(),
-                                                boxWidthDip, boxHeightDip, numLayout.put())) || !numLayout) {
-        return false;
+    D2D1_BITMAP_BRUSH_PROPERTIES bbp{};
+    bbp.extendModeX = D2D1_EXTEND_MODE_WRAP;
+    bbp.extendModeY = D2D1_EXTEND_MODE_WRAP;
+    bbp.interpolationMode = D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR;
+    if (FAILED(d2dContext_->CreateBitmapBrush(bmp.get(), &bbp, nullptr, slot.put()))) {
+        slot.reset();
+        return nullptr;
     }
-    if (tabularTypography_) {
-        numLayout->SetTypography(tabularTypography_.get(), DWRITE_TEXT_RANGE{0, len});
-    }
-
-    const D2D1_POINT_2F drawPt{margin + countdownInkOffsetX_, margin + countdownInkOffsetY_};
-
-    // 1. Render single crisp grayscale glyph mask M
-    d2dContext_->SetTarget(maskBmp.get());
-    d2dContext_->SetDpi(static_cast<float>(dpi_), static_cast<float>(dpi_));
-    d2dContext_->BeginDraw();
-    d2dContext_->SetTransform(D2D1::Matrix3x2F::Identity());
-    d2dContext_->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
-    ComPtr<ID2D1SolidColorBrush> whiteB;
-    if (SUCCEEDED(d2dContext_->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f), whiteB.put()))) {
-        d2dContext_->DrawTextLayout(drawPt, numLayout.get(), whiteB.get());
-    }
-    if (FAILED(d2dContext_->EndDraw())) {
-        d2dContext_->SetTarget(d2dTarget_.get());
-        return false;
-    }
-
-    // 2. Render sculpted opaque carved floor gradient inside M (Light #142D41 -> #1B3449, Dark #ECF5F6 -> #D8E7EE)
-    d2dContext_->SetTarget(floorBmp.get());
-    d2dContext_->BeginDraw();
-    d2dContext_->SetTransform(D2D1::Matrix3x2F::Identity());
-    d2dContext_->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
-    D2D1_GRADIENT_STOP fStops[2] = {
-        {0.0f, toD2D(p.digitCarveTop)},
-        {1.0f, toD2D(p.digitCarveBottom)}
-    };
-    ComPtr<ID2D1GradientStopCollection> fCol;
-    ComPtr<ID2D1LinearGradientBrush> fGrad;
-    if (SUCCEEDED(d2dContext_->CreateGradientStopCollection(fStops, 2, fCol.put()))
-        && SUCCEEDED(d2dContext_->CreateLinearGradientBrush(
-            D2D1::LinearGradientBrushProperties(
-                D2D1::Point2F(margin, margin + boxHeightDip * 0.15f),
-                D2D1::Point2F(margin, margin + boxHeightDip * 0.85f)),
-            fCol.get(), fGrad.put()))) {
-        d2dContext_->DrawTextLayout(drawPt, numLayout.get(), fGrad.get());
-    }
-    if (FAILED(d2dContext_->EndDraw())) {
-        d2dContext_->SetTarget(d2dTarget_.get());
-        return false;
-    }
-
-    // 3. Composite precision optical carved-in-glass relief (ZERO cheap neon bloom!)
-    const float s = std::clamp(fontSizeDip / 116.0f, 0.30f, 1.25f);
-    const auto drawInnerWall = [&](const ColorRgba& col, float dx, float dy, float blur) {
-        ComPtr<ID2D1Effect> flood, inv, shift, gblur, clipIn;
-        if (FAILED(d2dContext_->CreateEffect(CLSID_D2D1Flood, flood.put()))
-            || FAILED(d2dContext_->CreateEffect(CLSID_D2D1Composite, inv.put()))
-            || FAILED(d2dContext_->CreateEffect(CLSID_D2D12DAffineTransform, shift.put()))
-            || FAILED(d2dContext_->CreateEffect(CLSID_D2D1GaussianBlur, gblur.put()))
-            || FAILED(d2dContext_->CreateEffect(CLSID_D2D1Composite, clipIn.put()))) {
-            return;
-        }
-        D2D1_VECTOR_4F cv{col.r, col.g, col.b, col.a};
-        flood->SetValue(D2D1_FLOOD_PROP_COLOR, cv);
-        inv->SetValue(D2D1_COMPOSITE_PROP_MODE, D2D1_COMPOSITE_MODE_SOURCE_OUT);
-        inv->SetInput(0, maskBmp.get());
-        inv->SetInputEffect(1, flood.get());
-        shift->SetInputEffect(0, inv.get());
-        shift->SetValue(D2D1_2DAFFINETRANSFORM_PROP_TRANSFORM_MATRIX, D2D1::Matrix3x2F::Translation(dx, dy));
-        gblur->SetInputEffect(0, shift.get());
-        gblur->SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, blur);
-        clipIn->SetValue(D2D1_COMPOSITE_PROP_MODE, D2D1_COMPOSITE_MODE_SOURCE_IN);
-        clipIn->SetInput(0, maskBmp.get());
-        clipIn->SetInputEffect(1, gblur.get());
-        d2dContext_->DrawImage(clipIn.get());
-    };
-
-    d2dContext_->SetTarget(outBmp.get());
-    d2dContext_->BeginDraw();
-    d2dContext_->SetTransform(D2D1::Matrix3x2F::Identity());
-    d2dContext_->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
-
-    // Layer A & B: Strictly OUTSIDE-only optical separation shadow + rim catchlight
-    // (clipped via SOURCE_OUT against maskBmp so ZERO backing ever muddies the translucent glass interior!)
-    const auto drawOuterRim = [&](const ColorRgba& col, float dx, float dy, float blur) {
-        ComPtr<ID2D1Effect> shift, gblur, flood, tint, clipOut;
-        if (FAILED(d2dContext_->CreateEffect(CLSID_D2D12DAffineTransform, shift.put()))
-            || FAILED(d2dContext_->CreateEffect(CLSID_D2D1GaussianBlur, gblur.put()))
-            || FAILED(d2dContext_->CreateEffect(CLSID_D2D1Flood, flood.put()))
-            || FAILED(d2dContext_->CreateEffect(CLSID_D2D1Composite, tint.put()))
-            || FAILED(d2dContext_->CreateEffect(CLSID_D2D1Composite, clipOut.put()))) {
-            return;
-        }
-        shift->SetInput(0, maskBmp.get());
-        shift->SetValue(D2D1_2DAFFINETRANSFORM_PROP_TRANSFORM_MATRIX, D2D1::Matrix3x2F::Translation(dx, dy));
-        gblur->SetInputEffect(0, shift.get());
-        gblur->SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, blur);
-        D2D1_VECTOR_4F cv{col.r, col.g, col.b, col.a};
-        flood->SetValue(D2D1_FLOOD_PROP_COLOR, cv);
-        tint->SetValue(D2D1_COMPOSITE_PROP_MODE, D2D1_COMPOSITE_MODE_SOURCE_IN);
-        tint->SetInputEffect(0, gblur.get());
-        tint->SetInputEffect(1, flood.get());
-        clipOut->SetValue(D2D1_COMPOSITE_PROP_MODE, D2D1_COMPOSITE_MODE_SOURCE_OUT);
-        clipOut->SetInput(0, maskBmp.get());
-        clipOut->SetInputEffect(1, tint.get());
-        d2dContext_->DrawImage(clipOut.get());
-    };
-    if (!isDark) {
-        // Light mode: whisper-soft bright crystal outer halo + gentle floating drop shadow + sunlit outer catchlight
-        drawOuterRim(ColorRgba{p.textBackplate.r, p.textBackplate.g, p.textBackplate.b, 0.42f}, 0.0f, 0.0f, 2.8f * s);
-        drawOuterRim(ColorRgba{0.02f, 0.10f, 0.20f, 0.30f}, 1.2f * s, 2.4f * s, 2.6f * s);
-        drawOuterRim(ColorRgba{1.0f, 1.0f, 1.0f, 0.72f}, 1.35f * s, 1.75f * s, 0.65f * s);
-    } else {
-        // Dark mode: soft outer floating crystal shadow + top-left contact crease + subtle cyan lower-right rim
-        drawOuterRim(ColorRgba{0.01f, 0.04f, 0.09f, 0.54f}, 1.0f * s, 2.3f * s, 3.4f * s);
-        drawOuterRim(ColorRgba{0.01f, 0.04f, 0.09f, 0.52f}, -1.0f * s, -1.35f * s, 0.90f * s);
-        drawOuterRim(ColorRgba{0.76f, 0.96f, 1.0f, 0.36f}, 1.15f * s, 1.45f * s, 0.65f * s);
-    }
-
-    // Layer C: Translucent molded-crystal vertical tint (lets wavy liquid & meniscus shine through!)
-    d2dContext_->DrawBitmap(floorBmp.get(), D2D1::RectF(0.0f, 0.0f, totalW, totalH));
-
-    // Layer D: All-around inner glass Fresnel rim (hollow-core clarity, bright grazing glass walls!)
-    drawInnerWall(isDark ? ColorRgba{0.88f, 0.98f, 1.0f, 0.54f} : ColorRgba{0.96f, 0.99f, 1.0f, 0.64f},
-                  0.0f, 0.0f, (isDark ? 1.55f : 1.45f) * s);
-
-    // Layer E: 3D embossed glass bevel — bright top-left specular catchlight & deep bottom-right refracted rim
-    drawInnerWall(p.digitInnerLip, 1.55f * s, 2.05f * s, 0.85f * s);
-    drawInnerWall(p.digitInnerShadow, -1.75f * s, -2.25f * s, 1.15f * s);
-    drawInnerWall(ColorRgba{0.52f, 0.95f, 1.0f, isDark ? 0.42f : 0.34f}, -0.95f * s, -1.25f * s, 0.70f * s);
-
-    const HRESULT hr = d2dContext_->EndDraw();
-    d2dContext_->SetTarget(d2dTarget_.get());
-    if (FAILED(hr)) return false;
-
-    carvedDigitBmp_ = std::move(outBmp);
-    carvedDigitText_ = text;
-    carvedDigitBoxW_ = boxWidthDip;
-    carvedDigitBoxH_ = boxHeightDip;
-    carvedDigitFont_ = fontSizeDip;
-    carvedDigitMargin_ = margin;
-    carvedDigitDark_ = isDark;
-    carvedDigitDpi_ = dpi_;
-    return true;
+    return slot.get();
 }
 
 // --- v5 THICK OPTICAL REFRACTIVE LIQUID-GLASS & STRONG NEUMORPHISM PRIMITIVES ---
@@ -2258,6 +2141,7 @@ void GlassRenderer::drawCrystalSlab(const GlassLayout& layout, const GlassPalett
     ComPtr<ID2D1RoundedRectangleGeometry> slabGeo;
     d2dFactory_->CreateRoundedRectangleGeometry(slabRR, slabGeo.put());
 
+    // 1. Soft neutral macOS window drop shadow strictly OUTSIDE slabRect (no neon skirt or caustic spill)
     if (!p.highContrast && slabGeo) {
         const auto fillExcluded = [&](const D2D1_ROUNDED_RECT& outerRR, ID2D1Brush* brush) {
             ComPtr<ID2D1RoundedRectangleGeometry> outerGeo;
@@ -2273,184 +2157,66 @@ void GlassRenderer::drawCrystalSlab(const GlassLayout& layout, const GlassPalett
             }
         };
 
-        // 1. Deep grounded elevation shadow strictly OUTSIDE slabRect (lifts thick 12-DIP crystal block off desktop!)
-        for (int s = 7; s >= 1; --s) {
-            const float sp = static_cast<float>(s) * 2.1f;
-            const float dx = 1.5f + static_cast<float>(s) * 1.1f;
-            const float dy = 4.0f + static_cast<float>(s) * 2.1f;
-            DipRect sh{r.left + dx - sp * 0.45f, r.top + dy - sp * 0.35f,
-                       r.right + dx + sp * 0.50f, r.bottom + dy + sp * 0.55f};
+        const float gScale = std::clamp((layout.height - r.bottom) / 24.0f, 0.12f, 1.0f);
+        for (int s = 5; s >= 1; --s) {
+            const float sp = static_cast<float>(s) * 1.8f * gScale;
+            const float dy = (2.0f + static_cast<float>(s) * 1.6f) * gScale;
+            DipRect sh{
+                std::max(1.0f, r.left - sp * 0.40f),
+                std::max(1.0f, r.top + dy - sp * 0.30f),
+                std::min(layout.width - 1.0f, r.right + sp * 0.40f),
+                std::min(layout.height - 1.0f, r.bottom + dy + sp * 0.45f)
+            };
             ColorRgba sc = p.slabShadow;
-            sc.a *= (0.36f / static_cast<float>(s + 1));
+            sc.a *= (0.30f / static_cast<float>(s + 1));
             ComPtr<ID2D1SolidColorBrush> sb;
             if (SUCCEEDED(d2dContext_->CreateSolidColorBrush(toD2D(sc), sb.put()))) {
-                fillExcluded(toRounded(sh, rad + sp * 0.35f), sb.get());
+                fillExcluded(toRounded(sh, rad + sp * 0.25f), sb.get());
             }
-        }
-
-        // Subtle cyan-violet prismatic caustic light transmission spilling outside lower-right glass corner (Ref 1!)
-        if (!layout.micro) {
-            DipRect cRect{r.left + 3.0f, r.top + 3.0f, r.right + 10.0f, r.bottom + 11.0f};
-            D2D1_GRADIENT_STOP caStops[3] = {
-                {0.00f, D2D1::ColorF(0.32f, 0.92f, 1.00f, 0.00f)},
-                {0.68f, D2D1::ColorF(0.42f, 0.88f, 1.00f, p.isDark ? 0.14f : 0.16f)},
-                {1.00f, D2D1::ColorF(0.68f, 0.58f, 1.00f, p.isDark ? 0.22f : 0.24f)}
-            };
-            ComPtr<ID2D1GradientStopCollection> caCol;
-            ComPtr<ID2D1LinearGradientBrush> caGrad;
-            if (SUCCEEDED(d2dContext_->CreateGradientStopCollection(caStops, 3, caCol.put()))
-                && SUCCEEDED(d2dContext_->CreateLinearGradientBrush(
-                    D2D1::LinearGradientBrushProperties(D2D1::Point2F(r.centerX(), r.centerY()),
-                                                        D2D1::Point2F(r.right + 8.0f, r.bottom + 9.0f)),
-                    caCol.get(), caGrad.put()))) {
-                fillExcluded(toRounded(cRect, rad + 3.0f), caGrad.get());
-            }
-        }
-
-        // 2. Extruded 5.5 DIP physical optical glass side-wall skirt strictly OUTSIDE lower-right (Refs 1 & 4!)
-        const float th = layout.slabThickness;
-        DipRect skirtR{r.left + th * 0.45f, r.top + th * 0.65f,
-                       r.right + th * 0.85f, r.bottom + th};
-        D2D1_GRADIENT_STOP skStops[4] = {
-            {0.00f, toD2D(ColorRgba{0.78f, 0.96f, 1.00f, p.isDark ? 0.30f : 0.48f})},
-            {0.42f, toD2D(ColorRgba{0.18f, 0.56f, 0.88f, p.isDark ? 0.42f : 0.44f})},
-            {0.76f, toD2D(ColorRgba{0.42f, 0.86f, 1.00f, p.isDark ? 0.54f : 0.56f})},
-            {1.00f, toD2D(ColorRgba{0.74f, 0.62f, 1.00f, p.isDark ? 0.46f : 0.48f})}
-        };
-        ComPtr<ID2D1GradientStopCollection> skCol;
-        ComPtr<ID2D1LinearGradientBrush> skGrad;
-        if (SUCCEEDED(d2dContext_->CreateGradientStopCollection(skStops, 4, skCol.put()))
-            && SUCCEEDED(d2dContext_->CreateLinearGradientBrush(
-                D2D1::LinearGradientBrushProperties(D2D1::Point2F(r.left, r.top), D2D1::Point2F(r.right, r.bottom)),
-                skCol.get(), skGrad.put()))) {
-            fillExcluded(toRounded(skirtR, rad), skGrad.get());
         }
     }
 
-    // 3. Ultra-clear optical crystal interior wash (~95% transparent!)
+    // 2. Clean neutral frosted interior wash + delicate 1px satin micro-grain
     D2D1_GRADIENT_STOP wStops[3] = {
         {0.0f, toD2D(p.slabWashTopLeft)},
-        {0.48f, toD2D(p.slabWashMid)},
+        {0.5f, toD2D(p.slabWashMid)},
         {1.0f, toD2D(p.slabWashBottomRight)}
     };
     ComPtr<ID2D1GradientStopCollection> wCol;
     ComPtr<ID2D1LinearGradientBrush> wGrad;
     if (SUCCEEDED(d2dContext_->CreateGradientStopCollection(wStops, 3, wCol.put()))
         && SUCCEEDED(d2dContext_->CreateLinearGradientBrush(
-            D2D1::LinearGradientBrushProperties(D2D1::Point2F(r.left, r.top), D2D1::Point2F(r.right, r.bottom)),
+            D2D1::LinearGradientBrushProperties(D2D1::Point2F(r.left, r.top), D2D1::Point2F(r.left, r.bottom)),
             wCol.get(), wGrad.put()))) {
         d2dContext_->FillRoundedRectangle(slabRR, wGrad.get());
     }
-
-    // 4. Broad Pillowed Thick-Glass Inner Chamfer + Prismatic Dispersion + Dark TIR Contour (Refs 1, 2, 3, 4!)
-    if (!p.highContrast && slabGeo) {
-        ComPtr<ID2D1Layer> innerLayer;
-        if (SUCCEEDED(d2dContext_->CreateLayer(innerLayer.put()))) {
-            d2dContext_->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(), slabGeo.get()), innerLayer.get());
-
-            // 4a. Whisper-light upper-left studio specular reflection across front crystal face
-            if (!layout.micro) {
-                D2D1_GRADIENT_STOP faceStops[3] = {
-                    {0.00f, D2D1::ColorF(1.0f, 1.0f, 1.0f, p.isDark ? 0.085f : 0.14f)},
-                    {0.34f, D2D1::ColorF(0.88f, 0.98f, 1.0f, p.isDark ? 0.015f : 0.03f)},
-                    {1.00f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.00f)}
-                };
-                ComPtr<ID2D1GradientStopCollection> fCol;
-                ComPtr<ID2D1LinearGradientBrush> fGrad;
-                if (SUCCEEDED(d2dContext_->CreateGradientStopCollection(faceStops, 3, fCol.put()))
-                    && SUCCEEDED(d2dContext_->CreateLinearGradientBrush(
-                        D2D1::LinearGradientBrushProperties(D2D1::Point2F(r.left, r.top),
-                                                            D2D1::Point2F(r.left + r.width() * 0.65f, r.top + r.height() * 0.55f)),
-                        fCol.get(), fGrad.put()))) {
-                    d2dContext_->FillRectangle(toD2D(r), fGrad.get());
-                }
-            }
-
-            // 4b. Broad luminous pillowed inner chamfer bloom (Ref 3 thick beveled glass edge: 14 DIP soft inward glow!)
-            const float bevelW = layout.micro ? 4.0f : (layout.compact ? 9.0f : 14.5f);
-            for (int b = 4; b >= 1; --b) {
-                const float t = static_cast<float>(b) / 4.0f;
-                const float sw = bevelW * t;
-                const float alpha = (p.isDark ? 0.068f : 0.115f) * (1.28f - t * 0.85f);
-                D2D1_GRADIENT_STOP bStops[3] = {
-                    {0.00f, D2D1::ColorF(1.00f, 1.00f, 1.00f, alpha * 1.45f)},
-                    {0.48f, D2D1::ColorF(0.76f, 0.95f, 1.00f, alpha * 0.55f)},
-                    {1.00f, D2D1::ColorF(0.68f, 0.94f, 1.00f, alpha * 1.25f)}
-                };
-                ComPtr<ID2D1GradientStopCollection> bCol;
-                ComPtr<ID2D1LinearGradientBrush> bGrad;
-                if (SUCCEEDED(d2dContext_->CreateGradientStopCollection(bStops, 3, bCol.put()))
-                    && SUCCEEDED(d2dContext_->CreateLinearGradientBrush(
-                        D2D1::LinearGradientBrushProperties(D2D1::Point2F(r.left, r.top), D2D1::Point2F(r.right, r.bottom)),
-                        bCol.get(), bGrad.put()))) {
-                    d2dContext_->DrawRoundedRectangle(slabRR, bGrad.get(), sw);
-                }
-            }
-
-            // 4c. Subtle prismatic dispersion iridescence riding inside thick curved glass corners (Ref 1!)
-            if (!layout.micro) {
-                D2D1_GRADIENT_STOP pStops[5] = {
-                    {0.00f, D2D1::ColorF(0.45f, 0.96f, 1.00f, p.isDark ? 0.24f : 0.22f)},
-                    {0.22f, D2D1::ColorF(0.72f, 0.58f, 1.00f, p.isDark ? 0.10f : 0.12f)},
-                    {0.50f, D2D1::ColorF(1.00f, 1.00f, 1.00f, 0.00f)},
-                    {0.78f, D2D1::ColorF(0.32f, 0.94f, 1.00f, p.isDark ? 0.24f : 0.22f)},
-                    {1.00f, D2D1::ColorF(0.96f, 0.56f, 0.86f, p.isDark ? 0.22f : 0.20f)}
-                };
-                ComPtr<ID2D1GradientStopCollection> pCol;
-                ComPtr<ID2D1LinearGradientBrush> pGrad;
-                if (SUCCEEDED(d2dContext_->CreateGradientStopCollection(pStops, 5, pCol.put()))
-                    && SUCCEEDED(d2dContext_->CreateLinearGradientBrush(
-                        D2D1::LinearGradientBrushProperties(D2D1::Point2F(r.left, r.top), D2D1::Point2F(r.right, r.bottom)),
-                        pCol.get(), pGrad.put()))) {
-                    DipRect prismR{r.left + 2.5f, r.top + 2.5f, r.right - 2.5f, r.bottom - 2.5f};
-                    d2dContext_->DrawRoundedRectangle(toRounded(prismR, std::max(4.0f, rad - 2.5f)), pGrad.get(), 4.5f);
-                }
-            }
-
-            // 4d. Machined inner facet catchlight inset 5.5 DIP (shows physical glass chamfer width!)
-            if (!layout.micro) {
-                const float ins = 5.5f;
-                DipRect innerFacet{r.left + ins, r.top + ins, r.right - ins, r.bottom - ins};
-                D2D1_GRADIENT_STOP ifStops[3] = {
-                    {0.00f, D2D1::ColorF(1.0f, 1.0f, 1.0f, p.isDark ? 0.34f : 0.62f)},
-                    {0.50f, D2D1::ColorF(0.70f, 0.92f, 1.0f, p.isDark ? 0.08f : 0.16f)},
-                    {1.00f, D2D1::ColorF(0.60f, 0.94f, 1.0f, p.isDark ? 0.28f : 0.44f)}
-                };
-                ComPtr<ID2D1GradientStopCollection> ifCol;
-                ComPtr<ID2D1LinearGradientBrush> ifGrad;
-                if (SUCCEEDED(d2dContext_->CreateGradientStopCollection(ifStops, 3, ifCol.put()))
-                    && SUCCEEDED(d2dContext_->CreateLinearGradientBrush(
-                        D2D1::LinearGradientBrushProperties(D2D1::Point2F(r.left, r.top), D2D1::Point2F(r.right, r.bottom)),
-                        ifCol.get(), ifGrad.put()))) {
-                    d2dContext_->DrawRoundedRectangle(toRounded(innerFacet, std::max(4.0f, rad - ins)), ifGrad.get(), 0.95f);
-                }
-            }
-
-            d2dContext_->PopLayer();
+    if (!p.highContrast) {
+        if (ID2D1BitmapBrush* grainBrush = ensureFrostedGrainBrush(p.isDark)) {
+            const float invScale = 96.0f / static_cast<float>(std::max(96, dpi_));
+            grainBrush->SetTransform(D2D1::Matrix3x2F::Scale(invScale, invScale));
+            d2dContext_->FillRoundedRectangle(slabRR, grainBrush);
         }
+    }
 
-        // 5. Crisp Dark TIR (Total Internal Reflection) Outer Contour + Bright Specular Outer Lip (Refs 2 & 4!)
-        ComPtr<ID2D1SolidColorBrush> tirB;
-        const ColorRgba tirCol = p.isDark ? ColorRgba::fromHex(0x020814, 0.72f)
-                                          : ColorRgba::fromHex(0x0B2B4C, 0.36f);
-        if (SUCCEEDED(d2dContext_->CreateSolidColorBrush(toD2D(tirCol), tirB.put()))) {
-            DipRect tirR{r.left + 0.6f, r.top + 0.6f, r.right - 0.6f, r.bottom - 0.6f};
-            d2dContext_->DrawRoundedRectangle(toRounded(tirR, std::max(2.0f, rad - 0.6f)), tirB.get(), 2.1f);
+    // 3. Restrained 1px macOS glass hairline border (outer separator + subtle inner top catchlight)
+    if (!p.highContrast) {
+        ComPtr<ID2D1SolidColorBrush> outerB, innerB;
+        if (SUCCEEDED(d2dContext_->CreateSolidColorBrush(
+                D2D1::ColorF(0.0f, 0.0f, 0.0f, p.isDark ? 0.42f : 0.11f), outerB.put()))) {
+            d2dContext_->DrawRoundedRectangle(slabRR, outerB.get(), 1.0f);
         }
-
-        D2D1_GRADIENT_STOP eStops[4] = {
-            {0.00f, toD2D(p.litEdge)},
-            {0.34f, D2D1::ColorF(p.litEdge.r, p.litEdge.g, p.litEdge.b, p.litEdge.a * 0.40f)},
-            {0.68f, D2D1::ColorF(0.62f, 0.92f, 1.00f, p.isDark ? 0.26f : 0.36f)},
-            {1.00f, D2D1::ColorF(0.86f, 0.98f, 1.00f, p.isDark ? 0.72f : 0.90f)}
+        D2D1_GRADIENT_STOP eStops[2] = {
+            {0.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, p.isDark ? 0.24f : 0.80f)},
+            {1.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, p.isDark ? 0.10f : 0.42f)}
         };
         ComPtr<ID2D1GradientStopCollection> eCol;
         ComPtr<ID2D1LinearGradientBrush> eGrad;
-        if (SUCCEEDED(d2dContext_->CreateGradientStopCollection(eStops, 4, eCol.put()))
+        if (SUCCEEDED(d2dContext_->CreateGradientStopCollection(eStops, 2, eCol.put()))
             && SUCCEEDED(d2dContext_->CreateLinearGradientBrush(
-                D2D1::LinearGradientBrushProperties(D2D1::Point2F(r.left, r.top), D2D1::Point2F(r.right, r.bottom)),
+                D2D1::LinearGradientBrushProperties(D2D1::Point2F(r.left, r.top), D2D1::Point2F(r.left, r.bottom)),
                 eCol.get(), eGrad.put()))) {
-            d2dContext_->DrawRoundedRectangle(slabRR, eGrad.get(), 1.55f);
+            DipRect inR{r.left + 1.0f, r.top + 1.0f, r.right - 1.0f, r.bottom - 1.0f};
+            d2dContext_->DrawRoundedRectangle(toRounded(inR, std::max(1.0f, rad - 1.0f)), eGrad.get(), 1.0f);
         }
     } else {
         ComPtr<ID2D1SolidColorBrush> hc;
@@ -2460,148 +2226,31 @@ void GlassRenderer::drawCrystalSlab(const GlassLayout& layout, const GlassPalett
     }
 }
 
-void GlassRenderer::drawThickGlassPanel(const DipRect& baseRect, float radius, float bevelWidth,
+void GlassRenderer::drawThickGlassPanel(const DipRect& baseRect, float radius, float /*bevelWidth*/,
                                         bool hovered, bool pressed, bool accentGlow, const GlassPalette& p) {
     if (baseRect.empty() || !d2dContext_) return;
-    const float travel = pressed ? 1.2f : 0.0f;
+    const float travel = pressed ? 0.8f : 0.0f;
     DipRect r{baseRect.left, baseRect.top + travel, baseRect.right, baseRect.bottom + travel};
     const auto rr = toRounded(r, radius);
 
-    ComPtr<ID2D1RoundedRectangleGeometry> panelGeo;
-    d2dFactory_->CreateRoundedRectangleGeometry(rr, panelGeo.put());
-
-    if (!p.highContrast && panelGeo) {
-        const auto fillExcluded = [&](const D2D1_ROUNDED_RECT& outerRR, ID2D1Brush* brush) {
-            ComPtr<ID2D1RoundedRectangleGeometry> outerGeo;
-            ComPtr<ID2D1PathGeometry> bandGeo;
-            ComPtr<ID2D1GeometrySink> sink;
-            if (SUCCEEDED(d2dFactory_->CreateRoundedRectangleGeometry(outerRR, outerGeo.put()))
-                && SUCCEEDED(d2dFactory_->CreatePathGeometry(bandGeo.put()))
-                && SUCCEEDED(bandGeo->Open(sink.put()))
-                && SUCCEEDED(outerGeo->CombineWithGeometry(panelGeo.get(), D2D1_COMBINE_MODE_EXCLUDE,
-                                                           nullptr, sink.get()))
-                && SUCCEEDED(sink->Close())) {
-                d2dContext_->FillGeometry(bandGeo.get(), brush);
-            }
-        };
-
-        // 1. Tactile neumorphic bottom-right elevation shadow + subtle top-left bright lift rim (Refs 1, 2, 3!)
-        const int shadowSteps = pressed ? 2 : 5;
-        for (int s = shadowSteps; s >= 1; --s) {
-            const float sp = static_cast<float>(s) * 1.45f;
-            const float dx = 1.0f + static_cast<float>(s) * 1.05f;
-            const float dy = 2.0f + static_cast<float>(s) * 1.45f;
-            DipRect sh{r.left + dx - sp * 0.35f, r.top + dy - sp * 0.30f,
-                       r.right + dx + sp * 0.45f, r.bottom + dy + sp * 0.45f};
-            ColorRgba sc = p.slabShadow;
-            sc.a *= ((pressed ? 0.16f : 0.30f) / static_cast<float>(s + 1));
-            ComPtr<ID2D1SolidColorBrush> sb;
-            if (SUCCEEDED(d2dContext_->CreateSolidColorBrush(toD2D(sc), sb.put()))) {
-                fillExcluded(toRounded(sh, radius + sp * 0.3f), sb.get());
-            }
-        }
-        // Subtle top-left neumorphic light catch halo
-        if (!pressed) {
-            DipRect hi{r.left - 2.0f, r.top - 2.0f, r.right - 0.5f, r.bottom - 0.5f};
-            ComPtr<ID2D1SolidColorBrush> hb;
-            if (SUCCEEDED(d2dContext_->CreateSolidColorBrush(
-                    D2D1::ColorF(1.0f, 1.0f, 1.0f, p.isDark ? 0.08f : 0.24f), hb.put()))) {
-                fillExcluded(toRounded(hi, radius + 1.0f), hb.get());
-            }
-        }
-        // Optional subtle cyan caustic bounce below-right of featured card (Ref 1!)
-        if (accentGlow && !pressed) {
-            DipRect cg{r.left + 3.0f, r.top + 3.0f, r.right + 6.0f, r.bottom + 7.0f};
-            D2D1_GRADIENT_STOP cStops[2] = {
-                {0.0f, D2D1::ColorF(0.24f, 0.88f, 1.00f, 0.0f)},
-                {1.0f, D2D1::ColorF(0.24f, 0.88f, 1.00f, p.isDark ? 0.16f : 0.18f)}
-            };
-            ComPtr<ID2D1GradientStopCollection> cCol;
-            ComPtr<ID2D1LinearGradientBrush> cGrad;
-            if (SUCCEEDED(d2dContext_->CreateGradientStopCollection(cStops, 2, cCol.put()))
-                && SUCCEEDED(d2dContext_->CreateLinearGradientBrush(
-                    D2D1::LinearGradientBrushProperties(D2D1::Point2F(r.centerX(), r.centerY()),
-                                                        D2D1::Point2F(r.right + 5.0f, r.bottom + 6.0f)),
-                    cCol.get(), cGrad.put()))) {
-                fillExcluded(toRounded(cg, radius + 2.0f), cGrad.get());
-            }
-        }
-    }
-
-    // 2. Ultra-clear translucent glass body
+    // Restrained macOS translucent card / pill / keycap surface (zero neon glow or thick bevel)
     ColorRgba fill = hovered ? (accentGlow ? p.modeHoverFill : p.controlHoverFill)
                              : (accentGlow ? p.modeSelectedFill : p.controlFill);
-    if (pressed && !p.highContrast) fill.a = std::min(1.0f, fill.a + 0.05f);
+    if (pressed && !p.highContrast) {
+        fill.a = p.isDark ? std::max(0.20f, fill.a * 0.92f) : std::max(0.20f, fill.a * 0.85f);
+    }
     ComPtr<ID2D1SolidColorBrush> bgB;
     if (SUCCEEDED(d2dContext_->CreateSolidColorBrush(toD2D(fill), bgB.put()))) {
         d2dContext_->FillRoundedRectangle(rr, bgB.get());
     }
 
-    // 3. Broad Ref 3 Pillowed Inner White Bevel + Diagonal Crystal Gloss + Ref 2 Dark-Bright-Dark Edge!
-    if (!p.highContrast && panelGeo) {
-        ComPtr<ID2D1Layer> innerLayer;
-        if (SUCCEEDED(d2dContext_->CreateLayer(innerLayer.put()))) {
-            d2dContext_->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(), panelGeo.get()), innerLayer.get());
-
-            // Diagonal upper-left glossy glass face sheen
-            D2D1_GRADIENT_STOP gStops[3] = {
-                {0.00f, D2D1::ColorF(1.0f, 1.0f, 1.0f, p.isDark ? 0.11f : 0.22f)},
-                {0.42f, D2D1::ColorF(0.84f, 0.97f, 1.0f, p.isDark ? 0.02f : 0.04f)},
-                {1.00f, D2D1::ColorF(0.36f, 0.88f, 1.0f, accentGlow ? (p.isDark ? 0.07f : 0.08f) : 0.0f)}
-            };
-            ComPtr<ID2D1GradientStopCollection> gCol;
-            ComPtr<ID2D1LinearGradientBrush> gGrad;
-            if (SUCCEEDED(d2dContext_->CreateGradientStopCollection(gStops, 3, gCol.put()))
-                && SUCCEEDED(d2dContext_->CreateLinearGradientBrush(
-                    D2D1::LinearGradientBrushProperties(D2D1::Point2F(r.left, r.top), D2D1::Point2F(r.right, r.bottom)),
-                    gCol.get(), gGrad.put()))) {
-                d2dContext_->FillRectangle(toD2D(r), gGrad.get());
-            }
-
-            // Ref 3 broad pillowed inner bevel bloom
-            const float bw = std::min(bevelWidth, std::min(r.width(), r.height()) * 0.28f);
-            for (int b = 3; b >= 1; --b) {
-                const float t = static_cast<float>(b) / 3.0f;
-                const float alpha = (p.isDark ? 0.075f : 0.145f) * (1.30f - t * 0.80f);
-                D2D1_GRADIENT_STOP bStops[3] = {
-                    {0.00f, D2D1::ColorF(1.0f, 1.0f, 1.0f, alpha * 1.45f)},
-                    {0.50f, D2D1::ColorF(0.75f, 0.95f, 1.0f, alpha * 0.55f)},
-                    {1.00f, D2D1::ColorF(accentGlow ? 0.52f : 0.82f, 0.96f, 1.0f, alpha * 1.20f)}
-                };
-                ComPtr<ID2D1GradientStopCollection> bCol;
-                ComPtr<ID2D1LinearGradientBrush> bGrad;
-                if (SUCCEEDED(d2dContext_->CreateGradientStopCollection(bStops, 3, bCol.put()))
-                    && SUCCEEDED(d2dContext_->CreateLinearGradientBrush(
-                        D2D1::LinearGradientBrushProperties(D2D1::Point2F(r.left, r.top), D2D1::Point2F(r.right, r.bottom)),
-                        bCol.get(), bGrad.put()))) {
-                    d2dContext_->DrawRoundedRectangle(rr, bGrad.get(), bw * t);
-                }
-            }
-            d2dContext_->PopLayer();
-        }
-
-        // Ref 2 crisp dark TIR refraction contour + bright double-lit specular outer rim!
-        ComPtr<ID2D1SolidColorBrush> tirB;
-        const ColorRgba tirCol = p.isDark ? ColorRgba::fromHex(0x020A16, 0.62f)
-                                          : ColorRgba::fromHex(0x0D3054, 0.28f);
-        if (SUCCEEDED(d2dContext_->CreateSolidColorBrush(toD2D(tirCol), tirB.put()))) {
-            DipRect tirR{r.left + 0.5f, r.top + 0.5f, r.right - 0.5f, r.bottom - 0.5f};
-            d2dContext_->DrawRoundedRectangle(toRounded(tirR, std::max(1.0f, radius - 0.5f)), tirB.get(), 1.6f);
-        }
-
-        D2D1_GRADIENT_STOP rStops[3] = {
-            {0.00f, toD2D(p.litEdge)},
-            {0.50f, D2D1::ColorF(0.72f, 0.94f, 1.0f, hovered ? 0.55f : 0.28f)},
-            {1.00f, accentGlow ? D2D1::ColorF(0.46f, 0.92f, 1.0f, p.isDark ? 0.72f : 0.80f)
-                               : D2D1::ColorF(0.90f, 0.98f, 1.0f, p.isDark ? 0.56f : 0.80f)}
-        };
-        ComPtr<ID2D1GradientStopCollection> rCol;
-        ComPtr<ID2D1LinearGradientBrush> rGrad;
-        if (SUCCEEDED(d2dContext_->CreateGradientStopCollection(rStops, 3, rCol.put()))
-            && SUCCEEDED(d2dContext_->CreateLinearGradientBrush(
-                D2D1::LinearGradientBrushProperties(D2D1::Point2F(r.left, r.top), D2D1::Point2F(r.right, r.bottom)),
-                rCol.get(), rGrad.put()))) {
-            d2dContext_->DrawRoundedRectangle(rr, rGrad.get(), 1.35f);
+    if (!p.highContrast) {
+        ComPtr<ID2D1SolidColorBrush> rimB;
+        const ColorRgba rimCol = p.isDark
+            ? ColorRgba{1.0f, 1.0f, 1.0f, hovered ? 0.18f : (accentGlow ? 0.14f : 0.11f)}
+            : ColorRgba{0.0f, 0.0f, 0.0f, hovered ? 0.13f : 0.085f};
+        if (SUCCEEDED(d2dContext_->CreateSolidColorBrush(toD2D(rimCol), rimB.put()))) {
+            d2dContext_->DrawRoundedRectangle(rr, rimB.get(), 1.0f);
         }
     } else {
         ComPtr<ID2D1SolidColorBrush> hc;
@@ -2678,14 +2327,13 @@ void GlassRenderer::drawOpticalText(const wchar_t* str, IDWriteTextFormat* fmt, 
     if (!str || !*str || !fmt || !fg || rect.empty()) return;
     const UINT32 len = static_cast<UINT32>(wcslen(str));
     if (!p.highContrast && p.transparent) {
-        // Silky 8-tap micro-feathered optical backing (zero jagged double-vision halo, crisp over any desktop!)
+        // Ultra-subtle micro-backing for calm frosted glass without fuzzy glow
         ColorRgba hc = p.textBackplate;
-        hc.a *= p.isDark ? 0.18f : 0.27f;
+        hc.a *= p.isDark ? 0.08f : 0.12f;
         ComPtr<ID2D1SolidColorBrush> haloB;
         if (SUCCEEDED(d2dContext_->CreateSolidColorBrush(toD2D(hc), haloB.put()))) {
-            static constexpr float kOff[8][2] = {
-                {-0.75f,  0.00f}, { 0.75f,  0.00f}, { 0.00f, -0.75f}, { 0.00f,  0.75f},
-                {-0.55f, -0.55f}, { 0.55f, -0.55f}, {-0.55f,  0.55f}, { 0.55f,  0.55f}
+            static constexpr float kOff[4][2] = {
+                {-0.6f, 0.0f}, {0.6f, 0.0f}, {0.0f, -0.6f}, {0.0f, 0.6f}
             };
             for (const auto& o : kOff) {
                 DipRect hr{rect.left + o[0], rect.top + o[1], rect.right + o[0], rect.bottom + o[1]};
@@ -2702,55 +2350,53 @@ void GlassRenderer::drawCrystalSwitch(const DipRect& swR, bool on, bool indeterm
     const float swRadius = swR.height() * 0.5f;
     const auto rr = toRounded(swR, swRadius);
 
-    // 1. Raised pillowed thick-glass pill outer shell + recessed groove (drawn by HLSL when shaderBacked_!)
+    // 1. Clean native macOS capsule track (drawn by HLSL when shaderBacked_)
     if (!shaderBacked_) {
-        drawThickGlassPanel(swR, swRadius, 5.5f, hovered, false, on, p);
-
-        // 2. Deeply debossed concave inner groove (Ref 3 carved neumorphic track!)
-        if (!p.highContrast) {
-            ComPtr<ID2D1RoundedRectangleGeometry> trackGeo;
-            ComPtr<ID2D1Layer> trackLayer;
-            if (SUCCEEDED(d2dFactory_->CreateRoundedRectangleGeometry(rr, trackGeo.put()))
-                && SUCCEEDED(d2dContext_->CreateLayer(trackLayer.put()))) {
-                d2dContext_->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(), trackGeo.get()), trackLayer.get());
-                if (on) {
-                    D2D1_GRADIENT_STOP onStops[3] = {
-                        {0.00f, D2D1::ColorF(0.18f, 0.88f, 0.96f, 0.56f)},
-                        {0.55f, D2D1::ColorF(0.10f, 0.56f, 0.96f, 0.66f)},
-                        {1.00f, D2D1::ColorF(0.26f, 0.90f, 1.00f, 0.52f)}
-                    };
-                    ComPtr<ID2D1GradientStopCollection> onCol;
-                    ComPtr<ID2D1LinearGradientBrush> onGrad;
-                    if (SUCCEEDED(d2dContext_->CreateGradientStopCollection(onStops, 3, onCol.put()))
-                        && SUCCEEDED(d2dContext_->CreateLinearGradientBrush(
-                            D2D1::LinearGradientBrushProperties(D2D1::Point2F(swR.left, swR.top),
-                                                                D2D1::Point2F(swR.right, swR.bottom)),
-                            onCol.get(), onGrad.put()))) {
-                        d2dContext_->FillRoundedRectangle(rr, onGrad.get());
-                    }
+        if (p.highContrast) {
+            ComPtr<ID2D1SolidColorBrush> bgB, rimB;
+            if (SUCCEEDED(d2dContext_->CreateSolidColorBrush(toD2D(on ? p.modeSelectedFill : p.controlFill), bgB.put()))) {
+                d2dContext_->FillRoundedRectangle(rr, bgB.get());
+            }
+            if (SUCCEEDED(d2dContext_->CreateSolidColorBrush(toD2D(hovered ? p.litEdge : p.hairlineBorder), rimB.put()))) {
+                d2dContext_->DrawRoundedRectangle(rr, rimB.get(), 1.8f);
+            }
+        } else {
+            if (on) {
+                const float lift = hovered ? 0.04f : 0.0f;
+                D2D1_GRADIENT_STOP onStops[2] = {
+                    {0.0f, D2D1::ColorF(std::min(1.0f, 0.055f + lift), std::min(1.0f, 0.535f + lift), 1.000f, 0.95f)},
+                    {1.0f, D2D1::ColorF(std::min(1.0f, 0.000f + lift), std::min(1.0f, 0.445f + lift),
+                                        std::min(1.0f, 0.920f + lift), 0.95f)}
+                };
+                ComPtr<ID2D1GradientStopCollection> onCol;
+                ComPtr<ID2D1LinearGradientBrush> onGrad;
+                if (SUCCEEDED(d2dContext_->CreateGradientStopCollection(onStops, 2, onCol.put()))
+                    && SUCCEEDED(d2dContext_->CreateLinearGradientBrush(
+                        D2D1::LinearGradientBrushProperties(D2D1::Point2F(swR.left, swR.top),
+                                                            D2D1::Point2F(swR.left, swR.bottom)),
+                        onCol.get(), onGrad.put()))) {
+                    d2dContext_->FillRoundedRectangle(rr, onGrad.get());
                 }
-                for (int i = 1; i <= 3; ++i) {
-                    DipRect inSh{swR.left + static_cast<float>(i) * 1.0f, swR.top + static_cast<float>(i) * 1.4f,
-                                 swR.right + static_cast<float>(i) * 0.6f, swR.bottom + static_cast<float>(i) * 1.0f};
-                    ColorRgba sc = p.carvedShadow;
-                    sc.a *= (0.42f / static_cast<float>(i));
-                    ComPtr<ID2D1SolidColorBrush> sb;
-                    if (SUCCEEDED(d2dContext_->CreateSolidColorBrush(toD2D(sc), sb.put()))) {
-                        d2dContext_->DrawRoundedRectangle(toRounded(inSh, swRadius), sb.get(), 2.2f);
-                    }
+            } else {
+                const ColorRgba offCol = p.isDark
+                    ? ColorRgba{1.0f, 1.0f, 1.0f, hovered ? 0.22f : 0.16f}
+                    : ColorRgba{0.0f, 0.0f, 0.0f, hovered ? 0.16f : 0.11f};
+                ComPtr<ID2D1SolidColorBrush> offB;
+                if (SUCCEEDED(d2dContext_->CreateSolidColorBrush(toD2D(offCol), offB.put()))) {
+                    d2dContext_->FillRoundedRectangle(rr, offB.get());
                 }
-                DipRect inHi{swR.left - 0.8f, swR.top - 1.0f, swR.right - 0.5f, swR.bottom - 0.8f};
-                ComPtr<ID2D1SolidColorBrush> hb;
-                if (SUCCEEDED(d2dContext_->CreateSolidColorBrush(
-                        D2D1::ColorF(1.0f, 1.0f, 1.0f, p.isDark ? 0.36f : 0.72f), hb.put()))) {
-                    d2dContext_->DrawRoundedRectangle(toRounded(inHi, swRadius), hb.get(), 1.2f);
-                }
-                d2dContext_->PopLayer();
+            }
+            ComPtr<ID2D1SolidColorBrush> rimB;
+            const ColorRgba rimCol = p.isDark ? ColorRgba{1.0f, 1.0f, 1.0f, 0.12f}
+                                              : ColorRgba{0.0f, 0.0f, 0.0f, 0.08f};
+            if (SUCCEEDED(d2dContext_->CreateSolidColorBrush(toD2D(rimCol), rimB.put()))) {
+                d2dContext_->DrawRoundedRectangle(rr, rimB.get(), 1.0f);
             }
         }
     }
 
-    const float knobPad = 3.0f;
+    // 2. Crisp native macOS solid white circular thumb
+    const float knobPad = 2.5f;
     const float knobR = std::max(3.5f, (swR.height() - 2.0f * knobPad) * 0.5f);
     const float travel = std::max(0.0f, swR.width() - 2.0f * knobPad - knobR * 2.0f);
     const float clampedPos = std::clamp(pos, 0.0f, 1.0f);
@@ -2763,18 +2409,16 @@ void GlassRenderer::drawCrystalSwitch(const DipRect& swR, bool on, bool indeterm
             d2dContext_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(knobCx, knobCy), knobR, knobR), kb.get());
         }
     } else {
-        // Distinct soft shadow cast by the bulging crystal bead inside the groove (Ref 3!)
-        for (int s = 3; s >= 1; --s) {
-            ComPtr<ID2D1SolidColorBrush> shB;
-            ColorRgba sc = p.slabShadow;
-            sc.a *= (0.45f / static_cast<float>(s + 1));
-            if (SUCCEEDED(d2dContext_->CreateSolidColorBrush(toD2D(sc), shB.put()))) {
-                d2dContext_->FillEllipse(D2D1::Ellipse(
-                    D2D1::Point2F(knobCx + static_cast<float>(s) * 0.8f, knobCy + static_cast<float>(s) * 1.1f),
-                    knobR + static_cast<float>(s) * 0.4f, knobR + static_cast<float>(s) * 0.4f), shB.get());
-            }
+        ComPtr<ID2D1SolidColorBrush> shB, knobB, outlineB;
+        if (SUCCEEDED(d2dContext_->CreateSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, p.isDark ? 0.30f : 0.18f), shB.put()))) {
+            d2dContext_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(knobCx, knobCy + 1.0f), knobR + 0.3f, knobR + 0.3f), shB.get());
         }
-        drawCrystalWaterDrop(knobCx, knobCy, knobR, p.isDark, true);
+        if (SUCCEEDED(d2dContext_->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.99f), knobB.put()))) {
+            d2dContext_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(knobCx, knobCy), knobR, knobR), knobB.get());
+        }
+        if (!p.isDark && SUCCEEDED(d2dContext_->CreateSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.08f), outlineB.put()))) {
+            d2dContext_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(knobCx, knobCy), knobR, knobR), outlineB.get(), 0.75f);
+        }
     }
     if (focused) {
         drawFocusOutline(swR, swRadius, p);
@@ -3023,196 +2667,69 @@ void GlassRenderer::drawTranslucentButton(const DipRect& baseRect, float radius,
                                           bool enabled, bool hovered, bool pressed,
                                           const std::wstring& label, const GlassPalette& p) {
     if (baseRect.empty() || !d2dContext_) return;
-    const float travel = (enabled && pressed) ? 1.3f : 0.0f;
+    const float travel = (enabled && pressed) ? 1.0f : 0.0f;
     DipRect r{baseRect.left, baseRect.top + travel, baseRect.right, baseRect.bottom + travel};
     const float pillR = std::min(r.height() * 0.5f, std::max(radius, r.height() * 0.5f));
     const auto rr = toRounded(r, pillR);
 
-    if (shaderBacked_) {
-        // Capsule glass body, refraction, caustic shadow & specular rim already rendered by HLSL!
-        if (fmtCta_ && !label.empty()) {
-            if (enabled && !p.highContrast) {
-                ComPtr<ID2D1SolidColorBrush> shTxt;
-                if (SUCCEEDED(d2dContext_->CreateSolidColorBrush(D2D1::ColorF(0.01f, 0.08f, 0.24f, 0.65f), shTxt.put()))) {
-                    DipRect sr{r.left, r.top + 1.0f, r.right, r.bottom + 1.0f};
-                    d2dContext_->DrawTextW(label.c_str(), static_cast<UINT32>(label.size()),
-                                           fmtCta_.get(), toD2D(sr), shTxt.get());
-                }
-            }
-            ComPtr<ID2D1SolidColorBrush> txtB;
-            if (SUCCEEDED(d2dContext_->CreateSolidColorBrush(toD2D(enabled ? p.textOnAccent : p.textMuted), txtB.put()))) {
-                d2dContext_->DrawTextW(label.c_str(), static_cast<UINT32>(label.size()),
-                                       fmtCta_.get(), toD2D(r), txtB.get());
-            }
-        }
-        return;
-    }
-
-    ComPtr<ID2D1RoundedRectangleGeometry> btnGeo;
-    d2dFactory_->CreateRoundedRectangleGeometry(rr, btnGeo.put());
-
-    // 1. Ref 1 Colored Translucent Caustic Light Shadow strictly OUTSIDE bottom-right of jelly-crystal capsule!
-    if (enabled && !p.highContrast && btnGeo) {
-        const auto fillOut = [&](const D2D1_ROUNDED_RECT& outerRR, ID2D1Brush* br) {
-            ComPtr<ID2D1RoundedRectangleGeometry> shGeo;
-            ComPtr<ID2D1PathGeometry> band;
-            ComPtr<ID2D1GeometrySink> sink;
-            if (SUCCEEDED(d2dFactory_->CreateRoundedRectangleGeometry(outerRR, shGeo.put()))
-                && SUCCEEDED(d2dFactory_->CreatePathGeometry(band.put()))
-                && SUCCEEDED(band->Open(sink.put()))
-                && SUCCEEDED(shGeo->CombineWithGeometry(btnGeo.get(), D2D1_COMBINE_MODE_EXCLUDE, nullptr, sink.get()))
-                && SUCCEEDED(sink->Close())) {
-                d2dContext_->FillGeometry(band.get(), br);
-            }
-        };
-        // Deep grounded ambient contact shadow
-        for (int s = 5; s >= 1; --s) {
-            const float sp = static_cast<float>(s) * 1.6f;
-            DipRect sh{r.left + 1.0f + s * 0.8f - sp * 0.35f, r.top + 3.0f + s * 1.5f - sp * 0.25f,
-                       r.right + 1.0f + s * 0.9f + sp * 0.40f, r.bottom + 3.5f + s * 1.8f + sp * 0.35f};
-            ColorRgba sc = p.slabShadow;
-            sc.a *= ((pressed ? 0.16f : 0.32f) / static_cast<float>(s + 1));
-            ComPtr<ID2D1SolidColorBrush> sb;
-            if (SUCCEEDED(d2dContext_->CreateSolidColorBrush(toD2D(sc), sb.put()))) {
-                fillOut(toRounded(sh, pillR + sp * 0.35f), sb.get());
-            }
-        }
-        // Luminous colored turquoise-sapphire caustic light transmitted THROUGH the glass pill (Ref 1!)
-        if (!pressed) {
-            for (int c = 4; c >= 1; --c) {
-                const float sp = static_cast<float>(c) * 2.2f;
-                DipRect ca{r.left + 2.0f + c * 0.8f - sp * 0.2f, r.top + 4.0f + c * 1.6f,
-                           r.right + 2.5f + c * 1.0f + sp * 0.3f, r.bottom + 5.0f + c * 2.0f + sp * 0.2f};
-                D2D1_GRADIENT_STOP cStops[2] = {
-                    {0.0f, D2D1::ColorF(0.14f, 0.52f, 1.00f, (hovered ? 0.28f : 0.22f) / static_cast<float>(c))},
-                    {1.0f, D2D1::ColorF(0.24f, 0.92f, 1.00f, (hovered ? 0.32f : 0.26f) / static_cast<float>(c))}
-                };
-                ComPtr<ID2D1GradientStopCollection> cCol;
-                ComPtr<ID2D1LinearGradientBrush> cGrad;
-                if (SUCCEEDED(d2dContext_->CreateGradientStopCollection(cStops, 2, cCol.put()))
-                    && SUCCEEDED(d2dContext_->CreateLinearGradientBrush(
-                        D2D1::LinearGradientBrushProperties(D2D1::Point2F(ca.left, ca.top), D2D1::Point2F(ca.right, ca.bottom)),
-                        cCol.get(), cGrad.put()))) {
-                    fillOut(toRounded(ca, pillR + sp * 0.4f), cGrad.get());
-                }
-            }
-        }
-    }
-
-    // 2. Translucent luminous aqua-cobalt jelly-crystal glass fill (Ref 1 glowing colored glass capsule!)
-    if (enabled && !p.highContrast) {
-        const float aMul = hovered ? 1.08f : (pressed ? 1.12f : 1.0f);
-        D2D1_GRADIENT_STOP gStops[3] = {
-            {0.00f, D2D1::ColorF(0.12f, 0.64f, 0.98f, std::min(0.84f, 0.66f * aMul))},
-            {0.52f, D2D1::ColorF(0.08f, 0.44f, 0.92f, std::min(0.88f, 0.74f * aMul))},
-            {1.00f, D2D1::ColorF(0.10f, 0.32f, 0.80f, std::min(0.90f, 0.78f * aMul))}
-        };
-        ComPtr<ID2D1GradientStopCollection> gCol;
-        ComPtr<ID2D1LinearGradientBrush> gGrad;
-        if (SUCCEEDED(d2dContext_->CreateGradientStopCollection(gStops, 3, gCol.put()))
-            && SUCCEEDED(d2dContext_->CreateLinearGradientBrush(
-                D2D1::LinearGradientBrushProperties(D2D1::Point2F(r.left, r.top), D2D1::Point2F(r.right, r.bottom)),
-                gCol.get(), gGrad.put()))) {
-            d2dContext_->FillRoundedRectangle(rr, gGrad.get());
-        }
-
-        // 3. Ref 1 & Ref 3 Thick Pillowed Inner Crystal Bevel + Double Curved Specular Glass Highlights!
-        ComPtr<ID2D1Layer> btnLayer;
-        if (btnGeo && SUCCEEDED(d2dContext_->CreateLayer(btnLayer.put()))) {
-            d2dContext_->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(), btnGeo.get()), btnLayer.get());
-
-            // Broad soft pillowed inner luminous frost rim
-            for (int b = 3; b >= 1; --b) {
-                const float t = static_cast<float>(b) / 3.0f;
-                D2D1_GRADIENT_STOP pbStops[2] = {
-                    {0.0f, D2D1::ColorF(0.86f, 0.99f, 1.0f, 0.22f * (1.25f - t * 0.7f))},
-                    {1.0f, D2D1::ColorF(0.40f, 0.96f, 1.0f, 0.28f * (1.25f - t * 0.7f))}
-                };
-                ComPtr<ID2D1GradientStopCollection> pbCol;
-                ComPtr<ID2D1LinearGradientBrush> pbGrad;
-                if (SUCCEEDED(d2dContext_->CreateGradientStopCollection(pbStops, 2, pbCol.put()))
-                    && SUCCEEDED(d2dContext_->CreateLinearGradientBrush(
-                        D2D1::LinearGradientBrushProperties(D2D1::Point2F(r.left, r.top), D2D1::Point2F(r.right, r.bottom)),
-                        pbCol.get(), pbGrad.put()))) {
-                    d2dContext_->DrawRoundedRectangle(rr, pbGrad.get(), 8.5f * t);
-                }
+    if (!shaderBacked_) {
+        // Clean native macOS accent pill (matching HLSL ctaRect, zero colored caustic spill)
+        if (enabled && !p.highContrast) {
+            ComPtr<ID2D1SolidColorBrush> shB;
+            if (SUCCEEDED(d2dContext_->CreateSolidColorBrush(
+                    D2D1::ColorF(0.0f, 0.0f, 0.0f, pressed ? 0.10f : (p.isDark ? 0.24f : 0.14f)), shB.put()))) {
+                DipRect sh{r.left, r.top + (pressed ? 1.5f : 3.0f), r.right, r.bottom + (pressed ? 1.5f : 3.5f)};
+                d2dContext_->FillRoundedRectangle(toRounded(sh, pillR), shB.get());
             }
 
-            // Bold curved upper jelly-glass glossy highlight (Ref 1!)
-            DipRect glossR{r.left + 4.0f, r.top + 2.5f, r.right - 4.0f, r.top + r.height() * 0.50f};
-            D2D1_GRADIENT_STOP sheenStops[3] = {
-                {0.00f, D2D1::ColorF(1.00f, 1.00f, 1.00f, hovered ? 0.52f : 0.44f)},
-                {0.52f, D2D1::ColorF(0.78f, 0.98f, 1.00f, 0.14f)},
-                {1.00f, D2D1::ColorF(0.78f, 0.98f, 1.00f, 0.00f)}
-            };
-            ComPtr<ID2D1GradientStopCollection> shCol;
-            ComPtr<ID2D1LinearGradientBrush> shGrad;
-            if (SUCCEEDED(d2dContext_->CreateGradientStopCollection(sheenStops, 3, shCol.put()))
+            const D2D1_COLOR_F topC = pressed ? D2D1::ColorF(0.024f, 0.190f, 0.505f, 0.96f)
+                                    : (hovered ? D2D1::ColorF(0.050f, 0.295f, 0.680f, 0.96f)
+                                               : D2D1::ColorF(0.036f, 0.260f, 0.625f, 0.96f));
+            const D2D1_COLOR_F botC = pressed ? D2D1::ColorF(0.018f, 0.155f, 0.440f, 0.96f)
+                                    : (hovered ? D2D1::ColorF(0.034f, 0.235f, 0.585f, 0.96f)
+                                               : D2D1::ColorF(0.024f, 0.200f, 0.535f, 0.96f));
+            D2D1_GRADIENT_STOP gStops[2] = {{0.0f, topC}, {1.0f, botC}};
+            ComPtr<ID2D1GradientStopCollection> gCol;
+            ComPtr<ID2D1LinearGradientBrush> gGrad;
+            if (SUCCEEDED(d2dContext_->CreateGradientStopCollection(gStops, 2, gCol.put()))
                 && SUCCEEDED(d2dContext_->CreateLinearGradientBrush(
-                    D2D1::LinearGradientBrushProperties(D2D1::Point2F(r.centerX(), glossR.top),
-                                                        D2D1::Point2F(r.centerX(), glossR.bottom)),
-                    shCol.get(), shGrad.put()))) {
-                d2dContext_->FillRoundedRectangle(toRounded(glossR, glossR.height() * 0.5f), shGrad.get());
+                    D2D1::LinearGradientBrushProperties(D2D1::Point2F(r.left, r.top), D2D1::Point2F(r.left, r.bottom)),
+                    gCol.get(), gGrad.put()))) {
+                d2dContext_->FillRoundedRectangle(rr, gGrad.get());
             }
 
-            // Luminous lower internal turquoise caustic bounce (Ref 1 bright refracted bottom edge!)
-            D2D1_GRADIENT_STOP botGlow[2] = {
-                {0.0f, D2D1::ColorF(0.42f, 0.98f, 1.0f, hovered ? 0.54f : 0.44f)},
-                {1.0f, D2D1::ColorF(0.28f, 0.88f, 1.0f, 0.00f)}
+            D2D1_GRADIENT_STOP rStops[2] = {
+                {0.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.26f)},
+                {1.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.08f)}
             };
-            ComPtr<ID2D1GradientStopCollection> bgCol;
-            ComPtr<ID2D1RadialGradientBrush> bgRad;
-            if (SUCCEEDED(d2dContext_->CreateGradientStopCollection(botGlow, 2, bgCol.put()))
-                && SUCCEEDED(d2dContext_->CreateRadialGradientBrush(
-                    D2D1::RadialGradientBrushProperties(
-                        D2D1::Point2F(r.centerX() + r.width() * 0.08f, r.bottom + r.height() * 0.10f),
-                        D2D1::Point2F(0, 0), r.width() * 0.48f, r.height() * 0.52f),
-                    bgCol.get(), bgRad.put()))) {
-                d2dContext_->FillRectangle(toD2D(r), bgRad.get());
+            ComPtr<ID2D1GradientStopCollection> rCol;
+            ComPtr<ID2D1LinearGradientBrush> rGrad;
+            if (SUCCEEDED(d2dContext_->CreateGradientStopCollection(rStops, 2, rCol.put()))
+                && SUCCEEDED(d2dContext_->CreateLinearGradientBrush(
+                    D2D1::LinearGradientBrushProperties(D2D1::Point2F(r.left, r.top), D2D1::Point2F(r.left, r.bottom)),
+                    rCol.get(), rGrad.put()))) {
+                d2dContext_->DrawRoundedRectangle(rr, rGrad.get(), 1.0f);
             }
-            d2dContext_->PopLayer();
-        }
-    } else {
-        ColorRgba fill = enabled ? (hovered ? p.ctaGlassHoverFill : p.ctaGlassFill) : p.controlFill;
-        ComPtr<ID2D1SolidColorBrush> bgB;
-        if (SUCCEEDED(d2dContext_->CreateSolidColorBrush(toD2D(fill), bgB.put()))) {
-            d2dContext_->FillRoundedRectangle(rr, bgB.get());
-        }
-    }
-
-    // 4. Crisp Dark-Bright-Dark Optical Capsule Rim (Ref 1 & Ref 2!)
-    if (!p.highContrast) {
-        ComPtr<ID2D1SolidColorBrush> tirB;
-        if (SUCCEEDED(d2dContext_->CreateSolidColorBrush(D2D1::ColorF(0.02f, 0.14f, 0.36f, 0.48f), tirB.put()))) {
-            DipRect tirR{r.left + 0.5f, r.top + 0.5f, r.right - 0.5f, r.bottom - 0.5f};
-            d2dContext_->DrawRoundedRectangle(toRounded(tirR, std::max(2.0f, pillR - 0.5f)), tirB.get(), 1.8f);
-        }
-        D2D1_GRADIENT_STOP rimStops[3] = {
-            {0.00f, D2D1::ColorF(1.00f, 1.00f, 1.00f, enabled ? 0.94f : 0.40f)},
-            {0.48f, D2D1::ColorF(0.62f, 0.94f, 1.00f, enabled ? 0.52f : 0.22f)},
-            {1.00f, D2D1::ColorF(0.56f, 0.98f, 1.00f, enabled ? 0.88f : 0.32f)}
-        };
-        ComPtr<ID2D1GradientStopCollection> rCol;
-        ComPtr<ID2D1LinearGradientBrush> rGrad;
-        if (SUCCEEDED(d2dContext_->CreateGradientStopCollection(rimStops, 3, rCol.put()))
-            && SUCCEEDED(d2dContext_->CreateLinearGradientBrush(
-                D2D1::LinearGradientBrushProperties(D2D1::Point2F(r.left, r.top), D2D1::Point2F(r.right, r.bottom)),
-                rCol.get(), rGrad.put()))) {
-            d2dContext_->DrawRoundedRectangle(rr, rGrad.get(), 1.45f);
-        }
-    } else {
-        ComPtr<ID2D1SolidColorBrush> hc;
-        if (SUCCEEDED(d2dContext_->CreateSolidColorBrush(toD2D(p.litEdge), hc.put()))) {
-            d2dContext_->DrawRoundedRectangle(rr, hc.get(), 1.8f);
+        } else {
+            ColorRgba fill = enabled ? (hovered ? p.ctaGlassHoverFill : p.ctaGlassFill) : p.controlFill;
+            ComPtr<ID2D1SolidColorBrush> bgB;
+            if (SUCCEEDED(d2dContext_->CreateSolidColorBrush(toD2D(fill), bgB.put()))) {
+                d2dContext_->FillRoundedRectangle(rr, bgB.get());
+            }
+            if (p.highContrast) {
+                ComPtr<ID2D1SolidColorBrush> hc;
+                if (SUCCEEDED(d2dContext_->CreateSolidColorBrush(toD2D(p.litEdge), hc.put()))) {
+                    d2dContext_->DrawRoundedRectangle(rr, hc.get(), 1.8f);
+                }
+            }
         }
     }
 
-    // 5. Crisp white label text with subtle deep-sapphire optical backing for razor readability
     if (fmtCta_ && !label.empty()) {
         if (enabled && !p.highContrast) {
             ComPtr<ID2D1SolidColorBrush> shTxt;
-            if (SUCCEEDED(d2dContext_->CreateSolidColorBrush(D2D1::ColorF(0.01f, 0.08f, 0.24f, 0.62f), shTxt.put()))) {
-                DipRect sr{r.left, r.top + 1.0f, r.right, r.bottom + 1.0f};
+            if (SUCCEEDED(d2dContext_->CreateSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.22f), shTxt.put()))) {
+                DipRect sr{r.left, r.top + 0.75f, r.right, r.bottom + 0.75f};
                 d2dContext_->DrawTextW(label.c_str(), static_cast<UINT32>(label.size()),
                                        fmtCta_.get(), toD2D(sr), shTxt.get());
             }
@@ -3234,676 +2751,156 @@ void GlassRenderer::drawGlassPill(const DipRect& baseRect, float radius, bool ho
 void GlassRenderer::drawRoundGlassButton(const DipRect& baseRect, bool hovered, bool pressed,
                                          const GlassPalette& p) {
     if (shaderBacked_ || baseRect.empty() || !d2dContext_) return;
-    const float travel = pressed ? 1.0f : 0.0f;
+    const float travel = pressed ? 0.8f : 0.0f;
     const float cx = baseRect.centerX();
     const float cy = baseRect.centerY() + travel;
     const float r = std::min(baseRect.width(), baseRect.height()) * 0.5f;
 
-    ComPtr<ID2D1EllipseGeometry> btnGeo;
-    d2dFactory_->CreateEllipseGeometry(D2D1::Ellipse(D2D1::Point2F(cx, cy), r, r), btnGeo.put());
-
-    // 1. Ref 1 & Ref 2 Offset Soft Drop Shadow + Focused Caustic Bright Spot inside the shadow!
-    if (!p.highContrast && btnGeo) {
-        for (int s = 4; s >= 1; --s) {
-            ComPtr<ID2D1EllipseGeometry> shGeo;
-            ComPtr<ID2D1PathGeometry> band;
-            ComPtr<ID2D1GeometrySink> sink;
-            ColorRgba sc = p.slabShadow;
-            sc.a *= ((pressed ? 0.18f : 0.36f) / static_cast<float>(s + 1));
-            ComPtr<ID2D1SolidColorBrush> sb;
-            if (SUCCEEDED(d2dContext_->CreateSolidColorBrush(toD2D(sc), sb.put()))
-                && SUCCEEDED(d2dFactory_->CreateEllipseGeometry(
-                    D2D1::Ellipse(D2D1::Point2F(cx + 0.8f + s * 0.9f, cy + 1.5f + s * 1.2f),
-                                  r + s * 0.6f, r + s * 0.6f), shGeo.put()))
-                && SUCCEEDED(d2dFactory_->CreatePathGeometry(band.put()))
-                && SUCCEEDED(band->Open(sink.put()))
-                && SUCCEEDED(shGeo->CombineWithGeometry(btnGeo.get(), D2D1_COMBINE_MODE_EXCLUDE, nullptr, sink.get()))
-                && SUCCEEDED(sink->Close())) {
-                d2dContext_->FillGeometry(band.get(), sb.get());
-            }
-        }
-        // Focused bright caustic light dot passing through the convex glass waterdrop button (Ref 1!)
-        if (!pressed) {
-            D2D1_GRADIENT_STOP caStops[2] = {
-                {0.0f, D2D1::ColorF(0.76f, 0.98f, 1.0f, p.isDark ? 0.34f : 0.58f)},
-                {1.0f, D2D1::ColorF(0.76f, 0.98f, 1.0f, 0.00f)}
-            };
-            ComPtr<ID2D1GradientStopCollection> caCol;
-            ComPtr<ID2D1RadialGradientBrush> caRad;
-            const float caX = cx + r * 0.45f, caY = cy + r * 0.62f;
-            if (SUCCEEDED(d2dContext_->CreateGradientStopCollection(caStops, 2, caCol.put()))
-                && SUCCEEDED(d2dContext_->CreateRadialGradientBrush(
-                    D2D1::RadialGradientBrushProperties(D2D1::Point2F(caX, caY), D2D1::Point2F(0, 0), r * 0.55f, r * 0.55f),
-                    caCol.get(), caRad.put()))) {
-                d2dContext_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(caX, caY), r * 0.55f, r * 0.55f), caRad.get());
-            }
-        }
-    }
-
-    // 2. Ultra-clear convex glass waterdrop fill + Ref 3 pillowed Fresnel rim + Ref 2 curved studio specular!
+    // Clean flat macOS circular toolbar button (matching HLSL roundBtns)
+    const ColorRgba fill = p.highContrast
+        ? (hovered ? p.controlHoverFill : p.controlFill)
+        : (p.isDark
+            ? ColorRgba{1.0f, 1.0f, 1.0f, pressed ? 0.18f : (hovered ? 0.14f : 0.07f)}
+            : ColorRgba{0.0f, 0.0f, 0.0f, pressed ? 0.12f : (hovered ? 0.085f : 0.045f)});
     ComPtr<ID2D1SolidColorBrush> bgB;
-    if (SUCCEEDED(d2dContext_->CreateSolidColorBrush(toD2D(hovered ? p.controlHoverFill : p.controlFill), bgB.put()))) {
+    if (SUCCEEDED(d2dContext_->CreateSolidColorBrush(toD2D(fill), bgB.put()))) {
         d2dContext_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r, r), bgB.get());
     }
 
-    if (!p.highContrast) {
-        // Broad pillowed Fresnel inner dome ring
-        D2D1_GRADIENT_STOP frStops[4] = {
-            {0.48f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.00f)},
-            {0.78f, D2D1::ColorF(0.86f, 0.98f, 1.0f, p.isDark ? 0.14f : 0.24f)},
-            {0.93f, D2D1::ColorF(1.0f, 1.0f, 1.0f, p.isDark ? 0.34f : 0.56f)},
-            {1.00f, D2D1::ColorF(1.0f, 1.0f, 1.0f, p.isDark ? 0.52f : 0.78f)}
-        };
-        ComPtr<ID2D1GradientStopCollection> frCol;
-        ComPtr<ID2D1RadialGradientBrush> frGrad;
-        if (SUCCEEDED(d2dContext_->CreateGradientStopCollection(frStops, 4, frCol.put()))
-            && SUCCEEDED(d2dContext_->CreateRadialGradientBrush(
-                D2D1::RadialGradientBrushProperties(D2D1::Point2F(cx, cy), D2D1::Point2F(0, 0), r, r),
-                frCol.get(), frGrad.put()))) {
-            d2dContext_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r, r), frGrad.get());
-        }
-
-        // Curved top-left specular window glint
-        ComPtr<ID2D1SolidColorBrush> glintB;
-        if (SUCCEEDED(d2dContext_->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, p.isDark ? 0.44f : 0.76f), glintB.put()))) {
-            d2dContext_->SetTransform(D2D1::Matrix3x2F::Rotation(-34.0f, D2D1::Point2F(cx - r * 0.28f, cy - r * 0.36f)));
-            d2dContext_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx - r * 0.28f, cy - r * 0.36f), r * 0.32f, r * 0.14f), glintB.get());
-            d2dContext_->SetTransform(D2D1::Matrix3x2F::Identity());
-        }
-
-        // Ref 2 Dark TIR outer refraction contour + bright double-lit outer specular rim
-        ComPtr<ID2D1SolidColorBrush> tirB;
-        const ColorRgba tirCol = p.isDark ? ColorRgba::fromHex(0x020A16, 0.72f) : ColorRgba::fromHex(0x0A2A4A, 0.36f);
-        if (SUCCEEDED(d2dContext_->CreateSolidColorBrush(toD2D(tirCol), tirB.put()))) {
-            d2dContext_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r - 0.6f, r - 0.6f), tirB.get(), 1.6f);
-        }
-        D2D1_GRADIENT_STOP rimStops[3] = {
-            {0.0f, toD2D(p.litEdge)},
-            {0.5f, D2D1::ColorF(0.72f, 0.94f, 1.0f, hovered ? 0.56f : 0.28f)},
-            {1.0f, D2D1::ColorF(0.62f, 0.96f, 1.0f, p.isDark ? 0.68f : 0.86f)}
-        };
-        ComPtr<ID2D1GradientStopCollection> rCol;
-        ComPtr<ID2D1LinearGradientBrush> rGrad;
-        if (SUCCEEDED(d2dContext_->CreateGradientStopCollection(rimStops, 3, rCol.put()))
-            && SUCCEEDED(d2dContext_->CreateLinearGradientBrush(
-                D2D1::LinearGradientBrushProperties(D2D1::Point2F(cx - r, cy - r), D2D1::Point2F(cx + r, cy + r)),
-                rCol.get(), rGrad.put()))) {
-            d2dContext_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r - 0.4f, r - 0.4f), rGrad.get(), 1.35f);
-        }
-    } else {
-        ComPtr<ID2D1SolidColorBrush> rimB;
-        if (SUCCEEDED(d2dContext_->CreateSolidColorBrush(toD2D(hovered ? p.litEdge : p.hairlineBorder), rimB.put()))) {
-            d2dContext_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r - 0.5f, r - 0.5f), rimB.get(), 1.8f);
-        }
-    }
-}
-
-void GlassRenderer::drawCrystalWaterDrop(float cx, float cy, float radius, bool onDark, bool luminous) {
-    if (!d2dContext_ || radius <= 0.5f) return;
-    D2D1_GRADIENT_STOP stops[4] = {
-        {0.00f, D2D1::ColorF(1.0f, 1.0f, 1.0f, onDark ? 0.55f : 0.82f)},
-        {0.38f, D2D1::ColorF(0.70f, 1.0f, 0.98f, luminous ? 0.24f : 0.14f)},
-        {0.82f, D2D1::ColorF(0.18f, 0.80f, 1.0f, onDark ? 0.28f : 0.24f)},
-        {1.00f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.90f)}
-    };
-    ComPtr<ID2D1GradientStopCollection> col;
-    ComPtr<ID2D1RadialGradientBrush> rad;
-    if (SUCCEEDED(d2dContext_->CreateGradientStopCollection(stops, 4, col.put()))
-        && SUCCEEDED(d2dContext_->CreateRadialGradientBrush(
-            D2D1::RadialGradientBrushProperties(
-                D2D1::Point2F(cx - radius * 0.26f, cy - radius * 0.28f),
-                D2D1::Point2F(0, 0), radius * 1.15f, radius * 1.15f),
-            col.get(), rad.put()))) {
-        d2dContext_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), radius, radius), rad.get());
-    }
-    ComPtr<ID2D1SolidColorBrush> rimB, hiB;
-    d2dContext_->CreateSolidColorBrush(D2D1::ColorF(0.88f, 1.0f, 1.0f, onDark ? 0.65f : 0.82f), rimB.put());
-    d2dContext_->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.92f), hiB.put());
-    if (rimB) {
-        d2dContext_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), radius, radius), rimB.get(),
-                                 radius >= 5.0f ? 1.1f : 0.7f);
-    }
-    if (hiB) {
-        const float dotR = std::max(0.7f, radius * 0.22f);
-        d2dContext_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx - radius * 0.30f, cy - radius * 0.30f),
-                                               dotR, dotR * 0.78f), hiB.get());
+    const ColorRgba rimCol = p.highContrast
+        ? (hovered ? p.litEdge : p.hairlineBorder)
+        : (p.isDark ? ColorRgba{1.0f, 1.0f, 1.0f, 0.12f} : ColorRgba{0.0f, 0.0f, 0.0f, 0.08f});
+    ComPtr<ID2D1SolidColorBrush> rimB;
+    if (SUCCEEDED(d2dContext_->CreateSolidColorBrush(toD2D(rimCol), rimB.put()))) {
+        d2dContext_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r - 0.5f, r - 0.5f),
+                                 rimB.get(), p.highContrast ? 1.8f : 1.0f);
     }
 }
 
 void GlassRenderer::drawLiquidCrystalSphere(const GlassViewModel& vm, const GlassLayout& layout,
-                                            const GlassPalette& p, bool hasCarvedDigits, ID2D1Brush* textPrimaryB) {
-    const float cx = layout.dialCenterX;
-    const float cy = layout.dialCenterY;
-    const float R = layout.dialOuterRadius;
-    const float r = layout.dialInnerRadius;
-    const bool isLocked = (vm.phase == Phase::locked);
-    const float q = isLocked ? std::clamp(vm.remainingRatio, 0.0f, 1.0f) : 1.0f;
-
+                                            const GlassPalette& p, ID2D1Brush* textPrimaryB) {
     if (shaderBacked_) {
-        // HLSL already rendered the concentric dial housing, concave cradle, spherical lens refraction,
-        // living turbulent underwater wave perturbation, caustics & thick blown-crystal glass walls!
-        // Draw crisp rising specular micro-bubbles + giant front-surface carved countdown numerals cleanly on top.
-        if (!p.highContrast && !layout.micro && q > 0.02f && q < 0.998f && r >= 54.0f) {
-            const float z = sphericalCapHeightFraction(q);
-            const float y0 = cy + r - 2.0f * r * z;
-            const float scale = r / 164.0f;
-            struct MicroBubble { float nx, phase, speed, rad; };
-            static constexpr MicroBubble kMicro[5] = {
-                {-0.64f, 0.12f, 4.2f, 2.7f},
-                {-0.46f, 0.58f, 5.4f, 1.8f},
-                { 0.50f, 0.34f, 3.8f, 2.4f},
-                { 0.67f, 0.79f, 4.9f, 1.6f},
-                {-0.22f, 0.84f, 3.2f, 1.5f}
-            };
-            const float liqHeight = std::max(1.0f, (cy + r) - y0);
-            for (const auto& mb : kMicro) {
-                const float bx = cx + mb.nx * r;
-                const float travel = vm.reducedMotion ? (mb.phase * liqHeight)
-                    : std::fmod(mb.phase * liqHeight + vm.pulsePhase * mb.speed, liqHeight + 12.0f);
-                const float by = (cy + r - 6.0f) - travel;
-                const float br = std::max(1.0f, mb.rad * scale);
-                const float distToSurf = by - (y0 + 6.0f * scale);
-                const float distFromC = std::hypot(bx - cx, by - cy);
-                if (distToSurf <= br * 0.5f || distFromC + br >= r - 4.0f) continue;
-                const float fade = std::clamp(distToSurf / (br * 2.5f), 0.0f, 1.0f);
-                if (fade > 0.05f) {
-                    ComPtr<ID2D1SolidColorBrush> bb, bh;
-                    if (SUCCEEDED(d2dContext_->CreateSolidColorBrush(D2D1::ColorF(0.88f, 1.0f, 1.0f, 0.44f * fade), bb.put()))) {
-                        d2dContext_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(bx, by), br, br), bb.get());
-                    }
-                    if (SUCCEEDED(d2dContext_->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.92f * fade), bh.put()))) {
-                        d2dContext_->FillEllipse(D2D1::Ellipse(
-                            D2D1::Point2F(bx - br * 0.28f, by - br * 0.28f),
-                            std::max(0.55f, br * 0.34f), std::max(0.55f, br * 0.34f)), bh.get());
-                    }
-                }
-            }
-        }
-
-        drawLiquidSphereForeground(vm, layout, p, hasCarvedDigits, textPrimaryB);
+        // HLSL already rendered the clean macOS frosted dial face and circular progress ring.
+        drawLiquidSphereForeground(vm, layout, p, textPrimaryB);
         return;
     }
 
-    ComPtr<ID2D1EllipseGeometry> outerCircleGeo, innerCircleGeo;
-    d2dFactory_->CreateEllipseGeometry(D2D1::Ellipse(D2D1::Point2F(cx, cy), R, R), outerCircleGeo.put());
-    d2dFactory_->CreateEllipseGeometry(D2D1::Ellipse(D2D1::Point2F(cx, cy), r, r), innerCircleGeo.put());
+    const float cx = layout.dialCenterX;
+    const float cy = layout.dialCenterY;
+    const float R = layout.dialOuterRadius;
+    const bool isLocked = (vm.phase == Phase::locked);
+    const float q = isLocked ? std::clamp(vm.remainingRatio, 0.0f, 1.0f) : 1.0f;
 
-    // 0. Concentric Raised Pillowed Crystal Housing Ring + Deeply Debossed Concave Circular Cradle (Ref 3 dial motif!)
-    if (!p.highContrast && !layout.micro && R >= 76.0f && outerCircleGeo) {
-        const float ringOutR = R + (layout.compact ? 11.0f : 16.0f);
-        const float cradleR  = R + (layout.compact ? 2.5f : 3.5f);
-        ComPtr<ID2D1EllipseGeometry> housingOutGeo, cradleGeo;
-        d2dFactory_->CreateEllipseGeometry(D2D1::Ellipse(D2D1::Point2F(cx, cy), ringOutR, ringOutR), housingOutGeo.put());
-        d2dFactory_->CreateEllipseGeometry(D2D1::Ellipse(D2D1::Point2F(cx, cy), cradleR, cradleR), cradleGeo.put());
-
-        if (housingOutGeo && cradleGeo) {
-            // Soft outer elevation shadow cast by the concentric raised crystal dial ring
-            for (int s = 5; s >= 1; --s) {
-                ComPtr<ID2D1EllipseGeometry> shGeo;
-                ComPtr<ID2D1PathGeometry> band;
-                ComPtr<ID2D1GeometrySink> sink;
-                ColorRgba sc = p.slabShadow;
-                sc.a *= (0.30f / static_cast<float>(s + 1));
-                ComPtr<ID2D1SolidColorBrush> sb;
-                if (SUCCEEDED(d2dContext_->CreateSolidColorBrush(toD2D(sc), sb.put()))
-                    && SUCCEEDED(d2dFactory_->CreateEllipseGeometry(
-                        D2D1::Ellipse(D2D1::Point2F(cx + 1.5f + s * 1.4f, cy + 3.0f + s * 1.9f),
-                                      ringOutR + s * 1.1f, ringOutR + s * 1.1f), shGeo.put()))
-                    && SUCCEEDED(d2dFactory_->CreatePathGeometry(band.put()))
-                    && SUCCEEDED(band->Open(sink.put()))
-                    && SUCCEEDED(shGeo->CombineWithGeometry(housingOutGeo.get(), D2D1_COMBINE_MODE_EXCLUDE, nullptr, sink.get()))
-                    && SUCCEEDED(sink->Close())) {
-                    d2dContext_->FillGeometry(band.get(), sb.get());
-                }
-            }
-
-            // Raised pillowed concentric crystal ring (housingOutGeo EXCLUDE cradleGeo) — Ref 3 thick glass dial!
-            ComPtr<ID2D1PathGeometry> ringGeo;
-            ComPtr<ID2D1GeometrySink> rSink;
-            if (SUCCEEDED(d2dFactory_->CreatePathGeometry(ringGeo.put()))
-                && SUCCEEDED(ringGeo->Open(rSink.put()))
-                && SUCCEEDED(housingOutGeo->CombineWithGeometry(cradleGeo.get(), D2D1_COMBINE_MODE_EXCLUDE, nullptr, rSink.get()))
-                && SUCCEEDED(rSink->Close())) {
-                D2D1_GRADIENT_STOP rgStops[3] = {
-                    {0.00f, D2D1::ColorF(1.00f, 1.00f, 1.00f, p.isDark ? 0.28f : 0.52f)},
-                    {0.50f, D2D1::ColorF(0.76f, 0.94f, 1.00f, p.isDark ? 0.11f : 0.22f)},
-                    {1.00f, D2D1::ColorF(0.62f, 0.94f, 1.00f, p.isDark ? 0.24f : 0.42f)}
-                };
-                ComPtr<ID2D1GradientStopCollection> rgCol;
-                ComPtr<ID2D1LinearGradientBrush> rgGrad;
-                if (SUCCEEDED(d2dContext_->CreateGradientStopCollection(rgStops, 3, rgCol.put()))
-                    && SUCCEEDED(d2dContext_->CreateLinearGradientBrush(
-                        D2D1::LinearGradientBrushProperties(D2D1::Point2F(cx - ringOutR, cy - ringOutR),
-                                                            D2D1::Point2F(cx + ringOutR, cy + ringOutR)),
-                        rgCol.get(), rgGrad.put()))) {
-                    d2dContext_->FillGeometry(ringGeo.get(), rgGrad.get());
-                }
-                // Soft pillowed inner bevel along the housing ring itself (Ref 3!)
-                ComPtr<ID2D1Layer> ringLayer;
-                if (SUCCEEDED(d2dContext_->CreateLayer(ringLayer.put()))) {
-                    d2dContext_->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(), ringGeo.get()), ringLayer.get());
-                    ComPtr<ID2D1SolidColorBrush> pillowB;
-                    if (SUCCEEDED(d2dContext_->CreateSolidColorBrush(
-                            D2D1::ColorF(1.0f, 1.0f, 1.0f, p.isDark ? 0.16f : 0.34f), pillowB.put()))) {
-                        d2dContext_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), ringOutR, ringOutR), pillowB.get(), 8.0f);
-                    }
-                    d2dContext_->PopLayer();
-                }
-                // Dark TIR outer ring contour + crisp bright pillowed rim
-                ComPtr<ID2D1SolidColorBrush> tirB;
-                if (SUCCEEDED(d2dContext_->CreateSolidColorBrush(
-                        toD2D(p.isDark ? ColorRgba::fromHex(0x020A16, 0.60f) : ColorRgba::fromHex(0x0B2D4E, 0.28f)),
-                        tirB.put()))) {
-                    d2dContext_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), ringOutR - 0.5f, ringOutR - 0.5f), tirB.get(), 1.6f);
-                }
-                D2D1_GRADIENT_STOP orStops[3] = {
-                    {0.0f, toD2D(p.litEdge)},
-                    {0.5f, D2D1::ColorF(0.75f, 0.95f, 1.0f, p.isDark ? 0.24f : 0.38f)},
-                    {1.0f, D2D1::ColorF(0.72f, 0.96f, 1.0f, p.isDark ? 0.58f : 0.84f)}
-                };
-                ComPtr<ID2D1GradientStopCollection> orCol;
-                ComPtr<ID2D1LinearGradientBrush> orGrad;
-                if (SUCCEEDED(d2dContext_->CreateGradientStopCollection(orStops, 3, orCol.put()))
-                    && SUCCEEDED(d2dContext_->CreateLinearGradientBrush(
-                        D2D1::LinearGradientBrushProperties(D2D1::Point2F(cx - ringOutR, cy - ringOutR),
-                                                            D2D1::Point2F(cx + ringOutR, cy + ringOutR)),
-                        orCol.get(), orGrad.put()))) {
-                    d2dContext_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), ringOutR, ringOutR), orGrad.get(), 1.45f);
-                }
-            }
-
-            // Deeply debossed concave circular cradle wall (top-left inner shadow + bottom-right bright ridge!)
-            D2D1_GRADIENT_STOP crStops[3] = {
-                {0.00f, toD2D(p.carvedShadow)},
-                {0.48f, D2D1::ColorF(0.50f, 0.72f, 0.92f, 0.08f)},
-                {1.00f, toD2D(p.carvedLip)}
-            };
-            ComPtr<ID2D1GradientStopCollection> crCol;
-            ComPtr<ID2D1LinearGradientBrush> crGrad;
-            if (SUCCEEDED(d2dContext_->CreateGradientStopCollection(crStops, 3, crCol.put()))
-                && SUCCEEDED(d2dContext_->CreateLinearGradientBrush(
-                    D2D1::LinearGradientBrushProperties(D2D1::Point2F(cx - cradleR, cy - cradleR),
-                                                        D2D1::Point2F(cx + cradleR, cy + cradleR)),
-                    crCol.get(), crGrad.put()))) {
-                d2dContext_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), cradleR, cradleR), crGrad.get(), 2.6f);
-            }
-        }
-    }
-
-    // 1. Strong Offset Contact Shadow + Luminous Focused Colored Caustic Light Pool strictly OUTSIDE sphere (Refs 1 & 2!)
-    if (!p.highContrast && outerCircleGeo) {
-        for (int s = 5; s >= 1; --s) {
-            ComPtr<ID2D1EllipseGeometry> shGeo;
-            ComPtr<ID2D1PathGeometry> band;
-            ComPtr<ID2D1GeometrySink> sink;
-            ColorRgba sc = p.slabShadow;
-            sc.a *= (0.34f / static_cast<float>(s + 1));
-            ComPtr<ID2D1SolidColorBrush> sb;
-            if (SUCCEEDED(d2dContext_->CreateSolidColorBrush(toD2D(sc), sb.put()))
-                && SUCCEEDED(d2dFactory_->CreateEllipseGeometry(
-                    D2D1::Ellipse(D2D1::Point2F(cx + 0.03f * R + s * 1.4f, cy + 3.5f + static_cast<float>(s) * 2.4f),
-                                  R + static_cast<float>(s) * 1.5f, R + static_cast<float>(s) * 1.5f), shGeo.put()))
-                && SUCCEEDED(d2dFactory_->CreatePathGeometry(band.put()))
-                && SUCCEEDED(band->Open(sink.put()))
-                && SUCCEEDED(shGeo->CombineWithGeometry(outerCircleGeo.get(), D2D1_COMBINE_MODE_EXCLUDE, nullptr, sink.get()))
-                && SUCCEEDED(sink->Close())) {
-                d2dContext_->FillGeometry(band.get(), sb.get());
-            }
-        }
-
-        // Focused colored aqua/amber caustic light transmitted THROUGH the liquid crystal sphere (Ref 1 & Ref 2!)
-        const ColorRgba cCol = ColorRgba::lerp(p.sphereCaustic,
-                                               ColorRgba{1.0f, 0.72f, 0.40f, p.sphereCaustic.a}, vm.urgencyMix);
-        D2D1_GRADIENT_STOP caStops[3] = {
-            {0.00f, D2D1::ColorF(1.00f, 1.00f, 1.00f, p.isDark ? 0.24f : 0.36f)},
-            {0.42f, D2D1::ColorF(cCol.r, cCol.g, cCol.b, p.isDark ? 0.32f : 0.34f)},
-            {1.00f, D2D1::ColorF(cCol.r, cCol.g, cCol.b, 0.00f)}
-        };
-        ComPtr<ID2D1GradientStopCollection> caCol;
-        ComPtr<ID2D1RadialGradientBrush> caGrad;
-        const float caCx = cx + 0.14f * R;
-        const float caCy = cy + R + 7.0f;
-        const float caRx = 0.56f * R;
-        const float caRy = std::max(5.0f, 0.10f * R);
-        if (SUCCEEDED(d2dContext_->CreateGradientStopCollection(caStops, 3, caCol.put()))
-            && SUCCEEDED(d2dContext_->CreateRadialGradientBrush(
-                D2D1::RadialGradientBrushProperties(D2D1::Point2F(caCx, caCy), D2D1::Point2F(0, 0), caRx, caRy),
-                caCol.get(), caGrad.put()))) {
-            d2dContext_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(caCx, caCy), caRx, caRy), caGrad.get());
-        }
-    }
-
-    // 2. Ultra-clear sphere cavity (desktop visibly shines right through empty upper hemisphere!)
+    // 1. Subtle frosted dial face + crisp 1px outer hairline (matches HLSL orbGeom)
     ComPtr<ID2D1SolidColorBrush> cavityB;
     if (SUCCEEDED(d2dContext_->CreateSolidColorBrush(toD2D(p.sphereCavity), cavityB.put()))) {
         d2dContext_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), R, R), cavityB.get());
     }
+    ComPtr<ID2D1SolidColorBrush> faceRimB;
+    const ColorRgba faceRimCol = p.highContrast ? p.litEdge
+        : (p.isDark ? ColorRgba{1.0f, 1.0f, 1.0f, 0.08f} : ColorRgba{0.0f, 0.0f, 0.0f, 0.06f});
+    if (SUCCEEDED(d2dContext_->CreateSolidColorBrush(toD2D(faceRimCol), faceRimB.put()))) {
+        d2dContext_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), R - 0.5f, R - 0.5f),
+                                 faceRimB.get(), p.highContrast ? 2.0f : 1.0f);
+    }
 
-    // 3. Living Translucent Liquid Volume Fill (physically exact spherical-cap volume!)
-    const ColorRgba liqTop = ColorRgba::lerp(p.liquidTop, p.liquidUrgentTop, vm.urgencyMix);
-    const ColorRgba liqMid = ColorRgba::lerp(p.liquidMid, ColorRgba::lerp(p.liquidUrgentTop, p.liquidUrgentBottom, 0.5f), vm.urgencyMix);
-    const ColorRgba liqBot = ColorRgba::lerp(p.liquidBottom, p.liquidUrgentBottom, vm.urgencyMix);
-    const ColorRgba liqBack = ColorRgba::lerp(p.liquidSurfaceBack,
-                                              ColorRgba{p.liquidUrgentTop.r, p.liquidUrgentTop.g, p.liquidUrgentTop.b,
-                                                        p.liquidSurfaceBack.a}, vm.urgencyMix);
+    // 2. Clean macOS circular progress track + clockwise rounded-cap accent arc starting at 12 o'clock
+    const float minStroke = layout.micro ? std::clamp(R * 0.10f, 2.0f, 3.0f) : 5.0f;
+    const float strokeW = std::clamp(R * 0.064f, minStroke, 10.5f);
+    const float ringR = std::max(3.0f, R - strokeW * 0.5f - (layout.micro ? 1.0f : 3.0f));
 
-    if (q > 0.001f && innerCircleGeo) {
-        ComPtr<ID2D1Layer> innerLayer;
-        if (SUCCEEDED(d2dContext_->CreateLayer(innerLayer.put()))) {
-            d2dContext_->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(), innerCircleGeo.get()), innerLayer.get());
+    ComPtr<ID2D1SolidColorBrush> trackB;
+    const ColorRgba trackCol = p.highContrast ? p.hairlineBorder
+        : (p.isDark ? ColorRgba{1.0f, 1.0f, 1.0f, 0.10f} : ColorRgba{0.0f, 0.0f, 0.0f, 0.075f});
+    if (SUCCEEDED(d2dContext_->CreateSolidColorBrush(toD2D(trackCol), trackB.put()))) {
+        d2dContext_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), ringR, ringR),
+                                 trackB.get(), p.highContrast ? 1.5f : strokeW);
+    }
 
-            D2D1_GRADIENT_STOP lStops[3] = {
-                {0.0f, toD2D(liqTop)},
-                {0.48f, toD2D(liqMid)},
-                {1.0f, toD2D(liqBot)}
+    if (q > 1e-6f) {
+        ComPtr<ID2D1Brush> arcBrush;
+        if (p.highContrast) {
+            ComPtr<ID2D1SolidColorBrush> hcArc;
+            if (SUCCEEDED(d2dContext_->CreateSolidColorBrush(toD2D(p.liquidMid), hcArc.put()))) {
+                arcBrush.reset(hcArc.get());
+                arcBrush->AddRef();
+            }
+        } else {
+            const float urg = std::clamp(vm.urgencyMix, 0.0f, 1.0f);
+            const auto smoothstep01 = [](float edge0, float edge1, float x) -> float {
+                const float t = std::clamp((x - edge0) / (edge1 - edge0), 0.0f, 1.0f);
+                return t * t * (3.0f - 2.0f * t);
             };
-            ComPtr<ID2D1GradientStopCollection> lCol;
-            ComPtr<ID2D1LinearGradientBrush> lGrad;
-            const bool gradOk = SUCCEEDED(d2dContext_->CreateGradientStopCollection(lStops, 3, lCol.put()))
+            const ColorRgba norm0 = p.isDark ? ColorRgba{0.06f, 0.54f, 1.00f, 0.96f}
+                                             : ColorRgba{0.00f, 0.48f, 1.00f, 0.96f};
+            const ColorRgba norm1 = p.isDark ? ColorRgba{0.24f, 0.78f, 0.98f, 0.96f}
+                                             : ColorRgba{0.14f, 0.66f, 0.98f, 0.96f};
+            const ColorRgba urgBase = ColorRgba::lerp(ColorRgba{1.00f, 0.62f, 0.04f, 0.96f},
+                                                      ColorRgba{1.00f, 0.25f, 0.20f, 0.96f},
+                                                      smoothstep01(0.20f, 1.0f, urg));
+            const ColorRgba urg0{std::min(1.0f, urgBase.r * 1.02f), std::min(1.0f, urgBase.g * 1.02f),
+                                 std::min(1.0f, urgBase.b * 1.02f), 0.96f};
+            const ColorRgba urg1{urgBase.r * 0.95f, urgBase.g * 0.95f, urgBase.b * 0.95f, 0.96f};
+            const float urgBlend = smoothstep01(0.0f, 0.45f, urg);
+            D2D1_GRADIENT_STOP aStops[2] = {
+                {0.0f, toD2D(ColorRgba::lerp(norm0, urg0, urgBlend))},
+                {1.0f, toD2D(ColorRgba::lerp(norm1, urg1, urgBlend))}
+            };
+            ComPtr<ID2D1GradientStopCollection> aCol;
+            ComPtr<ID2D1LinearGradientBrush> aGrad;
+            if (SUCCEEDED(d2dContext_->CreateGradientStopCollection(aStops, 2, aCol.put()))
                 && SUCCEEDED(d2dContext_->CreateLinearGradientBrush(
-                    D2D1::LinearGradientBrushProperties(D2D1::Point2F(cx, cy - r), D2D1::Point2F(cx, cy + r)),
-                    lCol.get(), lGrad.put()));
+                    D2D1::LinearGradientBrushProperties(
+                        D2D1::Point2F(cx - ringR * 0.5f, cy - ringR * 0.866f),
+                        D2D1::Point2F(cx + ringR * 0.5f, cy + ringR * 0.866f)),
+                    aCol.get(), aGrad.put()))) {
+                arcBrush.reset(aGrad.get());
+                arcBrush->AddRef();
+            }
+        }
 
-            if (q >= 0.999f) {
-                // Full sphere (Preparing / 100% full): fill inner circle cleanly with zero top seam!
-                if (gradOk) {
-                    d2dContext_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r, r), lGrad.get());
-                }
+        if (arcBrush) {
+            const float sweep = q * 2.0f * kPi;
+            if (q >= 0.998f) {
+                d2dContext_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), ringR, ringR),
+                                         arcBrush.get(), strokeW);
+            } else if (sweep < 0.004f) {
+                d2dContext_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy - ringR),
+                                                       strokeW * 0.5f, strokeW * 0.5f),
+                                         arcBrush.get());
             } else {
-                const float z = sphericalCapHeightFraction(q);
-                const float y0 = cy + r - 2.0f * r * z;
-                const float b = 2.0f * r * std::sqrt(std::max(0.0f, z * (1.0f - z)));
-                const float poleDist = std::min(y0 - (cy - r), (cy + r) - y0);
-                const float scale = r / 164.0f;
-                const bool still = vm.reducedMotion || !isLocked || p.highContrast;
-                const float A = still ? 0.0f : std::min(4.2f * scale, poleDist * 0.16f);
-                const float d = p.highContrast ? 0.0f : std::min(7.0f * scale, poleDist * 0.22f);
-                const float omegaT = vm.pulsePhase * (2.0f * kPi / 6.0f);
-
-                constexpr int kSamples = 48;
-                D2D1_POINT_2F frontPts[kSamples + 1];
-                D2D1_POINT_2F backPts[kSamples + 1];
-                for (int i = 0; i <= kSamples; ++i) {
-                    const float u = -1.0f + 2.0f * (static_cast<float>(i) / static_cast<float>(kSamples));
-                    const float x = cx + b * u;
-                    const float e = std::max(0.0f, 1.0f - u * u);
-                    const float waveF = A * std::sin(3.4f * u + omegaT) + 0.35f * A * std::cos(6.2f * u - 1.3f * omegaT);
-                    const float waveB = 0.65f * A * std::sin(2.8f * u - omegaT * 0.9f);
-                    const float yf = y0 + e * (0.45f * d + waveF);
-                    const float yb = y0 - e * (0.55f * d - waveB);
-                    frontPts[i] = D2D1::Point2F(x, yf);
-                    backPts[i] = D2D1::Point2F(x, yb);
-                }
-
-                // Build front liquid path extending to FULL inner-circle bounding box [cx-r-4 .. cx+r+4]
-                // so liquid NEVER leaves side gaps when more than half full!
-                ComPtr<ID2D1PathGeometry> frontGeo, surfGeo, crestGeo;
-                ComPtr<ID2D1GeometrySink> fSink, sSink, cSink;
-                if (SUCCEEDED(d2dFactory_->CreatePathGeometry(frontGeo.put())) && SUCCEEDED(frontGeo->Open(fSink.put()))) {
-                    fSink->BeginFigure(D2D1::Point2F(cx - r - 4.0f, frontPts[0].y), D2D1_FIGURE_BEGIN_FILLED);
-                    fSink->AddLine(frontPts[0]);
-                    for (int i = 1; i <= kSamples; ++i) fSink->AddLine(frontPts[i]);
-                    fSink->AddLine(D2D1::Point2F(cx + r + 4.0f, frontPts[kSamples].y));
-                    fSink->AddLine(D2D1::Point2F(cx + r + 4.0f, cy + r + 4.0f));
-                    fSink->AddLine(D2D1::Point2F(cx - r - 4.0f, cy + r + 4.0f));
-                    fSink->EndFigure(D2D1_FIGURE_END_CLOSED);
-                    fSink->Close();
-                }
-
-                // Back-to-front translucent 3D liquid surface oval
-                if (!p.highContrast && d > 0.4f
-                    && SUCCEEDED(d2dFactory_->CreatePathGeometry(surfGeo.put())) && SUCCEEDED(surfGeo->Open(sSink.put()))) {
-                    sSink->BeginFigure(backPts[0], D2D1_FIGURE_BEGIN_FILLED);
-                    for (int i = 1; i <= kSamples; ++i) sSink->AddLine(backPts[i]);
-                    for (int i = kSamples; i >= 0; --i) sSink->AddLine(frontPts[i]);
-                    sSink->EndFigure(D2D1_FIGURE_END_CLOSED);
-                    sSink->Close();
-                    ComPtr<ID2D1SolidColorBrush> surfB;
-                    if (SUCCEEDED(d2dContext_->CreateSolidColorBrush(toD2D(liqBack), surfB.put()))) {
-                        d2dContext_->FillGeometry(surfGeo.get(), surfB.get());
-                    }
-                }
-
-                // Single-pass translucent liquid body fill
-                if (frontGeo && gradOk) {
-                    d2dContext_->FillGeometry(frontGeo.get(), lGrad.get());
-                }
-
-                // 4. Internal rising micro-bubbles doubly clipped to (innerCircle ∩ frontLiquidPath), avoiding center digits!
-                if (!p.highContrast && !layout.micro && frontGeo && r >= 54.0f) {
-                    ComPtr<ID2D1Layer> liqClipLayer;
-                    if (SUCCEEDED(d2dContext_->CreateLayer(liqClipLayer.put()))) {
-                        d2dContext_->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(), frontGeo.get()), liqClipLayer.get());
-                        struct MicroBubble { float nx, phase, speed, rad; };
-                        static constexpr MicroBubble kMicro[4] = {
-                            {-0.64f, 0.12f, 4.2f, 2.5f},
-                            {-0.46f, 0.58f, 5.4f, 1.6f},
-                            { 0.50f, 0.34f, 3.8f, 2.2f},
-                            { 0.67f, 0.79f, 4.9f, 1.4f}
-                        };
-                        const float liqHeight = std::max(1.0f, (cy + r) - y0);
-                        for (const auto& mb : kMicro) {
-                            const float bx = cx + mb.nx * r;
-                            const float travel = vm.reducedMotion ? (mb.phase * liqHeight)
-                                : std::fmod(mb.phase * liqHeight + vm.pulsePhase * mb.speed, liqHeight + 12.0f);
-                            const float by = (cy + r - 4.0f) - travel;
-                            const float br = std::max(1.0f, mb.rad * scale);
-                            const float distToSurf = by - y0;
-                            if (distToSurf <= br * 0.5f) continue;
-                            const float fade = std::clamp(distToSurf / (br * 2.5f), 0.0f, 1.0f);
-                            if (fade > 0.05f) {
-                                ComPtr<ID2D1SolidColorBrush> bb;
-                                if (SUCCEEDED(d2dContext_->CreateSolidColorBrush(
-                                        D2D1::ColorF(0.90f, 1.0f, 1.0f, 0.45f * fade), bb.put()))) {
-                                    d2dContext_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(bx, by), br, br), bb.get());
-                                }
-                                ComPtr<ID2D1SolidColorBrush> bh;
-                                if (SUCCEEDED(d2dContext_->CreateSolidColorBrush(
-                                        D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.85f * fade), bh.put()))) {
-                                    d2dContext_->FillEllipse(D2D1::Ellipse(
-                                        D2D1::Point2F(bx - br * 0.28f, by - br * 0.28f),
-                                        std::max(0.5f, br * 0.32f), std::max(0.5f, br * 0.32f)), bh.get());
-                                }
-                            }
-                        }
-                        d2dContext_->PopLayer();
-                    }
-                }
-
-                // Crisp 1.1 DIP meniscus surface-tension specular highlight along front wave (tapered at edges!)
-                if (SUCCEEDED(d2dFactory_->CreatePathGeometry(crestGeo.put())) && SUCCEEDED(crestGeo->Open(cSink.put()))) {
-                    cSink->BeginFigure(frontPts[0], D2D1_FIGURE_BEGIN_HOLLOW);
-                    for (int i = 1; i <= kSamples; ++i) cSink->AddLine(frontPts[i]);
-                    cSink->EndFigure(D2D1_FIGURE_END_OPEN);
-                    cSink->Close();
-
-                    const ColorRgba mh = p.meniscusHighlight;
-                    D2D1_GRADIENT_STOP mStops[4] = {
-                        {0.00f, D2D1::ColorF(mh.r, mh.g, mh.b, 0.0f)},
-                        {0.14f, toD2D(mh)},
-                        {0.86f, toD2D(mh)},
-                        {1.00f, D2D1::ColorF(mh.r, mh.g, mh.b, 0.0f)}
-                    };
-                    ComPtr<ID2D1GradientStopCollection> mCol;
-                    ComPtr<ID2D1LinearGradientBrush> mGrad;
-                    if (SUCCEEDED(d2dContext_->CreateGradientStopCollection(mStops, 4, mCol.put()))
-                        && SUCCEEDED(d2dContext_->CreateLinearGradientBrush(
-                            D2D1::LinearGradientBrushProperties(frontPts[0], frontPts[kSamples]),
-                            mCol.get(), mGrad.put()))) {
-                        d2dContext_->DrawGeometry(crestGeo.get(), mGrad.get(), p.highContrast ? 2.0f : 1.15f);
-                    }
+                const D2D1_POINT_2F p0{cx, cy - ringR};
+                const D2D1_POINT_2F p1{cx + ringR * std::sin(sweep), cy - ringR * std::cos(sweep)};
+                ComPtr<ID2D1PathGeometry> arcGeo;
+                ComPtr<ID2D1GeometrySink> sink;
+                ComPtr<ID2D1StrokeStyle> roundCap;
+                const D2D1_STROKE_STYLE_PROPERTIES sp = D2D1::StrokeStyleProperties(
+                    D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND);
+                d2dFactory_->CreateStrokeStyle(&sp, nullptr, 0, roundCap.put());
+                if (SUCCEEDED(d2dFactory_->CreatePathGeometry(arcGeo.put()))
+                    && SUCCEEDED(arcGeo->Open(sink.put()))) {
+                    sink->BeginFigure(p0, D2D1_FIGURE_BEGIN_HOLLOW);
+                    sink->AddArc(D2D1::ArcSegment(
+                        p1, D2D1::SizeF(ringR, ringR), 0.0f,
+                        D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                        (sweep > kPi) ? D2D1_ARC_SIZE_LARGE : D2D1_ARC_SIZE_SMALL));
+                    sink->EndFigure(D2D1_FIGURE_END_OPEN);
+                    sink->Close();
+                    d2dContext_->DrawGeometry(arcGeo.get(), arcBrush.get(), strokeW, roundCap.get());
                 }
             }
-
-            // Internal luminous caustic bounce inside lower crystal glass bowl when liquid is present
-            if (!p.highContrast && q > 0.03f) {
-                const ColorRgba bcCol = ColorRgba::lerp(ColorRgba::fromHex(0x62F6FF, 1.0f),
-                                                        ColorRgba::fromHex(0xFFD080, 1.0f), vm.urgencyMix);
-                D2D1_GRADIENT_STOP bcStops[2] = {
-                    {0.0f, D2D1::ColorF(bcCol.r, bcCol.g, bcCol.b, p.isDark ? 0.24f : 0.26f)},
-                    {1.0f, D2D1::ColorF(bcCol.r, bcCol.g, bcCol.b, 0.00f)}
-                };
-                ComPtr<ID2D1GradientStopCollection> bcColG;
-                ComPtr<ID2D1RadialGradientBrush> bcGrad;
-                if (SUCCEEDED(d2dContext_->CreateGradientStopCollection(bcStops, 2, bcColG.put()))
-                    && SUCCEEDED(d2dContext_->CreateRadialGradientBrush(
-                        D2D1::RadialGradientBrushProperties(
-                            D2D1::Point2F(cx + 0.08f * r, cy + 0.88f * r),
-                            D2D1::Point2F(0, 0), 0.56f * r, 0.24f * r),
-                        bcColG.get(), bcGrad.put()))) {
-                    d2dContext_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx + 0.08f * r, cy + 0.88f * r),
-                                                           0.56f * r, 0.24f * r), bcGrad.get());
-                }
-            }
-
-            d2dContext_->PopLayer();
         }
     }
 
-    // 5. Ref 2 & Ref 3 Thick Blown-Crystal Wall Cross-Section + TIR Rim + Prismatic Dispersion + Studio Specular!
-    if (!p.highContrast) {
-        // 5a. Broad luminous pillowed Fresnel glass wall (0.72 -> 1.00 thick blown glass depth!)
-        const ColorRgba fe = p.sphereFresnelEdge;
-        D2D1_GRADIENT_STOP frStops[5] = {
-            {0.68f, D2D1::ColorF(fe.r, fe.g, fe.b, 0.00f)},
-            {0.84f, D2D1::ColorF(fe.r, fe.g, fe.b, p.isDark ? 0.07f : 0.12f)},
-            {0.93f, D2D1::ColorF(fe.r, fe.g, fe.b, p.isDark ? 0.24f : 0.36f)},
-            {0.97f, D2D1::ColorF(fe.r, fe.g, fe.b, p.isDark ? 0.44f : 0.62f)},
-            {1.00f, D2D1::ColorF(fe.r, fe.g, fe.b, p.isDark ? 0.56f : 0.78f)}
-        };
-        ComPtr<ID2D1GradientStopCollection> frCol;
-        ComPtr<ID2D1RadialGradientBrush> frGrad;
-        if (SUCCEEDED(d2dContext_->CreateGradientStopCollection(frStops, 5, frCol.put()))
-            && SUCCEEDED(d2dContext_->CreateRadialGradientBrush(
-                D2D1::RadialGradientBrushProperties(D2D1::Point2F(cx, cy), D2D1::Point2F(0, 0), R, R),
-                frCol.get(), frGrad.put()))) {
-            d2dContext_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), R, R), frGrad.get());
-        }
-
-        // Tapered optical wall arcs helper
-        const auto drawTaperedArc = [&](float arcR, float a0, float a1, const ColorRgba& col, float strokeW) {
-            ComPtr<ID2D1PathGeometry> arc;
-            ComPtr<ID2D1GeometrySink> sink;
-            ComPtr<ID2D1StrokeStyle> roundCap;
-            D2D1_STROKE_STYLE_PROPERTIES sp = D2D1::StrokeStyleProperties(
-                D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND);
-            d2dFactory_->CreateStrokeStyle(&sp, nullptr, 0, roundCap.put());
-            const D2D1_POINT_2F p0{cx + arcR * std::cos(a0), cy + arcR * std::sin(a0)};
-            const D2D1_POINT_2F p1{cx + arcR * std::cos(a1), cy + arcR * std::sin(a1)};
-            if (SUCCEEDED(d2dFactory_->CreatePathGeometry(arc.put())) && SUCCEEDED(arc->Open(sink.put()))) {
-                sink->BeginFigure(p0, D2D1_FIGURE_BEGIN_HOLLOW);
-                sink->AddArc(D2D1::ArcSegment(p1, D2D1::SizeF(arcR, arcR), 0.0f,
-                                              D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
-                sink->EndFigure(D2D1_FIGURE_END_OPEN);
-                sink->Close();
-                D2D1_GRADIENT_STOP gStops[3] = {
-                    {0.0f, D2D1::ColorF(col.r, col.g, col.b, 0.0f)},
-                    {0.5f, toD2D(col)},
-                    {1.0f, D2D1::ColorF(col.r, col.g, col.b, 0.0f)}
-                };
-                ComPtr<ID2D1GradientStopCollection> gCol;
-                ComPtr<ID2D1LinearGradientBrush> gGrad;
-                if (SUCCEEDED(d2dContext_->CreateGradientStopCollection(gStops, 3, gCol.put()))
-                    && SUCCEEDED(d2dContext_->CreateLinearGradientBrush(
-                        D2D1::LinearGradientBrushProperties(p0, p1), gCol.get(), gGrad.put()))) {
-                    d2dContext_->DrawGeometry(arc.get(), gGrad.get(), strokeW, roundCap.get());
-                }
-            }
-        };
-
-        // 5b. Thick double-wall blown-glass cross-section (inset 7 DIP inner glass refraction wall!)
-        if (!layout.micro && R >= 60.0f) {
-            const float innerWallR = std::max(4.0f, R - 7.5f);
-            drawTaperedArc(innerWallR, -kPi * 0.94f, -kPi * 0.36f,
-                           ColorRgba{1.0f, 1.0f, 1.0f, p.isDark ? 0.50f : 0.78f}, 3.2f);
-            const ColorRgba pipeCol = ColorRgba::lerp(ColorRgba{0.46f, 0.96f, 1.0f, p.isDark ? 0.68f : 0.76f},
-                                                      ColorRgba{1.0f, 0.84f, 0.48f, 0.74f}, vm.urgencyMix);
-            drawTaperedArc(innerWallR, kPi * 0.06f, kPi * 0.54f, pipeCol, 3.8f);
-
-            // Delicate prismatic rainbow dispersion hugging outer curved glass grazing wall (Ref 1!)
-            drawTaperedArc(R - 3.2f,  kPi * 0.12f,  kPi * 0.42f, ColorRgba{0.78f, 0.56f, 1.00f, 0.36f}, 4.5f);
-            drawTaperedArc(R - 3.2f, -kPi * 0.88f, -kPi * 0.56f, ColorRgba{0.40f, 0.96f, 1.00f, 0.30f}, 4.2f);
-        }
-
-        // 5c. Bold Curved Studio Softbox Specular Reflection + Crisp Crystal Glints (Ref 2!)
-        if (!layout.micro) {
-            const float hx = cx - 0.34f * R;
-            const float hy = cy - 0.50f * R;
-            const float hrx = 0.27f * R;
-            const float hry = 0.115f * R;
-            d2dContext_->SetTransform(D2D1::Matrix3x2F::Rotation(-34.0f, D2D1::Point2F(hx, hy)));
-            D2D1_GRADIENT_STOP hStops[3] = {
-                {0.00f, D2D1::ColorF(1.0f, 1.0f, 1.0f, p.isDark ? 0.58f : 0.82f)},
-                {0.48f, D2D1::ColorF(0.92f, 0.99f, 1.0f, p.isDark ? 0.22f : 0.38f)},
-                {1.00f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.00f)}
-            };
-            ComPtr<ID2D1GradientStopCollection> hCol;
-            ComPtr<ID2D1RadialGradientBrush> hGrad;
-            if (SUCCEEDED(d2dContext_->CreateGradientStopCollection(hStops, 3, hCol.put()))
-                && SUCCEEDED(d2dContext_->CreateRadialGradientBrush(
-                    D2D1::RadialGradientBrushProperties(D2D1::Point2F(hx, hy), D2D1::Point2F(0, 0), hrx, hry),
-                    hCol.get(), hGrad.put()))) {
-                d2dContext_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(hx, hy), hrx, hry), hGrad.get());
-            }
-            d2dContext_->SetTransform(D2D1::Matrix3x2F::Identity());
-
-            // Crisp curved top-left tubular glass highlight arc + secondary crystal sparkle
-            drawTaperedArc(R - 4.2f, -kPi * 0.84f, -kPi * 0.56f, ColorRgba{1.0f, 1.0f, 1.0f, 0.92f}, 3.0f);
-            ComPtr<ID2D1SolidColorBrush> glintB;
-            if (SUCCEEDED(d2dContext_->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, p.isDark ? 0.78f : 0.94f), glintB.put()))) {
-                d2dContext_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx - 0.50f * R, cy - 0.58f * R),
-                                                       std::max(2.4f, 0.030f * R), std::max(1.6f, 0.020f * R)), glintB.get());
-            }
-        }
-
-        // 5d. Ref 2 Crisp Dark TIR Outer Refraction Contour + Intense Bright Specular Outer Rim!
-        ComPtr<ID2D1SolidColorBrush> tirB;
-        const ColorRgba tirCol = p.isDark ? ColorRgba::fromHex(0x010712, 0.78f)
-                                          : ColorRgba::fromHex(0x0A2644, 0.44f);
-        if (SUCCEEDED(d2dContext_->CreateSolidColorBrush(toD2D(tirCol), tirB.put()))) {
-            d2dContext_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), R - 0.8f, R - 0.8f), tirB.get(), 2.4f);
-        }
-
-        D2D1_GRADIENT_STOP oStops[4] = {
-            {0.00f, toD2D(p.litEdge)},
-            {0.35f, D2D1::ColorF(0.76f, 0.95f, 1.0f, p.isDark ? 0.34f : 0.48f)},
-            {0.70f, D2D1::ColorF(0.54f, 0.92f, 1.0f, p.isDark ? 0.44f : 0.58f)},
-            {1.00f, D2D1::ColorF(0.90f, 0.99f, 1.0f, p.isDark ? 0.84f : 0.96f)}
-        };
-        ComPtr<ID2D1GradientStopCollection> oCol;
-        ComPtr<ID2D1LinearGradientBrush> oGrad;
-        if (SUCCEEDED(d2dContext_->CreateGradientStopCollection(oStops, 4, oCol.put()))
-            && SUCCEEDED(d2dContext_->CreateLinearGradientBrush(
-                D2D1::LinearGradientBrushProperties(D2D1::Point2F(cx - R, cy - R), D2D1::Point2F(cx + R, cy + R)),
-                oCol.get(), oGrad.put()))) {
-            d2dContext_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), R, R), oGrad.get(), 1.65f);
-        }
-    } else {
-        ComPtr<ID2D1SolidColorBrush> hc;
-        if (SUCCEEDED(d2dContext_->CreateSolidColorBrush(toD2D(p.litEdge), hc.put()))) {
-            d2dContext_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), R, R), hc.get(), 2.0f);
-        }
-    }
-
-    // 6. Front-Surface Giant (~116 DIP) Translucent Crystal Countdown Numerals
-    drawLiquidSphereForeground(vm, layout, p, hasCarvedDigits, textPrimaryB);
+    // 3. Crisp centered countdown numerals
+    drawLiquidSphereForeground(vm, layout, p, textPrimaryB);
 }
 
 void GlassRenderer::drawLiquidSphereForeground(const GlassViewModel& vm, const GlassLayout& layout,
-                                               const GlassPalette& p, bool hasCarvedDigits,
-                                               ID2D1Brush* textPrimaryB) {
+                                               const GlassPalette& p, ID2D1Brush* textPrimaryB) {
     if (!d2dContext_) return;
     if (vm.phase == Phase::locked) {
-        if (hasCarvedDigits && carvedDigitBmp_) {
-            const float m = carvedDigitMargin_;
-            DipRect dest{
-                layout.countdownTextRect.left - m,
-                layout.countdownTextRect.top - m,
-                layout.countdownTextRect.right + m,
-                layout.countdownTextRect.bottom + m
-            };
-            d2dContext_->DrawBitmap(carvedDigitBmp_.get(), toD2D(dest), 1.0f, D2D1_INTERPOLATION_MODE_LINEAR);
-        } else if (fmtCountdown_ && textPrimaryB && dwriteFactory_) {
+        if (fmtCountdown_ && textPrimaryB && dwriteFactory_) {
             wchar_t digits[32]{};
             swprintf_s(digits, L"%d:%02d", vm.seconds / 60, vm.seconds % 60);
             ComPtr<IDWriteTextLayout> numLayout;
@@ -3915,32 +2912,8 @@ void GlassRenderer::drawLiquidSphereForeground(const GlassViewModel& vm, const G
                 if (tabularTypography_) {
                     numLayout->SetTypography(tabularTypography_.get(), DWRITE_TEXT_RANGE{0, len});
                 }
-                if (p.highContrast) {
-                    // Size solid COLOR_WINDOW pill directly from measured ink bounds of numLayout so contrast stays
-                    // system-maximum (COLOR_WINDOWTEXT on COLOR_WINDOW) as COLOR_HIGHLIGHT liquid crosses it.
-                    const float drawX = layout.countdownTextRect.left + countdownInkOffsetX_;
-                    const float drawY = layout.countdownTextRect.top + countdownInkOffsetY_;
-                    const float boxW = layout.countdownTextRect.width();
-                    const float boxH = layout.countdownTextRect.height();
-                    DWRITE_OVERHANG_METRICS ov{};
-                    DipRect badge = layout.countdownTextRect;
-                    if (SUCCEEDED(numLayout->GetOverhangMetrics(&ov))) {
-                        const float inkL = drawX - ov.left;
-                        const float inkT = drawY - ov.top;
-                        const float inkR = drawX + boxW + ov.right;
-                        const float inkB = drawY + boxH + ov.bottom;
-                        const float padX = layout.micro ? 4.0f : 12.0f;
-                        const float padY = layout.micro ? 3.0f : 6.0f;
-                        badge = DipRect{inkL - padX, inkT - padY, inkR + padX, inkB + padY};
-                    }
-                    ComPtr<ID2D1SolidColorBrush> bgB, borderB;
-                    if (SUCCEEDED(d2dContext_->CreateSolidColorBrush(toD2D(p.textBackplate), bgB.put()))
-                        && SUCCEEDED(d2dContext_->CreateSolidColorBrush(toD2D(p.litEdge), borderB.put()))) {
-                        const auto rr = toRounded(badge, std::min(16.0f, badge.height() * 0.30f));
-                        d2dContext_->FillRoundedRectangle(rr, bgB.get());
-                        d2dContext_->DrawRoundedRectangle(rr, borderB.get(), 2.0f);
-                    }
-                }
+                // Dial center is always unobstructed (solid COLOR_WINDOW in High Contrast), so draw
+                // crisp centered numerals directly without a pill overlay that could collide with the ring.
                 d2dContext_->DrawTextLayout(
                     D2D1::Point2F(layout.countdownTextRect.left + countdownInkOffsetX_,
                                   layout.countdownTextRect.top + countdownInkOffsetY_),
@@ -3951,20 +2924,19 @@ void GlassRenderer::drawLiquidSphereForeground(const GlassViewModel& vm, const G
         const wchar_t* prepText = L"Release Keys";
         const UINT32 prepLen = static_cast<UINT32>(wcslen(prepText));
         const wchar_t* family = preferredDisplayFontFamily(dwriteFactory_.get());
-        const float boxW = std::max(12.0f, layout.countdownTextRect.width());
-        const float boxH = std::max(12.0f, layout.countdownTextRect.height());
-        const float padX = layout.micro ? 4.0f : 12.0f;
-        const float padY = layout.micro ? 3.0f : 6.0f;
-        const float maxInkW = std::max(8.0f, boxW - (p.highContrast ? padX * 2.0f : 0.0f));
-        const float maxInkH = std::max(8.0f, boxH - (p.highContrast ? padY * 2.0f : 0.0f));
+        const float R = layout.dialOuterRadius;
+        const float minStroke = layout.micro ? std::clamp(R * 0.10f, 2.0f, 3.0f) : 5.0f;
+        const float strokeW = std::clamp(R * 0.064f, minStroke, 10.5f);
+        const float ringR = std::max(3.0f, R - strokeW * 0.5f - (layout.micro ? 1.0f : 3.0f));
+        const float innerClearR = std::max(5.0f, ringR - strokeW * 0.5f - (layout.micro ? 1.5f : 3.0f));
+        const float maxInkW = std::max(6.0f, std::min(layout.countdownTextRect.width(), innerClearR * 1.62f));
+        const float maxInkH = std::max(6.0f, std::min(layout.countdownTextRect.height(), innerClearR * 1.25f));
 
         float prepSize = layout.micro ? 11.5f : (layout.compact ? 22.0f : 32.0f);
         ComPtr<IDWriteTextFormat> prepFmt;
         ComPtr<IDWriteTextLayout> prepLayout;
-        DWRITE_OVERHANG_METRICS ov{};
-        bool hasOv = false;
 
-        for (int attempt = 0; attempt < 5; ++attempt) {
+        for (int attempt = 0; attempt < 6; ++attempt) {
             ComPtr<IDWriteTextFormat> candFmt;
             ComPtr<IDWriteTextLayout> candLayout;
             if (FAILED(dwriteFactory_->CreateTextFormat(family, nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD,
@@ -3986,8 +2958,6 @@ void GlassRenderer::drawLiquidSphereForeground(const GlassViewModel& vm, const G
             prepFmt = std::move(candFmt);
             prepLayout = std::move(candLayout);
             if (gotMetrics) {
-                ov = candOv;
-                hasOv = true;
                 const float inkW = std::max(1.0f, maxInkW + candOv.left + candOv.right);
                 const float inkH = std::max(1.0f, maxInkH + candOv.top + candOv.bottom);
                 const float usedW = std::max(tm.width, inkW);
@@ -3995,8 +2965,8 @@ void GlassRenderer::drawLiquidSphereForeground(const GlassViewModel& vm, const G
                 float scale = 1.0f;
                 if (usedW > maxInkW) scale = std::min(scale, (maxInkW / usedW) * 0.96f);
                 if (usedH > maxInkH) scale = std::min(scale, (maxInkH / usedH) * 0.96f);
-                if (scale < 0.99f && prepSize > 7.5f) {
-                    prepSize = std::max(7.5f, prepSize * scale);
+                if (scale < 0.99f && prepSize > 4.5f) {
+                    prepSize = std::max(4.5f, prepSize * scale);
                     continue;
                 }
             }
@@ -4007,24 +2977,10 @@ void GlassRenderer::drawLiquidSphereForeground(const GlassViewModel& vm, const G
             const float drawX = layout.countdownTextRect.centerX() - maxInkW * 0.5f;
             const float drawY = layout.countdownTextRect.centerY() - maxInkH * 0.5f;
             if (p.highContrast) {
-                DipRect badge = layout.countdownTextRect;
-                if (hasOv) {
-                    const float inkL = drawX - ov.left;
-                    const float inkT = drawY - ov.top;
-                    const float inkR = drawX + maxInkW + ov.right;
-                    const float inkB = drawY + maxInkH + ov.bottom;
-                    badge = DipRect{inkL - padX, inkT - padY, inkR + padX, inkB + padY};
-                }
-                ComPtr<ID2D1SolidColorBrush> bgB, borderB;
-                if (SUCCEEDED(d2dContext_->CreateSolidColorBrush(toD2D(p.textBackplate), bgB.put()))
-                    && SUCCEEDED(d2dContext_->CreateSolidColorBrush(toD2D(p.litEdge), borderB.put()))) {
-                    const auto rr = toRounded(badge, std::min(12.0f, badge.height() * 0.30f));
-                    d2dContext_->FillRoundedRectangle(rr, bgB.get());
-                    d2dContext_->DrawRoundedRectangle(rr, borderB.get(), 2.0f);
-                }
                 d2dContext_->DrawTextLayout(D2D1::Point2F(drawX, drawY), prepLayout.get(), textPrimaryB);
             } else if (prepFmt) {
-                drawOpticalText(prepText, prepFmt.get(), layout.countdownTextRect, textPrimaryB, p);
+                DipRect safeRect{drawX, drawY, drawX + maxInkW, drawY + maxInkH};
+                drawOpticalText(prepText, prepFmt.get(), safeRect, textPrimaryB, p);
             }
         }
     }
@@ -4164,21 +3120,21 @@ bool GlassRenderer::renderGpuFrame(const GlassViewModel& vm, const GlassLayout& 
     const bool isPreparing = (vm.phase == Phase::preparing);
     const bool isReady = !isLocked && !isPreparing;
 
-    // Pre-build cached GPU carved-in-glass countdown bitmap BEFORE BeginDraw()!
-    bool hasCarvedDigits = false;
+    // Ensure tabular monospace countdown typography is sized strictly inside the circular progress ring.
+    // Render crisp native DirectWrite numerals directly.
     if (isLocked && !layout.countdownTextRect.empty()) {
-        ensureCountdownFormat(layout.dialSafeChordWidth, layout.countdownTextRect.height(), layout.dialTargetFontSize);
-        if (!p.highContrast) {
-            wchar_t digits[32]{};
-            swprintf_s(digits, L"%d:%02d", vm.seconds / 60, vm.seconds % 60);
-            hasCarvedDigits = ensureCarvedCountdownBitmap(
-                digits, layout.countdownTextRect.width(), layout.countdownTextRect.height(),
-                resolvedCountdownFontSize_, vm.isDark);
-        }
+        const float R = layout.dialOuterRadius;
+        const float minStroke = layout.micro ? std::clamp(R * 0.10f, 2.0f, 3.0f) : 5.0f;
+        const float strokeW = std::clamp(R * 0.064f, minStroke, 10.5f);
+        const float ringR = std::max(3.0f, R - strokeW * 0.5f - (layout.micro ? 1.0f : 3.0f));
+        const float innerClearR = std::max(5.0f, ringR - strokeW * 0.5f - (layout.micro ? 1.5f : 3.0f));
+        const float safeChordW = std::min(layout.dialSafeChordWidth, innerClearR * 1.62f);
+        const float safeH = std::min(layout.countdownTextRect.height(), innerClearR * 1.25f);
+        ensureCountdownFormat(safeChordW, safeH, layout.dialTargetFontSize);
     }
 
-    // Pass 1: Real-Time D3D11 HLSL Liquid Glass Refractive & Perturbation Shader!
-    // Only hides WinRT HostBackdropBrush AFTER renderLiquidGlassPass actually succeeds with a valid live backdrop!
+    // Pass 1: Real-Time D3D11 HLSL Frosted Glass Shader
+    // Only hides WinRT HostBackdropBrush AFTER renderLiquidGlassPass actually succeeds with a valid live backdrop.
     shaderBacked_ = false;
     bool shaderHasLiveBg = false;
     if (effectiveTransparent && !layout.micro && isLiquidShaderReady()) {
@@ -4196,9 +3152,8 @@ bool GlassRenderer::renderGpuFrame(const GlassViewModel& vm, const GlassLayout& 
     } else {
         setBackdropCaptureActive(false);
     }
-    updateWinRtBackdropGeometry(vm, layout, effectiveTransparent && !shaderHasLiveBg);
 
-    // Pass 2: Direct2D crisp typography, official 256x256 icon, vector glyphs, micro-bubbles & carved numerals!
+    // Pass 2: Direct2D crisp typography, official 256x256 icon, vector glyphs & native numerals
     d2dContext_->SetTarget(d2dTarget_.get());
     d2dContext_->BeginDraw();
     d2dContext_->SetTransform(D2D1::Matrix3x2F::Identity());
@@ -4328,8 +3283,8 @@ bool GlassRenderer::renderGpuFrame(const GlassViewModel& vm, const GlassLayout& 
             }
         }
     } else {
-        // 4. LOCKED / PREPARING — HERO LIQUID-FILLED CRYSTAL SPHERE!
-        drawLiquidCrystalSphere(vm, layout, p, hasCarvedDigits, textPrimaryB.get());
+        // 4. LOCKED / PREPARING — CLEAN CIRCULAR PROGRESS COUNTDOWN DIAL
+        drawLiquidCrystalSphere(vm, layout, p, textPrimaryB.get());
 
         // 4B. Dynamic Unlock Guidance + Independent 4 DIP Hairline Hold Bar
         if (isLocked) {
@@ -4354,51 +3309,23 @@ bool GlassRenderer::renderGpuFrame(const GlassViewModel& vm, const GlassLayout& 
                                   vm.holdPercent > 0);
             }
 
-            // Deeply debossed neumorphic glass groove for Hold-to-Unlock progress (HLSL draws groove & bar when shaderBacked_!)
-            const float barR = layout.holdBarRect.height() * 0.5f;
+            // Clean slim macOS hold-to-unlock progress bar (drawn by HLSL when shaderBacked_)
             if (!shaderBacked_) {
+                const float barR = layout.holdBarRect.height() * 0.5f;
                 const auto barRR = toRounded(layout.holdBarRect, barR);
-                ComPtr<ID2D1RoundedRectangleGeometry> barGeo;
-                d2dFactory_->CreateRoundedRectangleGeometry(barRR, barGeo.put());
+                const ColorRgba trackBg = p.highContrast ? p.hairlineBorder
+                    : (p.isDark ? ColorRgba{1.0f, 1.0f, 1.0f, 0.12f} : ColorRgba{0.0f, 0.0f, 0.0f, 0.09f});
                 ComPtr<ID2D1SolidColorBrush> barBg;
-                ColorRgba grooveBg = p.isDark ? ColorRgba::fromHex(0x040E1C, 0.42f) : ColorRgba::fromHex(0x0B2E52, 0.14f);
-                if (p.highContrast) grooveBg = p.hairlineBorder;
-                if (SUCCEEDED(d2dContext_->CreateSolidColorBrush(toD2D(grooveBg), barBg.put()))) {
+                if (SUCCEEDED(d2dContext_->CreateSolidColorBrush(toD2D(trackBg), barBg.put()))) {
                     d2dContext_->FillRoundedRectangle(barRR, barBg.get());
                 }
-                if (!p.highContrast && barGeo) {
-                    ComPtr<ID2D1Layer> gLayer;
-                    if (SUCCEEDED(d2dContext_->CreateLayer(gLayer.put()))) {
-                        d2dContext_->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(), barGeo.get()), gLayer.get());
-                        DipRect shR{layout.holdBarRect.left + 0.8f, layout.holdBarRect.top + 1.4f,
-                                    layout.holdBarRect.right + 0.8f, layout.holdBarRect.bottom + 1.4f};
-                        ComPtr<ID2D1SolidColorBrush> shB;
-                        if (SUCCEEDED(d2dContext_->CreateSolidColorBrush(toD2D(p.carvedShadow), shB.put()))) {
-                            d2dContext_->DrawRoundedRectangle(toRounded(shR, barR), shB.get(), 2.2f);
-                        }
-                        DipRect hiR{layout.holdBarRect.left - 0.5f, layout.holdBarRect.top - 0.8f,
-                                    layout.holdBarRect.right - 0.5f, layout.holdBarRect.bottom - 0.8f};
-                        ComPtr<ID2D1SolidColorBrush> hiB;
-                        if (SUCCEEDED(d2dContext_->CreateSolidColorBrush(toD2D(p.carvedLip), hiB.put()))) {
-                            d2dContext_->DrawRoundedRectangle(toRounded(hiR, barR), hiB.get(), 1.2f);
-                        }
-                        d2dContext_->PopLayer();
-                    }
-                    ComPtr<ID2D1SolidColorBrush> outLip;
-                    if (SUCCEEDED(d2dContext_->CreateSolidColorBrush(
-                            D2D1::ColorF(1.0f, 1.0f, 1.0f, p.isDark ? 0.24f : 0.54f), outLip.put()))) {
-                        d2dContext_->DrawRoundedRectangle(barRR, outLip.get(), 0.9f);
-                    }
-                }
-            }
-            if (vm.holdPercent > 0) {
-                const float frac = std::clamp(static_cast<float>(vm.holdPercent) / 100.0f, 0.0f, 1.0f);
-                DipRect fillR{layout.holdBarRect.left + 1.0f, layout.holdBarRect.top + 1.0f,
-                              layout.holdBarRect.left + std::max(layout.holdBarRect.height(),
-                                                                 layout.holdBarRect.width() * frac) - 1.0f,
-                              layout.holdBarRect.bottom - 1.0f};
-                fillR.right = std::min(fillR.right, layout.holdBarRect.right - 1.0f);
-                if (!shaderBacked_) {
+                if (vm.holdPercent > 0) {
+                    const float frac = std::clamp(static_cast<float>(vm.holdPercent) / 100.0f, 0.0f, 1.0f);
+                    DipRect fillR{layout.holdBarRect.left, layout.holdBarRect.top,
+                                  layout.holdBarRect.left + std::max(layout.holdBarRect.height(),
+                                                                     layout.holdBarRect.width() * frac),
+                                  layout.holdBarRect.bottom};
+                    fillR.right = std::min(fillR.right, layout.holdBarRect.right);
                     D2D1_GRADIENT_STOP hStops[2] = {
                         {0.0f, toD2D(p.holdStart)},
                         {1.0f, toD2D(p.holdEnd)}
@@ -4410,13 +3337,8 @@ bool GlassRenderer::renderGpuFrame(const GlassViewModel& vm, const GlassLayout& 
                             D2D1::LinearGradientBrushProperties(D2D1::Point2F(fillR.left, fillR.top),
                                                                 D2D1::Point2F(fillR.right, fillR.bottom)),
                             hCol.get(), hGrad.put()))) {
-                        d2dContext_->FillRoundedRectangle(toRounded(fillR, std::max(1.0f, barR - 1.0f)), hGrad.get());
+                        d2dContext_->FillRoundedRectangle(toRounded(fillR, barR), hGrad.get());
                     }
-                }
-                // Convex glowing crystal bead at leading edge of hold progress (Ref 3 slider bead!)
-                if (!p.highContrast && !layout.micro) {
-                    const float beadR = std::max(5.5f, layout.holdBarRect.height() * 0.72f);
-                    drawCrystalWaterDrop(fillR.right, layout.holdBarRect.centerY(), beadR, p.isDark, true);
                 }
             }
         } else {
@@ -4452,9 +3374,32 @@ bool GlassRenderer::renderGpuFrame(const GlassViewModel& vm, const GlassLayout& 
     const HRESULT presentHr = swapChain_->Present(1, 0);
     if (FAILED(presentHr)) return false;
 
-    if (!useWinRtComp_ && dcompDevice_) {
-        return SUCCEEDED(dcompDevice_->Commit());
+    if (useWinRtComp_) {
+        updateWinRtBackdropGeometry(vm, layout, effectiveTransparent && !shaderHasLiveBg);
+        if (surfaceVisualHidden_ && surfaceVisual_) {
+            ComPtr<WUC::IVisual> surfVis;
+            if (SUCCEEDED(surfaceVisual_->QueryInterface(IID_PPV_ARGS(surfVis.put()))) && surfVis) {
+                surfVis->put_Opacity(1.0f);
+            }
+            surfaceVisualHidden_ = false;
+        }
+    } else if (dcompDevice_) {
+        if (!dcompContentAttached_ && dcompVisual_) {
+            if (FAILED(dcompVisual_->SetContent(swapChain_.get()))) {
+                return false;
+            }
+        }
+        if (FAILED(dcompDevice_->Commit())) {
+            return false;
+        }
+        if (dcompVisual_) {
+            dcompContentAttached_ = true;
+        }
     }
+
+    ++gpuFrameCount_;
+    lastPresentedGpuGeneration_ = gpuDeviceGeneration_;
+    hasPresentedFrame_ = true;
     return true;
 }
 
@@ -4693,11 +3638,17 @@ bool GlassRenderer::paintFallbackGdi(HDC dc, const GlassViewModel& vm, const Gla
         }
     } else {
         const RECT sr = px(layout.dialAreaRect);
-        const int innerInset = std::max(1, dipToPx(layout.dialOuterRadius - layout.dialInnerRadius, dpi_));
-        const RECT ir{sr.left + innerInset, sr.top + innerInset, sr.right - innerInset, sr.bottom - innerInset};
+        const int cx = (sr.left + sr.right) / 2;
+        const int cy = (sr.top + sr.bottom) / 2;
 
+        // 1. Clean dial face + outer hairline rim
+        const ColorRgba faceRimColor = p.highContrast
+            ? p.litEdge
+            : compositeOver(p.isDark ? ColorRgba{1.0f, 1.0f, 1.0f, 0.12f}
+                                     : ColorRgba{0.0f, 0.0f, 0.0f, 0.10f},
+                            p.slabWashMid);
         HBRUSH cavBr = CreateSolidBrush(p.sphereCavity.toColorRef());
-        HPEN rimPen = CreatePen(PS_SOLID, 2, p.litEdge.toColorRef());
+        HPEN rimPen = CreatePen(PS_SOLID, p.highContrast ? 2 : 1, faceRimColor.toColorRef());
         HGDIOBJ oB = SelectObject(mem, cavBr);
         HGDIOBJ oP = SelectObject(mem, rimPen);
         Ellipse(mem, sr.left, sr.top, sr.right, sr.bottom);
@@ -4706,29 +3657,98 @@ bool GlassRenderer::paintFallbackGdi(HDC dc, const GlassViewModel& vm, const Gla
         DeleteObject(cavBr);
         DeleteObject(rimPen);
 
+        // 2. Circular progress track + clockwise rounded-cap progress arc starting at 12 o'clock
+        const float dialR = layout.dialOuterRadius;
+        const float minStroke = layout.micro ? std::clamp(dialR * 0.10f, 2.0f, 3.0f) : 5.0f;
+        const float strokeDip = std::clamp(dialR * 0.064f, minStroke, 10.5f);
+        const float ringRDip = std::max(3.0f, dialR - strokeDip * 0.5f - (layout.micro ? 1.0f : 3.0f));
+        const int ringRPx = std::max(2, dipToPx(ringRDip, dpi_));
+        const int strokePx = std::max(2, dipToPx(strokeDip, dpi_));
+        const int trackStrokePx = p.highContrast ? std::max(1, dipToPx(1.5f, dpi_)) : strokePx;
+        const RECT ringRect{cx - ringRPx, cy - ringRPx, cx + ringRPx, cy + ringRPx};
+
+        const ColorRgba trackColor = p.highContrast
+            ? p.hairlineBorder
+            : compositeOver(p.isDark ? ColorRgba{1.0f, 1.0f, 1.0f, 0.14f}
+                                     : ColorRgba{0.0f, 0.0f, 0.0f, 0.10f},
+                            p.sphereCavity);
+        {
+            LOGBRUSH trackLb{};
+            trackLb.lbStyle = BS_SOLID;
+            trackLb.lbColor = trackColor.toColorRef();
+            HPEN trackPen = ExtCreatePen(PS_GEOMETRIC | PS_SOLID | PS_ENDCAP_ROUND | PS_JOIN_ROUND,
+                                         static_cast<DWORD>(trackStrokePx), &trackLb, 0, nullptr);
+            if (trackPen) {
+                HGDIOBJ oldTrP = SelectObject(mem, trackPen);
+                HGDIOBJ oldTrB = SelectObject(mem, GetStockObject(HOLLOW_BRUSH));
+                Ellipse(mem, ringRect.left, ringRect.top, ringRect.right, ringRect.bottom);
+                SelectObject(mem, oldTrB);
+                SelectObject(mem, oldTrP);
+                DeleteObject(trackPen);
+            }
+        }
+
         const float q = (vm.phase == Phase::locked) ? std::clamp(vm.remainingRatio, 0.0f, 1.0f) : 1.0f;
-        if (q > 0.001f && ir.right > ir.left && ir.bottom > ir.top) {
-            const float z = sphericalCapHeightFraction(q);
-            const int yWater = ir.bottom - static_cast<int>(std::lround(static_cast<float>(ir.bottom - ir.top) * z));
-            const int saved = SaveDC(mem);
-            BeginPath(mem);
-            Ellipse(mem, ir.left, ir.top, ir.right, ir.bottom);
-            EndPath(mem);
-            SelectClipPath(mem, RGN_COPY);
-            const ColorRgba liq = ColorRgba::lerp(p.liquidMid, p.liquidUrgentBottom, vm.urgencyMix);
-            RECT liqR{ir.left, yWater, ir.right, ir.bottom};
-            fillSolid(liqR, liq.toColorRef());
-            RestoreDC(mem, saved);
+        if (q > 0.001f && ringRect.right > ringRect.left && ringRect.bottom > ringRect.top) {
+            const float urg = std::clamp(vm.urgencyMix, 0.0f, 1.0f);
+            const ColorRgba urgColor = ColorRgba::lerp(
+                p.liquidUrgentTop, ColorRgba::fromHex(0xFF4033, 1.0f),
+                std::clamp((urg - 0.20f) / 0.80f, 0.0f, 1.0f));
+            const ColorRgba arcColor = p.highContrast
+                ? p.liquidMid
+                : ColorRgba::lerp(p.liquidTop, urgColor, std::clamp(urg / 0.45f, 0.0f, 1.0f));
+
+            LOGBRUSH arcLb{};
+            arcLb.lbStyle = BS_SOLID;
+            arcLb.lbColor = arcColor.toColorRef();
+            HPEN arcPen = ExtCreatePen(PS_GEOMETRIC | PS_SOLID | PS_ENDCAP_ROUND | PS_JOIN_ROUND,
+                                       static_cast<DWORD>(strokePx), &arcLb, 0, nullptr);
+            if (arcPen) {
+                HGDIOBJ oldArcP = SelectObject(mem, arcPen);
+                HGDIOBJ oldArcB = SelectObject(mem, GetStockObject(HOLLOW_BRUSH));
+                if (q >= 0.998f) {
+                    Ellipse(mem, ringRect.left, ringRect.top, ringRect.right, ringRect.bottom);
+                } else {
+                    const float sweep = q * 2.0f * kPi;
+                    const int xStart = cx;
+                    const int yStart = cy - static_cast<int>(kGdiArcRayLength);
+                    const int xEnd = cx + static_cast<int>(std::lround(kGdiArcRayLength * std::sin(sweep)));
+                    const int yEnd = cy - static_cast<int>(std::lround(kGdiArcRayLength * std::cos(sweep)));
+                    if (xEnd == xStart && yEnd == yStart) {
+                        if (q >= 0.5f) {
+                            Ellipse(mem, ringRect.left, ringRect.top, ringRect.right, ringRect.bottom);
+                        } else {
+                            const int dotR = std::max(1, strokePx / 2);
+                            HBRUSH dotBr = CreateSolidBrush(arcColor.toColorRef());
+                            if (dotBr) {
+                                SelectObject(mem, GetStockObject(NULL_PEN));
+                                SelectObject(mem, dotBr);
+                                Ellipse(mem, cx - dotR, ringRect.top - dotR, cx + dotR + 1, ringRect.top + dotR + 1);
+                                SelectObject(mem, GetStockObject(HOLLOW_BRUSH));
+                                SelectObject(mem, arcPen);
+                                DeleteObject(dotBr);
+                            }
+                        }
+                    } else {
+                        const int prevDir = SetArcDirection(mem, AD_CLOCKWISE);
+                        Arc(mem, ringRect.left, ringRect.top, ringRect.right, ringRect.bottom,
+                            xStart, yStart, xEnd, yEnd);
+                        SetArcDirection(mem, prevDir);
+                    }
+                }
+                SelectObject(mem, oldArcB);
+                SelectObject(mem, oldArcP);
+                DeleteObject(arcPen);
+            }
         }
 
         wchar_t buf[64]{};
         if (vm.phase == Phase::locked) swprintf_s(buf, L"%d:%02d", vm.seconds / 60, vm.seconds % 60);
         else wcscpy_s(buf, L"Release Keys");
 
-        const int padX = layout.micro ? 4 : 12;
-        const int padY = layout.micro ? 3 : 6;
-        const int maxTextW = std::max<int>(8, (ir.right - ir.left) - (p.highContrast ? padX * 2 + 8 : 16));
-        const int maxTextH = std::max<int>(8, (ir.bottom - ir.top) - (p.highContrast ? padY * 2 + 8 : 16));
+        const int innerClearPx = std::max(8, ringRPx - strokePx / 2 - (layout.micro ? 2 : 6));
+        const int maxTextW = std::max<int>(8, static_cast<int>(std::floor(static_cast<float>(innerClearPx) * 1.62f)));
+        const int maxTextH = std::max<int>(8, static_cast<int>(std::floor(static_cast<float>(innerClearPx) * 1.25f)));
         int fontDip = (vm.phase == Phase::locked)
             ? static_cast<int>(std::clamp(layout.dialTargetFontSize, 14.0f, 112.0f))
             : (layout.micro ? 11 : (layout.compact ? 22 : 32));
@@ -4763,21 +3783,10 @@ bool GlassRenderer::paintFallbackGdi(HDC dc, const GlassViewModel& vm, const Gla
         }
         const int measW = std::max<int>(1, calc.right - calc.left);
         const int measH = std::max<int>(1, calc.bottom - calc.top);
-        const int cx = (sr.left + sr.right) / 2;
-        const int cy = (sr.top + sr.bottom) / 2;
         RECT nr = (drawFlags == (DT_CENTER | DT_WORDBREAK))
             ? RECT{cx - measW / 2, cy - measH / 2, cx + (measW + 1) / 2, cy + (measH + 1) / 2}
-            : sr;
-        if (p.highContrast) {
-            const int bw = std::min<int>(std::max<int>(8, ir.right - ir.left - 4), measW + padX * 2);
-            const int bh = std::min<int>(std::max<int>(8, ir.bottom - ir.top - 4), measH + padY * 2);
-            RECT badge{cx - bw / 2, cy - bh / 2, cx + (bw + 1) / 2, cy + (bh + 1) / 2};
-            drawBox(badge, p.textBackplate.toColorRef(), p.litEdge.toColorRef(), 2);
-            SetTextColor(mem, p.textPrimary.toColorRef());
-            if (drawFlags != (DT_CENTER | DT_WORDBREAK)) nr = badge;
-        } else {
-            SetTextColor(mem, p.digitCarveTop.toColorRef());
-        }
+            : RECT{cx - maxTextW / 2, cy - maxTextH / 2, cx + (maxTextW + 1) / 2, cy + (maxTextH + 1) / 2};
+        SetTextColor(mem, p.textPrimary.toColorRef());
         DrawTextW(mem, buf, -1, &nr, drawFlags);
         if (fittedFont) {
             SelectObject(mem, fBig);
@@ -4822,6 +3831,9 @@ bool GlassRenderer::paintFallbackGdi(HDC dc, const GlassViewModel& vm, const Gla
     }
 
     const BOOL blitted = BitBlt(dc, 0, 0, widthPx_, heightPx_, mem, 0, 0, SRCCOPY);
+    if (blitted != FALSE) {
+        hasPresentedFrame_ = true;
+    }
     DeleteObject(fTitle);
     DeleteObject(fBody);
     DeleteObject(fCta);

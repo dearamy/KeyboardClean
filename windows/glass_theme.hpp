@@ -81,7 +81,7 @@ struct GlassPalette {
     bool transparent = true;
     bool highContrast = false;
 
-    // Single-layer optical crystal slab wash (>= 88% clear desktop pass-through)
+    // Single-layer satin frosted glass slab wash (~38-39% blurred desktop pass-through)
     ColorRgba slabWashTopLeft;
     ColorRgba slabWashMid;
     ColorRgba slabWashBottomRight;
@@ -194,114 +194,115 @@ struct GlassPalette {
         }
 
         if (!dark) {
-            // Ultra-clear optical crystal interior (~95.5% transparent!) — thickness & optics live in bevels, TIR walls & refraction!
-            p.slabWashTopLeft = ColorRgba::fromHex(0xFFFFFF, p.transparent ? 0.065f : 0.96f);
-            p.slabWashMid = ColorRgba::fromHex(0xF0FAFF, p.transparent ? 0.045f : 0.95f);
-            p.slabWashBottomRight = ColorRgba::fromHex(0xDCF2FF, p.transparent ? 0.065f : 0.95f);
-            p.slabShadow = ColorRgba::fromHex(0x061938, 0.34f);
-            p.litEdge = ColorRgba::fromHex(0xFFFFFF, 0.96f);
-            p.backBevel = ColorRgba::fromHex(0x52B8F0, 0.56f);
+            // Airy native macOS .hudWindow frosted pearl-white HUD (38% blurred desktop pass-through; 100% opaque when off)
+            p.slabWashTopLeft = ColorRgba::fromHex(0xFDFEFF, p.transparent ? 0.63f : 1.0f);
+            p.slabWashMid = ColorRgba::fromHex(0xFCFDFF, p.transparent ? 0.62f : 1.0f);
+            p.slabWashBottomRight = ColorRgba::fromHex(0xF7F8FB, p.transparent ? 0.63f : 1.0f);
+            p.slabShadow = ColorRgba::fromHex(0x000000, 0.16f);
+            p.litEdge = ColorRgba::fromHex(0xFFFFFF, 0.85f);
+            p.backBevel = ColorRgba::fromHex(0x000000, 0.10f);
 
-            p.hairlineBorder = ColorRgba::fromHex(0x0D3E6E, p.transparent ? 0.28f : 0.30f);
-            p.carvedShadow = ColorRgba::fromHex(0x07264A, 0.32f);
-            p.carvedLip = ColorRgba::fromHex(0xFFFFFF, 0.92f);
+            p.hairlineBorder = ColorRgba::fromHex(0x000000, p.transparent ? 0.11f : 0.16f);
+            p.carvedShadow = ColorRgba::fromHex(0x000000, 0.12f);
+            p.carvedLip = ColorRgba::fromHex(0xFFFFFF, 0.75f);
 
-            p.modeIdleFill = ColorRgba::fromHex(0xF2FBFF, p.transparent ? 0.08f : 0.86f);
-            p.modeSelectedFill = ColorRgba::fromHex(0xF4FCFF, p.transparent ? 0.11f : 0.92f);
-            p.modeHoverFill = ColorRgba::fromHex(0xFFFFFF, p.transparent ? 0.16f : 0.94f);
-            p.innerSelectedRim = ColorRgba::fromHex(0x1688F0, 0.62f);
+            p.modeIdleFill = ColorRgba::fromHex(0xFFFFFF, p.transparent ? 0.24f : 0.88f);
+            p.modeSelectedFill = ColorRgba::fromHex(0xFFFFFF, p.transparent ? 0.26f : 0.92f);
+            p.modeHoverFill = ColorRgba::fromHex(0xFFFFFF, p.transparent ? 0.42f : 0.96f);
+            p.innerSelectedRim = ColorRgba::fromHex(0x007AFF, 0.45f);
 
-            p.controlFill = ColorRgba::fromHex(0xF6FDFF, p.transparent ? 0.12f : 0.90f);
-            p.controlHoverFill = ColorRgba::fromHex(0xFFFFFF, p.transparent ? 0.22f : 0.96f);
+            p.controlFill = ColorRgba::fromHex(0xFFFFFF, p.transparent ? 0.24f : 0.90f);
+            p.controlHoverFill = ColorRgba::fromHex(0xFFFFFF, p.transparent ? 0.42f : 0.96f);
 
-            // Translucent jewel-sapphire jelly-crystal CTA + verified contrast scrim tokens
-            p.ctaGlassFill = ColorRgba::fromHex(0x1678F6, p.transparent ? 0.68f : 0.96f);
-            p.ctaGlassHoverFill = ColorRgba::fromHex(0x1E8AFF, p.transparent ? 0.76f : 0.98f);
-            p.ctaTextScrimStart = ColorRgba::fromHex(0x093A8E, p.transparent ? 0.90f : 0.98f);
-            p.ctaTextScrimEnd = ColorRgba::fromHex(0x06286E, p.transparent ? 0.92f : 1.00f);
+            // Clean macOS accent pill button + verified contrast tokens
+            p.ctaGlassFill = ColorRgba::fromHex(0x0942A0, p.transparent ? 0.96f : 0.98f);
+            p.ctaGlassHoverFill = ColorRgba::fromHex(0x0D4BAE, p.transparent ? 0.96f : 0.98f);
+            p.ctaTextScrimStart = ColorRgba::fromHex(0x093A8E, p.transparent ? 0.94f : 0.98f);
+            p.ctaTextScrimEnd = ColorRgba::fromHex(0x06286E, p.transparent ? 0.96f : 1.00f);
 
-            p.textPrimary = ColorRgba::fromHex(0x0A1F35, 1.0f);
-            p.textSecondary = ColorRgba::fromHex(0x1B3B5A, 1.0f);
-            p.textMuted = ColorRgba::fromHex(0x426484, 1.0f);
+            p.textPrimary = ColorRgba::fromHex(0x090D16, 1.0f);
+            p.textSecondary = ColorRgba::fromHex(0x263042, 1.0f);
+            p.textMuted = ColorRgba::fromHex(0x525E70, 1.0f);
             p.textOnAccent = ColorRgba::fromHex(0xFFFFFF, 1.0f);
-            p.textBackplate = ColorRgba::fromHex(0xF6FCFF, 0.86f);
+            p.textBackplate = ColorRgba::fromHex(0xF8FAFC, 0.88f);
 
-            p.sphereCavity = ColorRgba::fromHex(0xFFFFFF, p.transparent ? 0.025f : 0.92f);
-            p.sphereCaustic = ColorRgba::fromHex(0x2EE4FF, 0.85f);
-            p.sphereFresnelEdge = ColorRgba::fromHex(0xFFFFFF, 0.98f);
-            p.liquidTop = ColorRgba::fromHex(0x62FFF4, p.transparent ? 0.26f : 0.66f);
-            p.liquidMid = ColorRgba::fromHex(0x1EC2FA, p.transparent ? 0.34f : 0.74f);
-            p.liquidBottom = ColorRgba::fromHex(0x1466EA, p.transparent ? 0.44f : 0.82f);
-            p.liquidUrgentTop = ColorRgba::fromHex(0xFFB836, p.transparent ? 0.34f : 0.74f);
-            p.liquidUrgentBottom = ColorRgba::fromHex(0xE83254, p.transparent ? 0.46f : 0.84f);
-            p.liquidSurfaceBack = ColorRgba::fromHex(0xB4FFFF, p.transparent ? 0.26f : 0.52f);
-            p.meniscusHighlight = ColorRgba::fromHex(0xFFFFFF, 0.95f);
+            p.sphereCavity = ColorRgba::fromHex(0xFFFFFF, p.transparent ? 0.18f : 0.92f);
+            p.sphereCaustic = ColorRgba::fromHex(0x007AFF, 0.25f);
+            p.sphereFresnelEdge = ColorRgba::fromHex(0x000000, 0.08f);
+            p.liquidTop = ColorRgba::fromHex(0x007AFF, p.transparent ? 0.92f : 0.96f);
+            p.liquidMid = ColorRgba::fromHex(0xE8F1FC, p.transparent ? 0.45f : 0.78f);
+            p.liquidBottom = ColorRgba::fromHex(0xDFECFA, p.transparent ? 0.52f : 0.82f);
+            p.liquidUrgentTop = ColorRgba::fromHex(0xFF9500, p.transparent ? 0.92f : 0.96f);
+            p.liquidUrgentBottom = ColorRgba::fromHex(0xFDEBD8, p.transparent ? 0.52f : 0.84f);
+            p.liquidSurfaceBack = ColorRgba::fromHex(0x007AFF, 0.14f);
+            p.meniscusHighlight = ColorRgba::fromHex(0xFFFFFF, 0.80f);
 
-            p.digitCarveTop = ColorRgba::fromHex(0x0F2B44, p.transparent ? 0.44f : 0.94f);
-            p.digitCarveBottom = ColorRgba::fromHex(0x1A3D5C, p.transparent ? 0.28f : 0.94f);
-            p.digitInnerShadow = ColorRgba::fromHex(0x041322, p.transparent ? 0.54f : 0.58f);
-            p.digitInnerLip = ColorRgba::fromHex(0xF0FDFF, p.transparent ? 0.88f : 0.62f);
+            p.digitCarveTop = ColorRgba::fromHex(0x090D16, 1.0f);
+            p.digitCarveBottom = ColorRgba::fromHex(0x090D16, 1.0f);
+            p.digitInnerShadow = ColorRgba::fromHex(0x000000, 0.16f);
+            p.digitInnerLip = ColorRgba::fromHex(0xFFFFFF, 0.50f);
 
-            p.holdStart = ColorRgba::fromHex(0x08B886, 1.0f);
-            p.holdEnd = ColorRgba::fromHex(0x2CE8F5, 1.0f);
-            p.accentIcon = ColorRgba::fromHex(0x0B6CE0, 1.0f);
+            p.holdStart = ColorRgba::fromHex(0x007AFF, 1.0f);
+            p.holdEnd = ColorRgba::fromHex(0x32ADE6, 1.0f);
+            p.accentIcon = ColorRgba::fromHex(0x007AFF, 1.0f);
             p.warningAccent = ColorRgba::fromHex(0xB45309, 1.0f);
-            p.focusRing = ColorRgba::fromHex(0x0B68D6, 0.95f);
-            p.veilTint = ColorRgba::fromHex(0xD8F2FF, 0.14f);
+            p.focusRing = ColorRgba::fromHex(0x007AFF, 0.92f);
+            p.veilTint = ColorRgba::fromHex(0x000000, 0.06f);
         } else {
-            // Ultra-clear dark optical crystal (~94.5% transparent!)
-            p.slabWashTopLeft = ColorRgba::fromHex(0x1C3B62, p.transparent ? 0.075f : 0.96f);
-            p.slabWashMid = ColorRgba::fromHex(0x0A182D, p.transparent ? 0.055f : 0.96f);
-            p.slabWashBottomRight = ColorRgba::fromHex(0x060E1E, p.transparent ? 0.075f : 0.97f);
-            p.slabShadow = ColorRgba::fromHex(0x00030A, 0.58f);
-            p.litEdge = ColorRgba::fromHex(0xDCF9FF, 0.78f);
-            p.backBevel = ColorRgba::fromHex(0x5292E8, 0.48f);
+            // Airy native macOS .hudWindow frosted dark-smoke HUD (39% blurred desktop pass-through; 100% opaque when off)
+            p.slabWashTopLeft = ColorRgba::fromHex(0x0E1015, p.transparent ? 0.62f : 1.0f);
+            p.slabWashMid = ColorRgba::fromHex(0x0C0E13, p.transparent ? 0.61f : 1.0f);
+            p.slabWashBottomRight = ColorRgba::fromHex(0x0B0D12, p.transparent ? 0.62f : 1.0f);
+            p.slabShadow = ColorRgba::fromHex(0x000000, 0.42f);
+            p.litEdge = ColorRgba::fromHex(0xFFFFFF, 0.24f);
+            p.backBevel = ColorRgba::fromHex(0xFFFFFF, 0.10f);
 
-            p.hairlineBorder = ColorRgba::fromHex(0xB8E6FF, p.transparent ? 0.28f : 0.30f);
-            p.carvedShadow = ColorRgba::fromHex(0x000208, 0.64f);
-            p.carvedLip = ColorRgba::fromHex(0xBCEFFF, 0.48f);
+            p.hairlineBorder = ColorRgba::fromHex(0xFFFFFF, p.transparent ? 0.14f : 0.18f);
+            p.carvedShadow = ColorRgba::fromHex(0x000000, 0.36f);
+            p.carvedLip = ColorRgba::fromHex(0xFFFFFF, 0.16f);
 
-            p.modeIdleFill = ColorRgba::fromHex(0x0E1F38, p.transparent ? 0.08f : 0.88f);
-            p.modeSelectedFill = ColorRgba::fromHex(0x15345C, p.transparent ? 0.11f : 0.92f);
-            p.modeHoverFill = ColorRgba::fromHex(0x1D4476, p.transparent ? 0.16f : 0.94f);
-            p.innerSelectedRim = ColorRgba::fromHex(0x66EEFF, 0.64f);
+            // Airy dark-graphite card material (~30% combined pass-through, >= 5.5:1 secondary text over white)
+            p.modeIdleFill = ColorRgba::fromHex(0x191D26, p.transparent ? 0.22f : 0.92f);
+            p.modeSelectedFill = ColorRgba::fromHex(0x191D26, p.transparent ? 0.24f : 0.94f);
+            p.modeHoverFill = ColorRgba::fromHex(0x252A36, p.transparent ? 0.30f : 0.96f);
+            p.innerSelectedRim = ColorRgba::fromHex(0x0A84FF, 0.55f);
 
-            p.controlFill = ColorRgba::fromHex(0x112442, p.transparent ? 0.13f : 0.90f);
-            p.controlHoverFill = ColorRgba::fromHex(0x1E3E6A, p.transparent ? 0.22f : 0.94f);
+            p.controlFill = ColorRgba::fromHex(0x191D26, p.transparent ? 0.22f : 0.92f);
+            p.controlHoverFill = ColorRgba::fromHex(0x252A36, p.transparent ? 0.30f : 0.96f);
 
-            p.ctaGlassFill = ColorRgba::fromHex(0x1678F6, p.transparent ? 0.70f : 0.94f);
-            p.ctaGlassHoverFill = ColorRgba::fromHex(0x228CFF, p.transparent ? 0.78f : 0.98f);
-            p.ctaTextScrimStart = ColorRgba::fromHex(0x093A8E, p.transparent ? 0.90f : 0.96f);
-            p.ctaTextScrimEnd = ColorRgba::fromHex(0x06286E, p.transparent ? 0.92f : 1.00f);
+            p.ctaGlassFill = ColorRgba::fromHex(0x0942A0, p.transparent ? 0.96f : 0.96f);
+            p.ctaGlassHoverFill = ColorRgba::fromHex(0x0D4BAE, p.transparent ? 0.96f : 0.98f);
+            p.ctaTextScrimStart = ColorRgba::fromHex(0x093A8E, p.transparent ? 0.94f : 0.96f);
+            p.ctaTextScrimEnd = ColorRgba::fromHex(0x06286E, p.transparent ? 0.96f : 1.00f);
 
-            p.textPrimary = ColorRgba::fromHex(0xF4FBFF, 1.0f);
-            p.textSecondary = ColorRgba::fromHex(0xC8E2F4, 1.0f);
-            p.textMuted = ColorRgba::fromHex(0x8CAACC, 1.0f);
+            p.textPrimary = ColorRgba::fromHex(0xFAFCFF, 1.0f);
+            p.textSecondary = ColorRgba::fromHex(0xE2E8F0, 1.0f);
+            p.textMuted = ColorRgba::fromHex(0xA8B3C4, 1.0f);
             p.textOnAccent = ColorRgba::fromHex(0xFFFFFF, 1.0f);
-            p.textBackplate = ColorRgba::fromHex(0x050E1C, 0.86f);
+            p.textBackplate = ColorRgba::fromHex(0x0E1016, 0.88f);
 
-            p.sphereCavity = ColorRgba::fromHex(0x0D203B, p.transparent ? 0.025f : 0.92f);
-            p.sphereCaustic = ColorRgba::fromHex(0x42F0FF, 0.84f);
-            p.sphereFresnelEdge = ColorRgba::fromHex(0xD8FCFF, 0.92f);
-            p.liquidTop = ColorRgba::fromHex(0x5EFFF2, p.transparent ? 0.26f : 0.66f);
-            p.liquidMid = ColorRgba::fromHex(0x1EB2F8, p.transparent ? 0.35f : 0.74f);
-            p.liquidBottom = ColorRgba::fromHex(0x1458E4, p.transparent ? 0.46f : 0.82f);
-            p.liquidUrgentTop = ColorRgba::fromHex(0xFFB434, p.transparent ? 0.34f : 0.74f);
-            p.liquidUrgentBottom = ColorRgba::fromHex(0xF02A5C, p.transparent ? 0.46f : 0.84f);
-            p.liquidSurfaceBack = ColorRgba::fromHex(0x9CFFFF, p.transparent ? 0.24f : 0.50f);
-            p.meniscusHighlight = ColorRgba::fromHex(0xF0FFFF, 0.94f);
+            p.sphereCavity = ColorRgba::fromHex(0x0C0E14, p.transparent ? 0.20f : 0.92f);
+            p.sphereCaustic = ColorRgba::fromHex(0x0A84FF, 0.22f);
+            p.sphereFresnelEdge = ColorRgba::fromHex(0xFFFFFF, 0.12f);
+            p.liquidTop = ColorRgba::fromHex(0x0A84FF, p.transparent ? 0.94f : 0.96f);
+            p.liquidMid = ColorRgba::fromHex(0x141E2E, p.transparent ? 0.45f : 0.78f);
+            p.liquidBottom = ColorRgba::fromHex(0x111826, p.transparent ? 0.55f : 0.84f);
+            p.liquidUrgentTop = ColorRgba::fromHex(0xFF9F0A, p.transparent ? 0.94f : 0.96f);
+            p.liquidUrgentBottom = ColorRgba::fromHex(0x281814, p.transparent ? 0.55f : 0.84f);
+            p.liquidSurfaceBack = ColorRgba::fromHex(0x0A84FF, 0.14f);
+            p.meniscusHighlight = ColorRgba::fromHex(0xFFFFFF, 0.75f);
 
-            p.digitCarveTop = ColorRgba::fromHex(0xF4FCFF, p.transparent ? 0.46f : 0.95f);
-            p.digitCarveBottom = ColorRgba::fromHex(0xD2EEF9, p.transparent ? 0.28f : 0.95f);
-            p.digitInnerShadow = ColorRgba::fromHex(0x031020, p.transparent ? 0.48f : 0.56f);
-            p.digitInnerLip = ColorRgba::fromHex(0xFFFFFF, p.transparent ? 0.92f : 0.76f);
+            p.digitCarveTop = ColorRgba::fromHex(0xFAFCFF, 1.0f);
+            p.digitCarveBottom = ColorRgba::fromHex(0xFAFCFF, 1.0f);
+            p.digitInnerShadow = ColorRgba::fromHex(0x000000, 0.28f);
+            p.digitInnerLip = ColorRgba::fromHex(0xFFFFFF, 0.24f);
 
-            p.holdStart = ColorRgba::fromHex(0x2CE0A4, 1.0f);
-            p.holdEnd = ColorRgba::fromHex(0x74FFF4, 1.0f);
-            p.accentIcon = ColorRgba::fromHex(0x72FFF0, 1.0f);
+            p.holdStart = ColorRgba::fromHex(0x0A84FF, 1.0f);
+            p.holdEnd = ColorRgba::fromHex(0x38BDF8, 1.0f);
+            p.accentIcon = ColorRgba::fromHex(0x389BFF, 1.0f);
             p.warningAccent = ColorRgba::fromHex(0xFBBF24, 1.0f);
-            p.focusRing = ColorRgba::fromHex(0x6AFCE0, 0.96f);
-            p.veilTint = ColorRgba::fromHex(0x060D1A, 0.14f);
+            p.focusRing = ColorRgba::fromHex(0x389BFF, 0.92f);
+            p.veilTint = ColorRgba::fromHex(0x000000, 0.16f);
         }
 
         return p;

@@ -114,6 +114,8 @@ public:
     void paintGpuBackingZeroAlpha(HDC dc) const;
 
     void invalidateBackdropCapture(bool dropExisting = false);
+    void invalidateWindowBackdrop();
+    void clearPresentedFrame();
     void setBackdropFrameNotificationMessage(UINT msg) { backdropFrameMsg_ = msg; }
     void setBackdropCaptureActive(bool active);
     bool setExternalBackdropTexture(ID3D11Texture2D* tex, int originX, int originY, int texW, int texH);
@@ -123,7 +125,14 @@ public:
 
     [[nodiscard]] bool isUsingGdiFallback() const { return useGdiFallback_; }
     [[nodiscard]] bool isUsingHostBackdropBlur() const { return useWinRtComp_; }
+    [[nodiscard]] bool isUsingWinRtComp() const { return !useGdiFallback_ && useWinRtComp_; }
     [[nodiscard]] int gpuRecoveryCount() const { return gpuRecoveryCount_; }
+    [[nodiscard]] std::uint32_t gpuFrameCount() const { return gpuFrameCount_; }
+    [[nodiscard]] std::uint32_t gpuDeviceGeneration() const { return gpuDeviceGeneration_; }
+    [[nodiscard]] std::uint32_t lastPresentedGpuGeneration() const { return lastPresentedGpuGeneration_; }
+    [[nodiscard]] std::uint32_t backdropPixelDiscardCount() const { return backdropPixelDiscardCount_; }
+    [[nodiscard]] std::uint32_t presentedFrameClearCount() const { return presentedFrameClearCount_; }
+    [[nodiscard]] bool hasPresentedFrame() const { return hasPresentedFrame_; }
     [[nodiscard]] static bool isWin11HostBackdropSupported();
     [[nodiscard]] static bool isWin11AcrylicSupported();
 
@@ -152,8 +161,7 @@ private:
     void teardownGpuResources();
     void enterGdiFallback();
     bool ensureCountdownFormat(float safeChordWidthDip, float safeHeightDip, float targetFontSizeDip);
-    bool ensureCarvedCountdownBitmap(const std::wstring& text, float boxWidthDip, float boxHeightDip,
-                                     float fontSizeDip, bool isDark);
+    ID2D1BitmapBrush* ensureFrostedGrainBrush(bool isDark);
     bool renderGpuFrame(const GlassViewModel& vm, const GlassLayout& layout);
 
     void drawCrystalSlab(const GlassLayout& layout, const GlassPalette& p);
@@ -173,11 +181,10 @@ private:
                                const std::wstring& label, const GlassPalette& p);
     void drawGlassPill(const DipRect& baseRect, float radius, bool hovered, bool pressed, const GlassPalette& p);
     void drawRoundGlassButton(const DipRect& baseRect, bool hovered, bool pressed, const GlassPalette& p);
-    void drawCrystalWaterDrop(float cx, float cy, float radius, bool onDark, bool luminous);
     void drawLiquidSphereForeground(const GlassViewModel& vm, const GlassLayout& layout, const GlassPalette& p,
-                                    bool hasCarvedDigits, ID2D1Brush* textPrimaryB);
+                                    ID2D1Brush* textPrimaryB);
     void drawLiquidCrystalSphere(const GlassViewModel& vm, const GlassLayout& layout, const GlassPalette& p,
-                                 bool hasCarvedDigits, ID2D1Brush* textPrimaryB);
+                                 ID2D1Brush* textPrimaryB);
     void drawFocusOutline(const DipRect& r, float radius, const GlassPalette& p);
     void drawKeyboardIcon(float cx, float cy, float size, const ColorRgba& color);
     void drawMouseIcon(float cx, float cy, float size, const ColorRgba& color);
@@ -194,6 +201,20 @@ private:
     bool useWinRtComp_ = false;
     bool forceGdiAfterLoss_ = false;
     int gpuRecoveryCount_ = 0;
+    bool backdropApplied_ = false;
+    bool appliedGdiFallback_ = false;
+    bool appliedWinRtComp_ = false;
+    bool appliedDark_ = false;
+    bool appliedTransparency_ = true;
+    bool appliedHighContrast_ = false;
+    bool surfaceVisualHidden_ = false;
+    bool dcompContentAttached_ = false;
+    bool hasPresentedFrame_ = false;
+    std::uint32_t gpuFrameCount_ = 0;
+    std::uint32_t gpuDeviceGeneration_ = 0;
+    std::uint32_t lastPresentedGpuGeneration_ = 0;
+    std::uint32_t backdropPixelDiscardCount_ = 0;
+    std::uint32_t presentedFrameClearCount_ = 0;
 
     ComPtr<ID2D1Factory1> d2dFactory_;
     ComPtr<IDWriteFactory> dwriteFactory_;
@@ -217,15 +238,8 @@ private:
     HICON hIconLocked_ = nullptr;
     ComPtr<ID2D1Bitmap> iconReadyBmp_;
     ComPtr<ID2D1Bitmap> iconLockedBmp_;
-
-    ComPtr<ID2D1Bitmap1> carvedDigitBmp_;
-    std::wstring carvedDigitText_;
-    float carvedDigitBoxW_ = 0.0f;
-    float carvedDigitBoxH_ = 0.0f;
-    float carvedDigitFont_ = 0.0f;
-    float carvedDigitMargin_ = 18.0f;
-    bool carvedDigitDark_ = false;
-    int carvedDigitDpi_ = 0;
+    ComPtr<ID2D1BitmapBrush> frostedGrainBrushDark_;
+    ComPtr<ID2D1BitmapBrush> frostedGrainBrushLight_;
 
     ComPtr<ID3D11Device> d3dDevice_;
     ComPtr<ID3D11DeviceContext> d3dContext_;
@@ -259,6 +273,9 @@ private:
     int monitorOriginY_ = 0;
     int monitorW_ = 0;
     int monitorH_ = 0;
+    int monitorTexW_ = 0;
+    int monitorTexH_ = 0;
+    bool monitorBackdropHasMips_ = false;
     std::uint64_t uploadedBackdropSeq_ = 0;
     UINT backdropFrameMsg_ = 0;
 
@@ -292,28 +309,14 @@ private:
     ComPtr<ABI::Windows::UI::Composition::IContainerVisual> rootContainer_;
     ComPtr<ABI::Windows::UI::Composition::IContainerVisual> backdropGroup_;
     ComPtr<ABI::Windows::UI::Composition::ICompositionBrush> hostBackdropBase_;
-    static constexpr int kSlabRefractRings = 8;
-    static constexpr int kOrbRefractRings = 8;
-    ComPtr<ABI::Windows::UI::Composition::ISpriteVisual> slabBevelVis_[kSlabRefractRings];
-    ComPtr<ABI::Windows::UI::Composition::ICompositionRoundedRectangleGeometry> slabBevelGeom_[kSlabRefractRings];
     ComPtr<ABI::Windows::UI::Composition::ISpriteVisual> backdropVisual_;
     ComPtr<ABI::Windows::UI::Composition::ICompositionBrush> blurBackdropBrush_;
     ComPtr<ABI::Windows::UI::Composition::ICompositionRoundedRectangleGeometry> backdropGeom_;
-    ComPtr<ABI::Windows::UI::Composition::IContainerVisual> orbLensGroup_;
-    ComPtr<ABI::Windows::UI::Composition::ICompositionEllipseGeometry> orbOuterClipGeom_;
-    ComPtr<ABI::Windows::UI::Composition::ISpriteVisual> orbRingVis_[kOrbRefractRings];
-    ComPtr<ABI::Windows::UI::Composition::ICompositionEllipseGeometry> orbRingGeom_[kOrbRefractRings];
-    ComPtr<ABI::Windows::UI::Composition::IContainerVisual> orbLiquidGroup_;
-    ComPtr<ABI::Windows::UI::Composition::ICompositionEllipseGeometry> orbInnerClipGeom_;
-    ComPtr<ABI::Windows::UI::Composition::ISpriteVisual> orbLiquidVis_;
-    ComPtr<ABI::Windows::UI::Composition::ICompositionRectangleGeometry> orbLiquidClipRect_;
     int cachedOpticsW_ = 0;
     int cachedOpticsH_ = 0;
     int cachedOpticsDpi_ = 0;
     float cachedSlabCx_ = -1.0f;
     float cachedSlabCy_ = -1.0f;
-    float cachedOrbCx_ = -1.0f;
-    float cachedOrbCy_ = -1.0f;
     ComPtr<ABI::Windows::UI::Composition::ISpriteVisual> surfaceVisual_;
     ComPtr<ABI::Windows::UI::Composition::ICompositionSurfaceBrush> surfaceBrush_;
     ComPtr<ABI::Windows::UI::Composition::ICompositionSurface> swapChainSurface_;

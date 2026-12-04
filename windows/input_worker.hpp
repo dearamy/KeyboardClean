@@ -23,6 +23,7 @@ struct InputSnapshot {
     int seconds = 0;
     int hold = 0;
     std::uint32_t sessionId = 0;
+    HMONITOR sessionMonitor = nullptr;
     std::uint32_t ackedCancelToken = 0;
     bool startShortcutAvailable = true;
 
@@ -43,7 +44,7 @@ public:
     ~InputWorker() { shutdown(); }
     bool launch(HWND window, AppSettings initialSettings = {});
     void shutdown();
-    void start(LockTargets targets);
+    void start(LockTargets targets, HMONITOR preferredMonitor = nullptr);
     void setTargets(LockTargets targets);
     void startRecordingShortcut();
     void stopRecordingShortcut();
@@ -73,7 +74,7 @@ private:
         quitMessage
     };
     void run(HANDLE ready);
-    void begin(LockTargets targets);
+    void begin(LockTargets targets, HMONITOR preferredMonitor = nullptr);
     void end(bool drain = false);
     void tick();
     void publish(bool force = false);
@@ -118,6 +119,7 @@ private:
     LockTargets sessionTargets_ = LockTargets::both();
     Shortcut configuredShortcut_ = Shortcut::defaultLock();
     Shortcut sessionShortcut_ = Shortcut::defaultLock();
+    HMONITOR sessionMonitor_ = nullptr;
     Issue issue_ = Issue::none;
     int activeHotkeyId_ = 1;
     bool startRegistered_ = false;

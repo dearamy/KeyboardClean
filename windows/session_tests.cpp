@@ -1,11 +1,15 @@
 #include "autostart.hpp"
+#include "backdrop_capture_utils.hpp"
 #include "bluetooth_keyboards.hpp"
 #include "glass_theme.hpp"
 #include "liquid_glass_bytecode.hpp"
 #include "liquid_glass_shader.hpp"
 #include "session.hpp"
 #include "settings.hpp"
+#include "window_placement.hpp"
 #include <d3d11.h>
+#include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <iostream>
 #include <stdexcept>
@@ -490,10 +494,25 @@ void testLayoutAndContrast() {
                           Phase::locked, LockTargets::keyboardOnly(), AppPage::main, false, false, false) == HitTarget::primaryAction,
                "Locked End Cleaning hit-test failed");
 
-        // Locked Pointer-only View hides clickable unlock & close button
-        auto Lp = GlassLayout::compute(sz.width, sz.height, Phase::locked, LockTargets::pointerOnly(), AppPage::main, false, false);
+        for (const auto targets : {LockTargets::keyboardOnly(), LockTargets::both()}) {
+            const auto warning = GlassLayout::compute(sz.width, sz.height, Phase::locked, targets,
+                                                      AppPage::main, false, false, 0.0f, true);
+            expect(!warning.bluetoothNoticeTitleRect.empty() && !warning.bluetoothNoticeHintRect.empty()
+                   && warning.bluetoothNoticeTitleRect.inside(sz.width, sz.height)
+                   && warning.bluetoothNoticeHintRect.inside(sz.width, sz.height),
+                   "Bluetooth warning text does not fit inside the locked window");
+            expect(!warning.bluetoothNoticeTitleRect.overlaps(warning.dialAreaRect)
+                   && !warning.bluetoothNoticeHintRect.overlaps(warning.holdBarRect)
+                   && !warning.bluetoothNoticeHintRect.overlaps(warning.primaryActionRect),
+                   "Bluetooth warning overlaps a cleaning control");
+        }
+
+        // Locked Pointer-only View hides clickable unlock, close button, and Bluetooth keyboard notice
+        auto Lp = GlassLayout::compute(sz.width, sz.height, Phase::locked, LockTargets::pointerOnly(),
+                                       AppPage::main, false, false, 0.0f, true);
         expect(Lp.primaryActionRect.empty() && Lp.closeButtonRect.empty(),
                "Locked pointer-only must hide clickable unlock and close button");
+        expect(Lp.bluetoothNoticeTitleRect.empty(), "Pointer-only lock must not show a Bluetooth keyboard notice");
     }
 
     // Nominal Settings fits without scroll on 1080p@100%
@@ -548,6 +567,9 @@ void testLayoutAndContrast() {
             expect(contrastRatio(light.digitCarveTop, backing) >= 7.0
                    && contrastRatio(light.digitCarveBottom, backing) >= 7.0,
                    "Light carved digit contrast below 7.0:1");
+            expect(contrastRatio(light.digitCarveTop, s) >= 6.0
+                   && contrastRatio(light.digitCarveBottom, s) >= 6.0,
+                   "Light direct orb carved digit contrast below 6.0:1");
         }
 
         const ColorRgba darkLiquidStates[] = {
@@ -561,6 +583,9 @@ void testLayoutAndContrast() {
             expect(contrastRatio(dark.digitCarveTop, backing) >= 7.0
                    && contrastRatio(dark.digitCarveBottom, backing) >= 7.0,
                    "Dark carved digit contrast below 7.0:1");
+            expect(contrastRatio(dark.digitCarveTop, s) >= 6.0
+                   && contrastRatio(dark.digitCarveBottom, s) >= 6.0,
+                   "Dark direct orb carved digit contrast below 6.0:1");
         }
 
         const auto lightSummaryBg = compositeOver(light.textBackplate, compositeOver(light.modeSelectedFill, lightSlab));
@@ -569,7 +594,17 @@ void testLayoutAndContrast() {
         expect(contrastRatio(light.textSecondary, lightSummaryBg) >= 4.5, "Light summary secondary text contrast below 4.5:1");
         expect(contrastRatio(dark.textPrimary, darkSummaryBg) >= 6.0, "Dark summary primary text contrast below 6.0:1");
         expect(contrastRatio(dark.textSecondary, darkSummaryBg) >= 4.5, "Dark summary secondary text contrast below 4.5:1");
+        // Direct legibility on the frosted glass slab without relying on textBackplate
+        expect(contrastRatio(light.textPrimary, lightSlab) >= 7.0, "Light frosted slab direct primary text contrast below 7.0:1");
+        expect(contrastRatio(dark.textPrimary, darkSlab) >= 5.0, "Dark frosted slab direct primary text contrast below 5.0:1");
     }
+
+    constexpr float kMinFrostedPanelPassThrough = 0.22f;
+    constexpr float kMaxFrostedPanelPassThrough = 0.42f;
+    constexpr float kMinFrostedSummaryPassThrough = 0.12f;
+    constexpr float kMaxFrostedSummaryPassThrough = 0.32f;
+    constexpr float kMinFrostedSphereCavityPassThrough = 0.16f;
+    constexpr float kMaxFrostedSphereCavityPassThrough = 0.36f;
 
     const float lightPanelPassThrough = 1.0f - light.slabWashMid.a;
     const float darkPanelPassThrough = 1.0f - dark.slabWashMid.a;
@@ -577,9 +612,15 @@ void testLayoutAndContrast() {
     const float darkSummaryPassThrough = (1.0f - dark.slabWashMid.a) * (1.0f - dark.modeSelectedFill.a);
     const float lightSphereEmptyPassThrough = (1.0f - light.slabWashMid.a) * (1.0f - light.sphereCavity.a);
     const float darkSphereEmptyPassThrough = (1.0f - dark.slabWashMid.a) * (1.0f - dark.sphereCavity.a);
-    expect(lightPanelPassThrough >= 0.88f && darkPanelPassThrough >= 0.88f, "Panel wash too opaque (< 88% clear)");
-    expect(lightSummaryPassThrough >= 0.72f && darkSummaryPassThrough >= 0.72f, "Summary card too opaque");
-    expect(lightSphereEmptyPassThrough >= 0.84f && darkSphereEmptyPassThrough >= 0.84f, "Sphere cavity too opaque");
+    expect(lightPanelPassThrough >= kMinFrostedPanelPassThrough && lightPanelPassThrough <= kMaxFrostedPanelPassThrough
+           && darkPanelPassThrough >= kMinFrostedPanelPassThrough && darkPanelPassThrough <= kMaxFrostedPanelPassThrough,
+           "Frosted panel wash outside target translucent range (22%-42% pass-through)");
+    expect(lightSummaryPassThrough >= kMinFrostedSummaryPassThrough && lightSummaryPassThrough <= kMaxFrostedSummaryPassThrough
+           && darkSummaryPassThrough >= kMinFrostedSummaryPassThrough && darkSummaryPassThrough <= kMaxFrostedSummaryPassThrough,
+           "Frosted summary card outside target translucent range");
+    expect(lightSphereEmptyPassThrough >= kMinFrostedSphereCavityPassThrough && lightSphereEmptyPassThrough <= kMaxFrostedSphereCavityPassThrough
+           && darkSphereEmptyPassThrough >= kMinFrostedSphereCavityPassThrough && darkSphereEmptyPassThrough <= kMaxFrostedSphereCavityPassThrough,
+           "Frosted sphere cavity outside target translucent range");
 }
 
 void testRenderedShaderCtaContrast() {
@@ -751,6 +792,533 @@ void testRenderedShaderCtaContrast() {
     }
     cleanupBase();
 }
+
+void testRenderedShaderOrbAndFrostedBlur() {
+    // Verify via WARP D3D11:
+    // 1. Rendered HLSL countdown orb at 0:47 maintains >= 6.0:1 direct textPrimary contrast over both
+    //    pure white (Dark) and pure black (Light) after premultiplied compositing over the background.
+    // 2. High-frequency 2px/16px horizontal stripes smooth out without banding on BOTH full mipmap
+    //    and the production clean::downsampleBackdropForSingleMip 1-mip fallback.
+    ID3D11Device* dev = nullptr;
+    ID3D11DeviceContext* ctx = nullptr;
+    const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_0};
+    expect(SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                                       levels, 1, D3D11_SDK_VERSION, &dev, nullptr, &ctx)) && dev && ctx,
+           "WARP D3D11 device creation failed for orb/frosted test");
+
+    ID3D11VertexShader* vs = nullptr;
+    ID3D11PixelShader* ps = nullptr;
+    ID3D11SamplerState* samp = nullptr;
+    ID3D11BlendState* blend = nullptr;
+
+    const auto cleanupBase = [&]() {
+        if (blend) blend->Release();
+        if (samp) samp->Release();
+        if (ps) ps->Release();
+        if (vs) vs->Release();
+        if (ctx) ctx->Release();
+        if (dev) dev->Release();
+    };
+
+    try {
+        expect(SUCCEEDED(dev->CreateVertexShader(kLiquidGlassVSBytecode, sizeof(kLiquidGlassVSBytecode), nullptr, &vs))
+               && SUCCEEDED(dev->CreatePixelShader(kLiquidGlassPSBytecode, sizeof(kLiquidGlassPSBytecode), nullptr, &ps)),
+               "Precompiled HLSL shader creation failed");
+
+        D3D11_SAMPLER_DESC sd{};
+        sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+        sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+        sd.MaxLOD = D3D11_FLOAT32_MAX;
+        expect(SUCCEEDED(dev->CreateSamplerState(&sd, &samp)), "Sampler creation failed");
+
+        D3D11_BLEND_DESC bd{};
+        bd.RenderTarget[0].BlendEnable = FALSE;
+        bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+        expect(SUCCEEDED(dev->CreateBlendState(&bd, &blend)), "BlendState creation failed");
+
+        constexpr int kTestWidth = 680;
+        constexpr int kTestHeight = 588;
+
+        const auto renderWithSrv = [&](const LiquidGlassCB& data, ID3D11ShaderResourceView* srv,
+                                       std::vector<std::uint8_t>& outBgra) {
+            ID3D11Texture2D* rtTex = nullptr;
+            ID3D11RenderTargetView* rtv = nullptr;
+            ID3D11Texture2D* staging = nullptr;
+            ID3D11Buffer* cb = nullptr;
+            const auto cleanup = [&]() {
+                if (cb) cb->Release();
+                if (staging) staging->Release();
+                if (rtv) rtv->Release();
+                if (rtTex) rtTex->Release();
+            };
+            try {
+                D3D11_TEXTURE2D_DESC rtd{};
+                rtd.Width = static_cast<UINT>(kTestWidth);
+                rtd.Height = static_cast<UINT>(kTestHeight);
+                rtd.MipLevels = 1;
+                rtd.ArraySize = 1;
+                rtd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+                rtd.SampleDesc.Count = 1;
+                rtd.Usage = D3D11_USAGE_DEFAULT;
+                rtd.BindFlags = D3D11_BIND_RENDER_TARGET;
+                expect(SUCCEEDED(dev->CreateTexture2D(&rtd, nullptr, &rtTex))
+                       && SUCCEEDED(dev->CreateRenderTargetView(rtTex, nullptr, &rtv)), "RT creation failed");
+
+                D3D11_TEXTURE2D_DESC stdDesc = rtd;
+                stdDesc.Usage = D3D11_USAGE_STAGING;
+                stdDesc.BindFlags = 0;
+                stdDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                expect(SUCCEEDED(dev->CreateTexture2D(&stdDesc, nullptr, &staging)), "Staging creation failed");
+
+                D3D11_BUFFER_DESC cbd{};
+                cbd.ByteWidth = static_cast<UINT>((sizeof(LiquidGlassCB) + 15u) & ~15u);
+                cbd.Usage = D3D11_USAGE_IMMUTABLE;
+                cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+                D3D11_SUBRESOURCE_DATA cbInit{&data, 0, 0};
+                expect(SUCCEEDED(dev->CreateBuffer(&cbd, &cbInit, &cb)), "CB creation failed");
+
+                constexpr float kClearZero[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                ctx->ClearRenderTargetView(rtv, kClearZero);
+                ctx->OMSetRenderTargets(1, &rtv, nullptr);
+                ctx->OMSetBlendState(blend, kClearZero, 0xFFFFFFFFu);
+                D3D11_VIEWPORT vp{0, 0, static_cast<float>(kTestWidth), static_cast<float>(kTestHeight), 0, 1};
+                ctx->RSSetViewports(1, &vp);
+                ctx->IASetInputLayout(nullptr);
+                ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                ctx->VSSetShader(vs, nullptr, 0);
+                ctx->PSSetShader(ps, nullptr, 0);
+                ctx->PSSetConstantBuffers(0, 1, &cb);
+                ctx->PSSetSamplers(0, 1, &samp);
+                ctx->PSSetShaderResources(0, 1, &srv);
+                ctx->Draw(3, 0);
+                ctx->CopyResource(staging, rtTex);
+
+                D3D11_MAPPED_SUBRESOURCE map{};
+                expect(SUCCEEDED(ctx->Map(staging, 0, D3D11_MAP_READ, 0, &map)), "Map failed");
+                outBgra.resize(static_cast<std::size_t>(kTestWidth) * static_cast<std::size_t>(kTestHeight) * kBgraBytesPerPixel);
+                const auto* base = static_cast<const std::uint8_t*>(map.pData);
+                const std::size_t rowBytes = static_cast<std::size_t>(kTestWidth) * kBgraBytesPerPixel;
+                for (int y = 0; y < kTestHeight; ++y) {
+                    std::memcpy(&outBgra[static_cast<std::size_t>(y) * rowBytes],
+                                base + static_cast<std::size_t>(y) * map.RowPitch,
+                                rowBytes);
+                }
+                ctx->Unmap(staging, 0);
+            } catch (...) {
+                cleanup();
+                throw;
+            }
+            cleanup();
+        };
+
+        // 1. Countdown orb direct contrast in Dark (over pure white) & Light (over pure black),
+        //    covering both shader-sampled backdrop (hasBackdropTex = 1) and premultiplied WinRT
+        //    HostBackdropBrush pass-through (hasBackdropTex = 0).
+        constexpr float kSampleRemainingQ = 47.0f / 60.0f;
+        constexpr float kSampleUrgencyMix = 0.0f;
+        constexpr float kCountdownInsetX = 20.0f;
+        constexpr float kCountdownInsetY = 16.0f;
+        constexpr int kCountdownSampleStride = 2;
+        constexpr double kMinOrbCountdownContrast = 6.0;
+
+        const auto layoutLocked = GlassLayout::compute(static_cast<float>(kTestWidth), static_cast<float>(kTestHeight),
+                                                       Phase::locked, LockTargets::both(), AppPage::main, false, true);
+        for (bool isDark : {true, false}) {
+            const std::uint32_t bgPixel = isDark ? 0xFFFFFFFFu : 0xFF000000u;
+            const float bgVal = isDark ? 1.0f : 0.0f;
+            ID3D11Texture2D* bgTex = nullptr;
+            ID3D11ShaderResourceView* bgSrv = nullptr;
+            D3D11_TEXTURE2D_DESC td{};
+            td.Width = 1;
+            td.Height = 1;
+            td.MipLevels = 1;
+            td.ArraySize = 1;
+            td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            td.SampleDesc.Count = 1;
+            td.Usage = D3D11_USAGE_IMMUTABLE;
+            td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            D3D11_SUBRESOURCE_DATA init{&bgPixel, static_cast<UINT>(kBgraBytesPerPixel), 0};
+            expect(SUCCEEDED(dev->CreateTexture2D(&td, &init, &bgTex))
+                   && SUCCEEDED(dev->CreateShaderResourceView(bgTex, nullptr, &bgSrv)), "Solid bg creation failed");
+
+            const auto pal = GlassPalette::make(isDark, true, false);
+            const int x0 = static_cast<int>(std::ceil(layoutLocked.countdownTextRect.left + kCountdownInsetX));
+            const int x1 = static_cast<int>(std::floor(layoutLocked.countdownTextRect.right - kCountdownInsetX));
+            const int y0 = static_cast<int>(std::ceil(layoutLocked.countdownTextRect.top + kCountdownInsetY));
+            const int y1 = static_cast<int>(std::floor(layoutLocked.countdownTextRect.bottom - kCountdownInsetY));
+
+            try {
+                for (bool hasBackdropTex : {true, false}) {
+                    LiquidGlassCB cb{};
+                    cb.windowMetrics[0] = static_cast<float>(kTestWidth);
+                    cb.windowMetrics[1] = static_cast<float>(kTestHeight);
+                    cb.windowMetrics[2] = 1.0f;
+                    cb.windowMetrics[3] = 1.0f;
+                    cb.backdropUV[2] = 1.0f;
+                    cb.backdropUV[3] = 1.0f;
+                    cb.slabRect[0] = layoutLocked.slabRect.left;
+                    cb.slabRect[1] = layoutLocked.slabRect.top;
+                    cb.slabRect[2] = layoutLocked.slabRect.right;
+                    cb.slabRect[3] = layoutLocked.slabRect.bottom;
+                    cb.slabParams[0] = layoutLocked.slabRadius;
+                    cb.slabParams[1] = layoutLocked.slabThickness;
+                    cb.slabParams[2] = isDark ? 1.0f : 0.0f;
+                    cb.slabParams[3] = hasBackdropTex ? 1.0f : 0.0f;
+                    cb.orbGeom[0] = layoutLocked.dialCenterX;
+                    cb.orbGeom[1] = layoutLocked.dialCenterY;
+                    cb.orbGeom[2] = layoutLocked.dialOuterRadius;
+                    cb.orbGeom[3] = layoutLocked.dialInnerRadius;
+                    cb.orbState[0] = 0.0f; // locked (isPreparing = 0)
+                    cb.orbState[1] = kSampleRemainingQ;
+                    cb.orbState[2] = kSampleUrgencyMix;
+                    cb.orbState[3] = 0.0f; // holdFrac = 0
+
+                    std::vector<std::uint8_t> frame;
+                    renderWithSrv(cb, hasBackdropTex ? bgSrv : nullptr, frame);
+
+                    double minRatio = 999.0;
+                    for (int y = y0; y <= y1; y += kCountdownSampleStride) {
+                        for (int x = x0; x <= x1; x += kCountdownSampleStride) {
+                            const std::uint8_t* px =
+                                &frame[(static_cast<std::size_t>(y) * static_cast<std::size_t>(kTestWidth)
+                                        + static_cast<std::size_t>(x)) * kBgraBytesPerPixel];
+                            const float a = static_cast<float>(px[3]) / 255.0f;
+                            const float invA = 1.0f - a;
+                            const ColorRgba rendered{
+                                std::clamp(static_cast<float>(px[2]) / 255.0f + invA * bgVal, 0.0f, 1.0f),
+                                std::clamp(static_cast<float>(px[1]) / 255.0f + invA * bgVal, 0.0f, 1.0f),
+                                std::clamp(static_cast<float>(px[0]) / 255.0f + invA * bgVal, 0.0f, 1.0f),
+                                1.0f
+                            };
+                            minRatio = std::min(minRatio, contrastRatio(pal.textPrimary, rendered));
+                        }
+                    }
+                    expect(minRatio >= kMinOrbCountdownContrast,
+                           isDark ? "Rendered Dark orb countdown contrast over white fell below 6.0:1"
+                                  : "Rendered Light orb countdown contrast over black fell below 6.0:1");
+                }
+            } catch (...) {
+                bgSrv->Release();
+                bgTex->Release();
+                throw;
+            }
+            bgSrv->Release();
+            bgTex->Release();
+        }
+
+        // 2. Patterned 2px black stripes every 16px: verify smooth frosted blur on BOTH mipmapped and 1-mip fallback
+        constexpr int kStripePeriodPx = 16;
+        constexpr int kStripeBlackRowsPx = 2;
+        constexpr int kBandStartY = 160;
+        constexpr int kBandEndY = 400;
+        constexpr int kBandStartX = 140;
+        constexpr int kBandEndX = 540;
+        constexpr std::size_t kBandHalfPeriod = 8;
+        constexpr double kMaxAllowedRipple = 2.0;
+
+        std::vector<std::uint8_t> striped(
+            static_cast<std::size_t>(kTestWidth) * static_cast<std::size_t>(kTestHeight) * kBgraBytesPerPixel,
+            kOpaqueAlphaByte);
+        for (int y = 0; y < kTestHeight; ++y) {
+            const bool blackRow = (y % kStripePeriodPx) < kStripeBlackRowsPx;
+            const std::uint8_t tone = blackRow ? 0u : kOpaqueAlphaByte;
+            for (int x = 0; x < kTestWidth; ++x) {
+                const std::size_t i =
+                    (static_cast<std::size_t>(y) * static_cast<std::size_t>(kTestWidth) + static_cast<std::size_t>(x))
+                    * kBgraBytesPerPixel;
+                striped[i + 0] = tone;
+                striped[i + 1] = tone;
+                striped[i + 2] = tone;
+                striped[i + 3] = kOpaqueAlphaByte;
+            }
+        }
+
+        const auto layoutReady = GlassLayout::compute(static_cast<float>(kTestWidth), static_cast<float>(kTestHeight),
+                                                      Phase::ready, LockTargets::both(), AppPage::main, false, true);
+        LiquidGlassCB slabCb{};
+        slabCb.windowMetrics[0] = static_cast<float>(kTestWidth);
+        slabCb.windowMetrics[1] = static_cast<float>(kTestHeight);
+        slabCb.windowMetrics[2] = 1.0f;
+        slabCb.backdropUV[2] = 1.0f;
+        slabCb.backdropUV[3] = 1.0f;
+        slabCb.slabRect[0] = layoutReady.slabRect.left;
+        slabCb.slabRect[1] = layoutReady.slabRect.top;
+        slabCb.slabRect[2] = layoutReady.slabRect.right;
+        slabCb.slabRect[3] = layoutReady.slabRect.bottom;
+        slabCb.slabParams[0] = layoutReady.slabRadius;
+        slabCb.slabParams[1] = layoutReady.slabThickness;
+        slabCb.slabParams[2] = 1.0f; // Dark mode
+        slabCb.slabParams[3] = 1.0f;
+
+        const auto checkBanding = [&](ID3D11ShaderResourceView* srv, const char* errMsg) {
+            std::vector<std::uint8_t> frame;
+            renderWithSrv(slabCb, srv, frame);
+            std::vector<double> rowG;
+            rowG.reserve(static_cast<std::size_t>(kBandEndY - kBandStartY));
+            for (int y = kBandStartY; y < kBandEndY; ++y) {
+                double sumG = 0.0;
+                int count = 0;
+                for (int x = kBandStartX; x < kBandEndX; ++x) {
+                    const std::size_t idx =
+                        (static_cast<std::size_t>(y) * static_cast<std::size_t>(kTestWidth) + static_cast<std::size_t>(x))
+                        * kBgraBytesPerPixel + 1u;
+                    sumG += frame[idx];
+                    ++count;
+                }
+                rowG.push_back(sumG / static_cast<double>(count));
+            }
+            // Measure high-frequency 16px stripe ripple independent of the smooth slab vertical gradient
+            double maxRipple = 0.0;
+            for (std::size_t i = kBandHalfPeriod; i + kBandHalfPeriod < rowG.size(); ++i) {
+                const double baseline = 0.5 * (rowG[i - kBandHalfPeriod] + rowG[i + kBandHalfPeriod]);
+                maxRipple = std::max(maxRipple, std::fabs(rowG[i] - baseline));
+            }
+            expect(maxRipple < kMaxAllowedRipple, errMsg);
+        };
+
+        // 2a. Mipmapped texture path
+        {
+            ID3D11Texture2D* tex = nullptr;
+            ID3D11ShaderResourceView* srv = nullptr;
+            D3D11_TEXTURE2D_DESC td{};
+            td.Width = static_cast<UINT>(kTestWidth);
+            td.Height = static_cast<UINT>(kTestHeight);
+            td.MipLevels = 0;
+            td.ArraySize = 1;
+            td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            td.SampleDesc.Count = 1;
+            td.Usage = D3D11_USAGE_DEFAULT;
+            td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+            td.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
+            expect(SUCCEEDED(dev->CreateTexture2D(&td, nullptr, &tex))
+                   && SUCCEEDED(dev->CreateShaderResourceView(tex, nullptr, &srv)), "Mipmap test tex failed");
+            ctx->UpdateSubresource(tex, 0, nullptr, striped.data(),
+                                   static_cast<UINT>(static_cast<std::size_t>(kTestWidth) * kBgraBytesPerPixel), 0);
+            ctx->GenerateMips(srv);
+            try {
+                checkBanding(srv, "Mipmapped frosted shader exhibited horizontal stripe banding");
+            } catch (...) {
+                srv->Release();
+                tex->Release();
+                throw;
+            }
+            srv->Release();
+            tex->Release();
+        }
+
+        // 2b. 1-mip fallback downsampled texture path using production clean::downsampleBackdropForSingleMip
+        {
+            int dW = 0;
+            int dH = 0;
+            std::vector<std::uint8_t> smooth;
+            clean::downsampleBackdropForSingleMip(striped.data(), kTestWidth, kTestHeight, dW, dH, smooth);
+            expect(dW > 0 && dH > 0
+                   && smooth.size() == static_cast<std::size_t>(dW) * static_cast<std::size_t>(dH) * kBgraBytesPerPixel,
+                   "Production downsampleBackdropForSingleMip returned invalid dimensions");
+
+            ID3D11Texture2D* tex = nullptr;
+            ID3D11ShaderResourceView* srv = nullptr;
+            D3D11_TEXTURE2D_DESC td{};
+            td.Width = static_cast<UINT>(dW);
+            td.Height = static_cast<UINT>(dH);
+            td.MipLevels = 1;
+            td.ArraySize = 1;
+            td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            td.SampleDesc.Count = 1;
+            td.Usage = D3D11_USAGE_IMMUTABLE;
+            td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            D3D11_SUBRESOURCE_DATA init{
+                smooth.data(),
+                static_cast<UINT>(static_cast<std::size_t>(dW) * kBgraBytesPerPixel),
+                0
+            };
+            expect(SUCCEEDED(dev->CreateTexture2D(&td, &init, &tex))
+                   && SUCCEEDED(dev->CreateShaderResourceView(tex, nullptr, &srv)), "Fallback test tex failed");
+            try {
+                checkBanding(srv, "Single-mip fallback frosted shader exhibited horizontal stripe banding");
+            } catch (...) {
+                srv->Release();
+                tex->Release();
+                throw;
+            }
+            srv->Release();
+            tex->Release();
+        }
+    } catch (...) {
+        cleanupBase();
+        throw;
+    }
+    cleanupBase();
+}
+
+void testWindowPlacementAndVirtualDesktopHelpers() {
+    // 1. Mixed-DPI multi-monitor transitions:
+    //    Monitor 1 (1920x1040 @ 96 DPI) -> Monitor 2 (2560x1400 @ 144 DPI)
+    //    -> Monitor 3 (1366x720 @ 192 DPI) -> back to Monitor 1 (1920x1040 @ 96 DPI)
+    struct MonitorSpec {
+        RECT work;
+        int dpi;
+    };
+    const MonitorSpec monitors[] = {
+        {RECT{0, 0, 1920, 1040}, 96},
+        {RECT{1920, 0, 4480, 1400}, 144},
+        {RECT{4480, 0, 5846, 720}, 192},
+        {RECT{0, 0, 1920, 1040}, 96},
+        {RECT{-1366, 0, 0, 720}, 144}
+    };
+
+    const auto rectInside = [](const RECT& inner, const RECT& outer) {
+        return inner.left >= outer.left
+            && inner.top >= outer.top
+            && inner.right <= outer.right
+            && inner.bottom <= outer.bottom
+            && inner.right > inner.left
+            && inner.bottom > inner.top;
+    };
+
+    expect(!shouldRecomputeForPostMoveDpi(96, 96), "Identical DPI must not trigger post-move recompute");
+    expect(!shouldRecomputeForPostMoveDpi(144, 0), "Zero post-move DPI must not trigger recompute");
+    expect(!shouldRecomputeForPostMoveDpi(144, -96), "Negative post-move DPI must not trigger recompute");
+    expect(shouldRecomputeForPostMoveDpi(96, 144), "96->144 DPI change must trigger recompute");
+    expect(shouldRecomputeForPostMoveDpi(144, 192), "144->192 DPI change must trigger recompute");
+    expect(shouldRecomputeForPostMoveDpi(192, 96), "192->96 DPI change must trigger recompute");
+
+    int currentDpi = monitors[0].dpi;
+    for (std::size_t i = 0; i < std::size(monitors); ++i) {
+        const auto& mon = monitors[i];
+        const int workW = static_cast<int>(mon.work.right - mon.work.left);
+        const int workH = static_cast<int>(mon.work.bottom - mon.work.top);
+
+        // Simulate initial move using previous monitor's DPI, then post-move DPI sync
+        if (i > 0) {
+            const RECT initialMove = computeMonitorTargetRect(mon.work, currentDpi, nullptr, true);
+            expect(rectInside(initialMove, mon.work), "Pre-DPI-sync placement must stay strictly inside rcWork");
+            expect(shouldRecomputeForPostMoveDpi(currentDpi, mon.dpi) == (currentDpi != mon.dpi),
+                   "Post-move DPI recompute predicate mismatch");
+        }
+        currentDpi = mon.dpi;
+
+        const RECT centered = computeMonitorTargetRect(mon.work, mon.dpi, nullptr, true);
+        expect(rectInside(centered, mon.work), "Centered monitor placement escaped rcWork");
+
+        const DipSize expectedDip = GlassLayout::windowSizeForWorkArea(mon.work, mon.dpi);
+        const int expectedW = std::min(workW, std::max(kMinimumWindowExtentPx, dipToPx(expectedDip.width, mon.dpi)));
+        const int expectedH = std::min(workH, std::max(kMinimumWindowExtentPx, dipToPx(expectedDip.height, mon.dpi)));
+        expect((centered.right - centered.left) == expectedW && (centered.bottom - centered.top) == expectedH,
+               "Centered monitor placement width/height mismatch for target DPI");
+        expect(centered.left == mon.work.left + (workW - expectedW) / 2
+               && centered.top == mon.work.top + (workH - expectedH) / 2,
+               "Centered monitor placement is not centered inside rcWork");
+
+        // Clamping checks: far top-left, far bottom-right, and valid interior suggestion
+        const RECT farTopLeft{mon.work.left - 500, mon.work.top - 400, mon.work.left - 100, mon.work.top - 100};
+        const RECT clampedTL = computeMonitorTargetRect(mon.work, mon.dpi, &farTopLeft, false);
+        expect(rectInside(clampedTL, mon.work)
+               && clampedTL.left == mon.work.left && clampedTL.top == mon.work.top
+               && (clampedTL.right - clampedTL.left) == expectedW
+               && (clampedTL.bottom - clampedTL.top) == expectedH,
+               "Top-left out-of-bounds suggestion failed to clamp cleanly");
+
+        const RECT farBottomRight{mon.work.right + 500, mon.work.bottom + 400, mon.work.right + 900, mon.work.bottom + 800};
+        const RECT clampedBR = computeMonitorTargetRect(mon.work, mon.dpi, &farBottomRight, false);
+        expect(rectInside(clampedBR, mon.work)
+               && clampedBR.right == mon.work.right && clampedBR.bottom == mon.work.bottom
+               && (clampedBR.right - clampedBR.left) == expectedW
+               && (clampedBR.bottom - clampedBR.top) == expectedH,
+               "Bottom-right out-of-bounds suggestion failed to clamp cleanly");
+
+        const int interiorX = mon.work.left + std::max(0, (workW - expectedW) / 3);
+        const int interiorY = mon.work.top + std::max(0, (workH - expectedH) / 3);
+        const RECT inBounds{interiorX, interiorY, interiorX + expectedW, interiorY + expectedH};
+        const RECT kept = computeMonitorTargetRect(mon.work, mon.dpi, &inBounds, false);
+        expect(rectInside(kept, mon.work) && kept.left == interiorX && kept.top == interiorY
+               && (kept.right - kept.left) == expectedW && (kept.bottom - kept.top) == expectedH,
+               "In-bounds suggested origin was not preserved");
+    }
+
+    // 2. parseGuidString / guidsEqual / isNullGuid
+    constexpr GUID kExpectedGuid{
+        0x12345678UL,
+        0x9ABC,
+        0xDEF0,
+        {0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0}
+    };
+    GUID parsedBracedLower{};
+    GUID parsedBareLower{};
+    GUID parsedBracedUpper{};
+    GUID parsedBareMixed{};
+    expect(parseGuidString(L"{12345678-9abc-def0-1234-56789abcdef0}", parsedBracedLower),
+           "Braced lowercase GUID failed to parse");
+    expect(parseGuidString(L"12345678-9abc-def0-1234-56789abcdef0", parsedBareLower),
+           "Bare 36-char lowercase GUID failed to parse");
+    expect(parseGuidString(L"{12345678-9ABC-DEF0-1234-56789ABCDEF0}", parsedBracedUpper),
+           "Braced uppercase GUID failed to parse");
+    expect(parseGuidString(L"12345678-9aBc-DeF0-1234-56789aBcDeF0", parsedBareMixed),
+           "Bare mixed-case GUID failed to parse");
+    expect(guidsEqual(parsedBracedLower, kExpectedGuid)
+           && guidsEqual(parsedBareLower, kExpectedGuid)
+           && guidsEqual(parsedBracedUpper, kExpectedGuid)
+           && guidsEqual(parsedBareMixed, kExpectedGuid),
+           "Parsed GUID fields did not match expected binary layout");
+    expect(!isNullGuid(kExpectedGuid), "Non-zero GUID must not be null");
+
+    GUID parsedZero = kExpectedGuid;
+    expect(parseGuidString(L"{00000000-0000-0000-0000-000000000000}", parsedZero) && isNullGuid(parsedZero),
+           "Zero GUID must parse and report isNullGuid == true");
+    expect(!guidsEqual(parsedZero, kExpectedGuid), "Zero GUID must not equal non-zero GUID");
+
+    const wchar_t* invalidGuids[] = {
+        L"",
+        L"{}",
+        L"12345678-9abc-def0-1234-56789abcdef",      // too short (35)
+        L"12345678-9abc-def0-1234-56789abcdef00",    // too long (37)
+        L"{12345678-9abc-def0-1234-56789abcdef0",    // missing closing brace
+        L"12345678-9abc-def0-1234-56789abcdef0}",    // missing opening brace
+        L"[12345678-9abc-def0-1234-56789abcdef0]",   // wrong delimiters
+        L"12345678_9abc-def0-1234-56789abcdef0",     // bad dash 0
+        L"12345678-9abc_def0-1234-56789abcdef0",     // bad dash 1
+        L"12345678-9abc-def0_1234-56789abcdef0",     // bad dash 2
+        L"12345678-9abc-def0-1234_56789abcdef0",     // bad dash 3
+        L"1234567g-9abc-def0-1234-56789abcdef0",     // non-hex in Data1
+        L"12345678-9abG-def0-1234-56789abcdef0",     // non-hex in Data2
+        L"12345678-9abc-def/-1234-56789abcdef0",     // non-hex in Data3
+        L"12345678-9abc-def0-12Z4-56789abcdef0",     // non-hex in Data4 high
+        L"12345678-9abc-def0-1234-56789abcdefZ"      // non-hex in Data4 low
+    };
+    for (const wchar_t* bad : invalidGuids) {
+        GUID sentinel = kExpectedGuid;
+        expect(!parseGuidString(bad, sentinel), "Invalid GUID string unexpectedly parsed");
+        expect(guidsEqual(sentinel, kExpectedGuid), "Failed parseGuidString mutated caller output GUID");
+    }
+
+    // 3. needsDesktopBackdropRetire
+    constexpr GUID kDesktop1 = kExpectedGuid;
+    constexpr GUID kDesktop2{
+        0x87654321UL,
+        0x4321,
+        0x0FED,
+        {0xFE, 0xDC, 0xBA, 0x98, 0x76, 0x54, 0x32, 0x10}
+    };
+    constexpr GUID kNullGuid{};
+
+    expect(!needsDesktopBackdropRetire(true, true, false, true, kDesktop1, kDesktop1),
+           "Steady same-desktop uncloaked visible presentation must not retire backdrop");
+    expect(!needsDesktopBackdropRetire(false, false, false, true, kDesktop1, kDesktop1),
+           "Hidden window re-shown on same desktop must not retire backdrop");
+    expect(!needsDesktopBackdropRetire(true, true, false, true, kNullGuid, kDesktop1),
+           "Null previous desktop GUID must not spuriously retire steady visible presentation");
+    expect(!needsDesktopBackdropRetire(true, true, false, true, kDesktop1, kNullGuid),
+           "Null active desktop GUID must not spuriously retire steady visible presentation");
+
+    expect(needsDesktopBackdropRetire(false, false, false, true, kDesktop1, kDesktop2),
+           "Same-monitor virtual-desktop GUID change while hidden must retire backdrop");
+    expect(needsDesktopBackdropRetire(true, true, false, true, kDesktop1, kDesktop2),
+           "Same-monitor virtual-desktop GUID change while visible must retire backdrop");
+    expect(needsDesktopBackdropRetire(true, false, false, false, kDesktop1, kDesktop1),
+           "Visible off-desktop window must retire backdrop");
+    expect(needsDesktopBackdropRetire(true, true, true, false, kDesktop1, kDesktop1),
+           "Visible cloaked window must retire backdrop");
+}
 }
 
 int main() {
@@ -762,7 +1330,9 @@ int main() {
         testAutoStart();
         testLayoutAndContrast();
         testRenderedShaderCtaContrast();
-        std::cout << "All KeyboardClean unit checks passed (session, settings, close-gate, autostart, layout, contrast, rendered-shader)\n";
+        testRenderedShaderOrbAndFrostedBlur();
+        testWindowPlacementAndVirtualDesktopHelpers();
+        std::cout << "All KeyboardClean unit checks passed (session, settings, close-gate, autostart, layout, contrast, rendered-shader, frosted-orb, placement)\n";
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';
         return 1;

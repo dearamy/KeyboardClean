@@ -40,6 +40,13 @@ enum TestStateQuery : WPARAM {
     queryLastShortcutStatus = 12,
     queryRendererInitialized = 13,
     queryLayoutRecomputeCount = 14,
-    queryVeilSetWindowPosCount = 15
+    queryVeilSetWindowPosCount = 15,
+    queryUsingWinRtComp = 16,
+    queryGpuFrameCount = 17,
+    queryGpuDeviceGeneration = 18,
+    queryLastPresentedGpuGeneration = 19,
+    queryBackdropPixelDiscardCount = 20,
+    queryPresentedFrameClearCount = 21,
+    queryHasPresentedFrame = 22
 };
 }

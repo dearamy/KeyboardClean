@@ -7,7 +7,9 @@
 #include "input_worker.hpp"
 #include "resource.h"
 #include "settings.hpp"
+#include "window_placement.hpp"
 #include <commctrl.h>
+#include <dwmapi.h>
 #include <objbase.h>
 #include <roapi.h>
 #include <shellapi.h>
@@ -16,7 +18,10 @@
 #include <wtsapi32.h>
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <cwchar>
+#include <deque>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -28,12 +33,16 @@
 namespace clean {
 namespace {
 constexpr UINT bluetoothNoticeMessage = WM_APP + 6;
+constexpr UINT trayCommandMessage = WM_APP + 7;
 constexpr UINT backdropFrameMessage = WM_APP + 12;
 constexpr UINT trayId = 1;
 constexpr UINT_PTR animTimerId = 1;
 constexpr UINT_PTR bluetoothNoticeTimerId = 2;
 constexpr wchar_t appName[] = L"KeyboardClean";
 constexpr wchar_t instanceName[] = L"Local\\KeyboardClean.Instance";
+constexpr wchar_t virtualDesktopsRegPath[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\VirtualDesktops";
+constexpr wchar_t currentVirtualDesktopRegValue[] = L"CurrentVirtualDesktop";
+constexpr std::size_t kWindowClassNameBufferLen = 64;
 
 struct LaunchOptions {
     bool background = false;
@@ -43,6 +52,7 @@ struct LaunchOptions {
     bool testSimulateDeviceLoss = false;
     bool testSimulateDeviceLossGdi = false;
     std::wstring settingsKey;
+    std::optional<GUID> testOverrideDesktopId;
 };
 
 LaunchOptions parseOptions(const wchar_t* cmdLine) {
@@ -63,6 +73,11 @@ LaunchOptions parseOptions(const wchar_t* cmdLine) {
             opts.testSimulateDeviceLossGdi = true;
         } else if (arg == L"--settings-key" && i + 1 < argc) {
             opts.settingsKey = argv[++i];
+        } else if (arg == L"--test-override-desktop-id" && i + 1 < argc) {
+            GUID parsed{};
+            if (parseGuidString(argv[++i], parsed)) {
+                opts.testOverrideDesktopId = parsed;
+            }
         }
     }
     LocalFree(argv);
@@ -212,6 +227,25 @@ bool isSettingsScrollNode(UiaNodeId id) {
     }
 }
 
+bool isDesktopShellWindow(HWND hwnd) {
+    if (!hwnd) return true;
+    wchar_t cls[kWindowClassNameBufferLen]{};
+    if (!GetClassNameW(hwnd, cls, static_cast<int>(std::size(cls)))) return false;
+    const std::wstring_view name(cls);
+    return name == L"Progman"
+        || name == L"WorkerW"
+        || name == L"Shell_TrayWnd"
+        || name == L"Shell_SecondaryTrayWnd"
+        || name == L"NotifyIconOverflowWindow";
+}
+
+void hideWindowNoActivate(HWND hwnd, bool dropTopMost) {
+    if (!hwnd) return;
+    const UINT flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_HIDEWINDOW
+        | (dropTopMost ? 0u : SWP_NOZORDER);
+    SetWindowPos(hwnd, dropTopMost ? HWND_NOTOPMOST : nullptr, 0, 0, 0, 0, flags);
+}
+
 class App final : public UiaHostCallback {
 public:
     App(HINSTANCE instance, LaunchOptions opts)
@@ -252,6 +286,8 @@ private:
     void destroyIcons();
     void createProxyControls();
     void createVeilWindow();
+    void recreateVeilWindow();
+    bool ensureVeilOnCurrentDesktop();
     void refreshSystemAppearance();
     void refreshAutoStart(bool allowInteractiveSync);
     void recomputeLayout();
@@ -260,6 +296,17 @@ private:
     void syncVeil();
     void syncAnimationTimer();
     void scheduleBluetoothNotice();
+    enum class MonitorFollow {
+        none,
+        ifInactive,
+        always,
+    };
+
+    struct TrayCommandPayload {
+        UINT command = 0;
+        HMONITOR monitor = nullptr;
+    };
+
     enum class RendererState {
         uninitialized,
         initializing,
@@ -271,13 +318,23 @@ private:
     IVirtualDesktopManager* ensureVirtualDesktopManager() const;
     void releaseVirtualDesktopManager() const;
 
-
+    HMONITOR preferredActiveMonitor(bool preferForeground) const;
     void clampWindowToMonitor(HMONITOR monitor, const RECT* suggestedPx, bool center);
-    bool isWindowOnCurrentVirtualDesktop() const;
-    bool isHudVisible() const;
-    void positionOnCursorMonitor(bool forceCenter);
-    void show(bool activate);
-    void openFromTray();
+    bool readRegistryVirtualDesktopId(GUID& out) const;
+    bool isHwndCloaked(HWND hwnd) const;
+    bool isHwndOnCurrentVirtualDesktop(HWND hwnd) const;
+    bool queryHwndVirtualDesktopId(HWND hwnd, GUID& out) const;
+    bool moveHwndToVirtualDesktopId(HWND hwnd, const GUID& desktopId) const;
+    bool probeCurrentVirtualDesktopId(GUID& out) const;
+    bool resolveCurrentVirtualDesktopId(GUID& out, bool allowRegistry,
+                                        VirtualDesktopMoveSource* outSource = nullptr) const;
+    bool migrateHwndToCurrentVirtualDesktop(HWND hwnd, GUID* outMovedDesktopId = nullptr,
+                                            VirtualDesktopMoveSource* outSource = nullptr) const;
+    bool isHwndVisibleOnActiveDesktop(HWND hwnd) const;
+    bool isHudVisibleForPhase() const;
+    void show(bool activate, MonitorFollow follow = MonitorFollow::none, HMONITOR preferredMonitor = nullptr);
+    void openFromTray(HMONITOR preferredMonitor);
+    bool handleCommand(UINT command, HMONITOR preferredMonitor);
     void hideToTray();
     bool renderCurrentFrame();
     GlassViewModel buildViewModel() const;
@@ -355,7 +412,11 @@ private:
     int seconds_ = 0;
     int hold_ = 0;
     std::uint32_t sessionId_ = 0;
+    std::uint32_t positionedSessionId_ = 0;
     std::uint32_t lastAckedCancelToken_ = 0;
+    std::deque<TrayCommandPayload> pendingTrayCommands_;
+    GUID lastPresentedDesktopId_{};
+    bool hasLastPresentedDesktopId_ = false;
     bool shortcutAvailable_ = true;
     CloseGate closeGate_{};
 
@@ -462,21 +523,19 @@ int App::run() {
         return 1;
     }
 
-    const DipSize dipSize = GlassLayout::windowSizeForWorkArea(mi.rcWork, dpi_);
-    widthPx_ = std::max(1, dipToPx(dipSize.width, dpi_));
-    heightPx_ = std::max(1, dipToPx(dipSize.height, dpi_));
-    const int initX = mi.rcWork.left + ((mi.rcWork.right - mi.rcWork.left) - widthPx_) / 2;
-    const int initY = mi.rcWork.top + ((mi.rcWork.bottom - mi.rcWork.top) - heightPx_) / 2;
+    const RECT initRect = computeMonitorTargetRect(mi.rcWork, dpi_, nullptr, true);
+    widthPx_ = std::max<int>(kMinimumWindowExtentPx, static_cast<int>(initRect.right - initRect.left));
+    heightPx_ = std::max<int>(kMinimumWindowExtentPx, static_cast<int>(initRect.bottom - initRect.top));
 
     if (!CreateWindowExW(0, windowClass, appName, WS_POPUP | WS_CLIPCHILDREN,
-                         initX, initY, widthPx_, heightPx_, nullptr, nullptr, instance_, this)) {
+                         initRect.left, initRect.top, widthPx_, heightPx_, nullptr, nullptr, instance_, this)) {
         UnregisterClassW(windowClass, instance_);
         UnregisterClassW(veilWindowClass, instance_);
         return 1;
     }
 
     const int windowDpi = static_cast<int>(GetDpiForWindow(window_));
-    if (windowDpi > 0 && windowDpi != dpi_) {
+    if (shouldRecomputeForPostMoveDpi(dpi_, windowDpi)) {
         dpi_ = windowDpi;
         loadIconsForDpi(dpi_);
         SendMessageW(window_, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(iconBig_));
@@ -548,6 +607,29 @@ void App::createVeilWindow() {
         WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
         veilWindowClass, L"", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, instance_, this);
     refreshSystemAppearance();
+}
+
+void App::recreateVeilWindow() {
+    if (veil_) {
+        DestroyWindow(veil_);
+        veil_ = nullptr;
+    }
+    veilBoundsApplied_ = false;
+    if (!destroying_) {
+        createVeilWindow();
+    }
+}
+
+bool App::ensureVeilOnCurrentDesktop() {
+    if (!veil_ || destroying_) return false;
+    if (isHwndOnCurrentVirtualDesktop(veil_) && !isHwndCloaked(veil_)) {
+        return true;
+    }
+    if (migrateHwndToCurrentVirtualDesktop(veil_)) {
+        return true;
+    }
+    recreateVeilWindow();
+    return veil_ != nullptr && isHwndOnCurrentVirtualDesktop(veil_) && !isHwndCloaked(veil_);
 }
 
 void App::refreshSystemAppearance() {
@@ -639,11 +721,25 @@ void App::syncProxies() {
 }
 
 void App::syncVeil() {
+    if (!veil_ && !destroying_) {
+        createVeilWindow();
+    }
     if (!veil_) return;
     const bool wantVeil = (phase_ == Phase::locked && showsVeil(activeTargets_)
                            && closeGate_.allowsShowFromWorker(lastAckedCancelToken_)
                            && window_ && IsWindowVisible(window_));
     if (wantVeil) {
+        bool veilOnDesktop = isHwndOnCurrentVirtualDesktop(veil_) && !isHwndCloaked(veil_);
+        if (!veilOnDesktop) {
+            migrateHwndToCurrentVirtualDesktop(veil_);
+            veilOnDesktop = isHwndOnCurrentVirtualDesktop(veil_) && !isHwndCloaked(veil_);
+        }
+        if (!veilOnDesktop) {
+            recreateVeilWindow();
+            if (!veil_) return;
+            veilOnDesktop = isHwndOnCurrentVirtualDesktop(veil_) && !isHwndCloaked(veil_);
+        }
+
         const int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
         const int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
         const int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
@@ -654,11 +750,11 @@ void App::syncVeil() {
         RECT currentRect{};
         const bool haveRect = GetWindowRect(veil_, &currentRect) != FALSE;
         const bool geometryChanged = !veilBoundsApplied_ || !haveRect || !EqualRect(&currentRect, &targetRect);
-        const bool zOrderOk = wasVisible
+        const bool zOrderOk = wasVisible && veilOnDesktop
             && (GetWindow(window_, GW_HWNDNEXT) == veil_)
             && ((GetWindowLongPtrW(veil_, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0);
 
-        if (!wasVisible || geometryChanged || !zOrderOk) {
+        if (!wasVisible || !veilOnDesktop || geometryChanged || !zOrderOk) {
             UINT flags = SWP_NOACTIVATE;
             if (!wasVisible) flags |= SWP_SHOWWINDOW;
             if (!geometryChanged) flags |= SWP_NOMOVE | SWP_NOSIZE;
@@ -669,8 +765,24 @@ void App::syncVeil() {
                 InvalidateRect(veil_, nullptr, FALSE);
             }
         }
-    } else if (IsWindowVisible(veil_)) {
-        ShowWindow(veil_, SW_HIDE);
+
+        if (!isHwndOnCurrentVirtualDesktop(veil_) || isHwndCloaked(veil_)) {
+            if (!migrateHwndToCurrentVirtualDesktop(veil_)) {
+                recreateVeilWindow();
+                if (!veil_) return;
+            }
+            SetWindowPos(veil_, window_, vx, vy, vw, vh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            veilBoundsApplied_ = true;
+            ++veilSetWindowPosCount_;
+            InvalidateRect(veil_, nullptr, FALSE);
+        }
+    } else {
+        if (IsWindowVisible(veil_)) {
+            hideWindowNoActivate(veil_, false);
+        }
+        if (phase_ == Phase::preparing && showsVeil(activeTargets_)) {
+            ensureVeilOnCurrentDesktop();
+        }
     }
 }
 
@@ -707,38 +819,62 @@ void App::scheduleBluetoothNotice() {
 void App::clampWindowToMonitor(HMONITOR monitor, const RECT* suggestedPx, bool center) {
     if (!window_) return;
     MONITORINFO mi{sizeof(mi)};
-    if (!monitor) monitor = MonitorFromWindow(window_, MONITOR_DEFAULTTOPRIMARY);
-    if (!GetMonitorInfoW(monitor, &mi)) return;
-
-    const DipSize dip = GlassLayout::windowSizeForWorkArea(mi.rcWork, dpi_);
-    const int newW = std::min<int>(mi.rcWork.right - mi.rcWork.left, std::max(1, dipToPx(dip.width, dpi_)));
-    const int newH = std::min<int>(mi.rcWork.bottom - mi.rcWork.top, std::max(1, dipToPx(dip.height, dpi_)));
-
-    int newX = mi.rcWork.left + ((mi.rcWork.right - mi.rcWork.left) - newW) / 2;
-    int newY = mi.rcWork.top + ((mi.rcWork.bottom - mi.rcWork.top) - newH) / 2;
-    if (!center) {
-        RECT cur{};
-        if (suggestedPx) cur = *suggestedPx;
-        else GetWindowRect(window_, &cur);
-        newX = std::clamp<int>(cur.left, mi.rcWork.left, std::max<int>(mi.rcWork.left, mi.rcWork.right - newW));
-        newY = std::clamp<int>(cur.top, mi.rcWork.top, std::max<int>(mi.rcWork.top, mi.rcWork.bottom - newH));
+    if (!monitor || !GetMonitorInfoW(monitor, &mi)) {
+        monitor = MonitorFromWindow(window_, MONITOR_DEFAULTTOPRIMARY);
+        if (!GetMonitorInfoW(monitor, &mi)) return;
     }
 
-    widthPx_ = newW;
-    heightPx_ = newH;
-    SetWindowPos(window_, nullptr, newX, newY, newW, newH,
-                 SWP_NOZORDER | SWP_NOACTIVATE);
+    const auto targetRectForDpi = [&](int targetDpi) {
+        RECT cur{};
+        const RECT* reference = suggestedPx;
+        if (!center && !reference) {
+            GetWindowRect(window_, &cur);
+            reference = &cur;
+        }
+        return computeMonitorTargetRect(mi.rcWork, targetDpi, reference, center);
+    };
+
+    RECT target = targetRectForDpi(dpi_);
+    RECT current{};
+    GetWindowRect(window_, &current);
+    const int newW = static_cast<int>(target.right - target.left);
+    const int newH = static_cast<int>(target.bottom - target.top);
+    if (!EqualRect(&current, &target)) {
+        SetWindowPos(window_, nullptr, target.left, target.top, newW, newH,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+
+    // Moving a hidden window across monitors with different DPIs may not deliver WM_DPICHANGED;
+    // sync DPI from the window's new monitor and recompute once if it changed.
+    const int postMoveDpi = static_cast<int>(GetDpiForWindow(window_));
+    if (shouldRecomputeForPostMoveDpi(dpi_, postMoveDpi)) {
+        dpi_ = postMoveDpi;
+        loadIconsForDpi(dpi_);
+        SendMessageW(window_, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(iconBig_));
+        SendMessageW(window_, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(iconSmall_));
+        updateTray();
+        target = targetRectForDpi(dpi_);
+        GetWindowRect(window_, &current);
+        if (!EqualRect(&current, &target)) {
+            SetWindowPos(window_, nullptr, target.left, target.top,
+                         static_cast<int>(target.right - target.left),
+                         static_cast<int>(target.bottom - target.top),
+                         SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
+
+    RECT actual{};
+    if (GetClientRect(window_, &actual) && actual.right > actual.left && actual.bottom > actual.top) {
+        widthPx_ = static_cast<int>(actual.right - actual.left);
+        heightPx_ = static_cast<int>(actual.bottom - actual.top);
+    } else {
+        widthPx_ = std::max<int>(kMinimumWindowExtentPx, static_cast<int>(target.right - target.left));
+        heightPx_ = std::max<int>(kMinimumWindowExtentPx, static_cast<int>(target.bottom - target.top));
+    }
     if (isRendererReady()) {
         renderer_.resize(widthPx_, heightPx_, dpi_);
     }
     recomputeLayout();
-}
-
-void App::positionOnCursorMonitor(bool forceCenter) {
-    POINT pt{};
-    GetCursorPos(&pt);
-    HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-    clampWindowToMonitor(mon, nullptr, forceCenter);
 }
 
 bool App::isRendererReady() const {
@@ -785,13 +921,55 @@ void App::releaseVirtualDesktopManager() const {
     virtualDesktopManager_.reset();
 }
 
-bool App::isWindowOnCurrentVirtualDesktop() const {
-    if (!window_ || destroying_) return false;
-    for (int attempt = 0; attempt < 2; ++attempt) {
+HMONITOR App::preferredActiveMonitor(bool preferForeground) const {
+    if (preferForeground) {
+        HWND fg = GetForegroundWindow();
+        if (fg && fg != window_ && IsWindowVisible(fg) && !IsIconic(fg) && !isDesktopShellWindow(fg)) {
+            if (!isHwndCloaked(fg)) {
+                if (HMONITOR fgMon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST)) {
+                    return fgMon;
+                }
+            }
+        }
+    }
+    POINT pt{};
+    GetCursorPos(&pt);
+    return MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+}
+
+bool App::readRegistryVirtualDesktopId(GUID& out) const {
+    if (options_.testOverrideDesktopId) {
+        out = *options_.testOverrideDesktopId;
+        return !isNullGuid(out);
+    }
+    BYTE buf[sizeof(GUID)]{};
+    DWORD bytes = sizeof(buf);
+    if (RegGetValueW(HKEY_CURRENT_USER,
+                     virtualDesktopsRegPath,
+                     currentVirtualDesktopRegValue,
+                     RRF_RT_REG_BINARY, nullptr, buf, &bytes) == ERROR_SUCCESS
+        && bytes == sizeof(GUID)) {
+        std::memcpy(&out, buf, sizeof(GUID));
+        return !isNullGuid(out);
+    }
+    return false;
+}
+
+bool App::isHwndCloaked(HWND hwnd) const {
+    if (!hwnd) return true;
+    DWORD cloaked = 0;
+    const HRESULT hr = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
+    if (FAILED(hr)) return true;
+    return cloaked != 0;
+}
+
+bool App::isHwndOnCurrentVirtualDesktop(HWND hwnd) const {
+    if (!hwnd || destroying_) return false;
+    for (int attempt = 0; attempt < kVirtualDesktopComRetryCount; ++attempt) {
         IVirtualDesktopManager* vdm = ensureVirtualDesktopManager();
         if (!vdm) return false;
         BOOL onCurrent = FALSE;
-        const HRESULT hr = vdm->IsWindowOnCurrentVirtualDesktop(window_, &onCurrent);
+        const HRESULT hr = vdm->IsWindowOnCurrentVirtualDesktop(hwnd, &onCurrent);
         if (SUCCEEDED(hr)) {
             return onCurrent != FALSE;
         }
@@ -800,16 +978,279 @@ bool App::isWindowOnCurrentVirtualDesktop() const {
     return false;
 }
 
-bool App::isHudVisible() const {
-    return !destroying_ && window_ && IsWindowVisible(window_) && !IsIconic(window_)
-        && isWindowOnCurrentVirtualDesktop();
+bool App::queryHwndVirtualDesktopId(HWND hwnd, GUID& out) const {
+    if (!hwnd || destroying_) return false;
+    for (int attempt = 0; attempt < kVirtualDesktopComRetryCount; ++attempt) {
+        IVirtualDesktopManager* vdm = ensureVirtualDesktopManager();
+        if (!vdm) return false;
+        GUID desktopId{};
+        const HRESULT hr = vdm->GetWindowDesktopId(hwnd, &desktopId);
+        if (SUCCEEDED(hr)) {
+            if (isNullGuid(desktopId)) return false;
+            out = desktopId;
+            return true;
+        }
+        if (hr == TYPE_E_ELEMENTNOTFOUND) {
+            return false;
+        }
+        releaseVirtualDesktopManager();
+    }
+    return false;
 }
 
-void App::show(bool activate) {
+bool App::moveHwndToVirtualDesktopId(HWND hwnd, const GUID& desktopId) const {
+    if (!hwnd || destroying_ || isNullGuid(desktopId)) return false;
+    for (int attempt = 0; attempt < kVirtualDesktopComRetryCount; ++attempt) {
+        IVirtualDesktopManager* vdm = ensureVirtualDesktopManager();
+        if (!vdm) return false;
+        const HRESULT hr = vdm->MoveWindowToDesktop(hwnd, desktopId);
+        if (SUCCEEDED(hr)) {
+            return true;
+        }
+        releaseVirtualDesktopManager();
+    }
+    return false;
+}
+
+bool App::probeCurrentVirtualDesktopId(GUID& out) const {
+    if (destroying_) return false;
+
+    const auto tryProbeWithExStyle = [&](DWORD exStyle, int maxAttempts) -> bool {
+        HWND probe = CreateWindowExW(
+            exStyle,
+            L"STATIC",
+            L"",
+            WS_POPUP,
+            kVirtualDesktopProbeOriginPx,
+            kVirtualDesktopProbeOriginPx,
+            kVirtualDesktopProbeExtentPx,
+            kVirtualDesktopProbeExtentPx,
+            nullptr,
+            nullptr,
+            instance_,
+            nullptr);
+        if (!probe) return false;
+        SetLayeredWindowAttributes(probe, 0, 0, LWA_ALPHA);
+        SetWindowPos(probe, nullptr,
+                     kVirtualDesktopProbeOriginPx, kVirtualDesktopProbeOriginPx,
+                     kVirtualDesktopProbeExtentPx, kVirtualDesktopProbeExtentPx,
+                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+
+        bool found = false;
+        for (int attempt = 0; attempt < maxAttempts; ++attempt) {
+            MSG msg{};
+            while (PeekMessageW(&msg, probe, 0, 0, PM_REMOVE)) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            GUID candidate{};
+            if (isHwndOnCurrentVirtualDesktop(probe) && queryHwndVirtualDesktopId(probe, candidate)) {
+                out = candidate;
+                found = true;
+                break;
+            }
+            if (attempt + 1 < maxAttempts) {
+                Sleep(kVirtualDesktopProbePollDelayMs);
+            }
+        }
+        DestroyWindow(probe);
+        return found;
+    };
+
+    constexpr DWORD kToolProbeExStyle =
+        WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+    if (tryProbeWithExStyle(kToolProbeExStyle, kVirtualDesktopProbeFirstPassAttempts)) {
+        return true;
+    }
+
+    // Fallback for Windows builds where WS_EX_TOOLWINDOW / WS_EX_NOACTIVATE popups do not receive
+    // a Shell ApplicationView entry; SWP_NOACTIVATE + alpha=0 + offscreen 1x1 stays invisible & non-activating.
+    constexpr DWORD kStandardProbeExStyle = WS_EX_LAYERED | WS_EX_TRANSPARENT;
+    return tryProbeWithExStyle(kStandardProbeExStyle, kVirtualDesktopProbeFallbackAttempts);
+}
+
+bool App::resolveCurrentVirtualDesktopId(GUID& out, bool allowRegistry,
+                                         VirtualDesktopMoveSource* outSource) const {
+    if (outSource) *outSource = VirtualDesktopMoveSource::failed;
+    if (destroying_) return false;
+
+    if (window_ && IsWindowVisible(window_) && !isHwndCloaked(window_)
+        && isHwndOnCurrentVirtualDesktop(window_) && queryHwndVirtualDesktopId(window_, out)) {
+        if (outSource) *outSource = VirtualDesktopMoveSource::ownWindowGuid;
+        return true;
+    }
+    if (veil_ && IsWindowVisible(veil_) && !isHwndCloaked(veil_)
+        && isHwndOnCurrentVirtualDesktop(veil_) && queryHwndVirtualDesktopId(veil_, out)) {
+        if (outSource) *outSource = VirtualDesktopMoveSource::ownWindowGuid;
+        return true;
+    }
+    if (allowRegistry && readRegistryVirtualDesktopId(out)) {
+        if (outSource) *outSource = VirtualDesktopMoveSource::registryGuid;
+        return true;
+    }
+    if (probeCurrentVirtualDesktopId(out)) {
+        if (outSource) *outSource = VirtualDesktopMoveSource::probeWindowGuid;
+        return true;
+    }
+    return false;
+}
+
+bool App::migrateHwndToCurrentVirtualDesktop(HWND hwnd, GUID* outMovedDesktopId,
+                                             VirtualDesktopMoveSource* outSource) const {
+    if (outSource) *outSource = VirtualDesktopMoveSource::failed;
+    if (!hwnd || destroying_) return false;
+
+    const auto verifyLanded = [&]() -> bool {
+        if (!isHwndOnCurrentVirtualDesktop(hwnd)) return false;
+        if (!isHwndCloaked(hwnd)) return true;
+        Sleep(kVirtualDesktopUncloakRetryDelayMs);
+        return isHwndOnCurrentVirtualDesktop(hwnd) && !isHwndCloaked(hwnd);
+    };
+
+    if (isHwndOnCurrentVirtualDesktop(hwnd) && !isHwndCloaked(hwnd)) {
+        if (outMovedDesktopId) {
+            GUID currentId{};
+            if (queryHwndVirtualDesktopId(hwnd, currentId)) {
+                *outMovedDesktopId = currentId;
+            }
+        }
+        if (outSource) *outSource = VirtualDesktopMoveSource::alreadyOnCurrent;
+        return true;
+    }
+
+    GUID regGuid{};
+    if (readRegistryVirtualDesktopId(regGuid)) {
+        if (moveHwndToVirtualDesktopId(hwnd, regGuid) && verifyLanded()) {
+            if (outMovedDesktopId) *outMovedDesktopId = regGuid;
+            if (outSource) *outSource = VirtualDesktopMoveSource::registryGuid;
+            return true;
+        }
+    }
+
+    GUID fallbackGuid{};
+    VirtualDesktopMoveSource fallbackSource = VirtualDesktopMoveSource::failed;
+    if (resolveCurrentVirtualDesktopId(fallbackGuid, false, &fallbackSource)) {
+        if (moveHwndToVirtualDesktopId(hwnd, fallbackGuid) && verifyLanded()) {
+            if (outMovedDesktopId) *outMovedDesktopId = fallbackGuid;
+            if (outSource) *outSource = fallbackSource;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool App::isHwndVisibleOnActiveDesktop(HWND hwnd) const {
+    return !destroying_
+        && hwnd != nullptr
+        && IsWindowVisible(hwnd) != FALSE
+        && !IsIconic(hwnd)
+        && !isHwndCloaked(hwnd)
+        && isHwndOnCurrentVirtualDesktop(hwnd);
+}
+
+bool App::isHudVisibleForPhase() const {
+    if (!isHwndVisibleOnActiveDesktop(window_)) return false;
+    if (phase_ == Phase::locked && showsVeil(activeTargets_)) {
+        return veil_ != nullptr && isHwndVisibleOnActiveDesktop(veil_);
+    }
+    return true;
+}
+
+void App::show(bool activate, MonitorFollow follow, HMONITOR preferredMonitor) {
     if (!window_ || destroying_) return;
+
+    const bool initialWasVisible = IsWindowVisible(window_) != FALSE;
+    const bool initialWasCloaked = initialWasVisible ? isHwndCloaked(window_) : false;
+    const bool currentlyOnActiveDesktop =
+        initialWasVisible && !initialWasCloaked && isHwndOnCurrentVirtualDesktop(window_);
+
+    GUID activeDesktop{};
+    bool haveActiveDesktop = false;
+    bool activeDesktopTrusted = false;
+    if (currentlyOnActiveDesktop) {
+        haveActiveDesktop = queryHwndVirtualDesktopId(window_, activeDesktop);
+        activeDesktopTrusted = haveActiveDesktop;
+    } else if (!initialWasVisible && hasLastPresentedDesktopId_) {
+        if (resolveCurrentVirtualDesktopId(activeDesktop, false)) {
+            haveActiveDesktop = true;
+            activeDesktopTrusted = true;
+        } else if (readRegistryVirtualDesktopId(activeDesktop)) {
+            haveActiveDesktop = true;
+            activeDesktopTrusted = !options_.testOverrideDesktopId.has_value();
+        }
+    }
+
+    const bool desktopChanged = needsDesktopBackdropRetire(
+        initialWasVisible,
+        currentlyOnActiveDesktop,
+        initialWasCloaked,
+        haveActiveDesktop && hasLastPresentedDesktopId_,
+        lastPresentedDesktopId_,
+        activeDesktop);
+    const bool retireBeforeShow = desktopChanged
+        || (initialWasVisible && !currentlyOnActiveDesktop)
+        || (!initialWasVisible && hasLastPresentedDesktopId_ && !haveActiveDesktop);
+
+    GUID movedDesktop{};
+    if (retireBeforeShow) {
+        if (veil_ && IsWindowVisible(veil_)) {
+            hideWindowNoActivate(veil_, false);
+        }
+        if (IsWindowVisible(window_)) {
+            hideWindowNoActivate(window_, true);
+        }
+        if (isRendererReady()) {
+            renderer_.clearPresentedFrame();
+        }
+        migrateHwndToCurrentVirtualDesktop(window_, &movedDesktop);
+    }
+
     const bool wasVisible = IsWindowVisible(window_) != FALSE;
+    const bool wasIconic = IsIconic(window_) != FALSE;
+    const bool wasZoomed = IsZoomed(window_) != FALSE;
+    const bool wasActiveSelf = (GetForegroundWindow() == window_);
+    const bool shouldFollow = (follow == MonitorFollow::always)
+        || (follow == MonitorFollow::ifInactive && (!wasActiveSelf || wasIconic));
+    if (preferredMonitor) {
+        MONITORINFO pmi{sizeof(pmi)};
+        if (!GetMonitorInfoW(preferredMonitor, &pmi)) {
+            preferredMonitor = nullptr;
+        }
+    }
+    HMONITOR targetMon = nullptr;
+    if (!wasVisible || shouldFollow) {
+        targetMon = preferredMonitor ? preferredMonitor : preferredActiveMonitor(!activate);
+    }
+
+    // Complete restore from minimized and/or maximized (including minimized-from-maximized)
+    // BEFORE positioning so SetWindowPos updates the live normal placement.
+    // Use SetWindowPlacement when !activate so STARTF_USESHOWWINDOW is never tripped.
+    if (IsIconic(window_) || IsZoomed(window_)) {
+        if (isRendererReady()) renderer_.invalidateWindowBackdrop();
+        WINDOWPLACEMENT wp{sizeof(wp)};
+        if (GetWindowPlacement(window_, &wp)) {
+            wp.flags &= ~WPF_RESTORETOMAXIMIZED;
+            wp.showCmd = activate ? SW_SHOWNORMAL : SW_SHOWNOACTIVATE;
+            SetWindowPlacement(window_, &wp);
+        } else if (activate) {
+            ShowWindow(window_, SW_RESTORE);
+        }
+    }
+
     if (!wasVisible) {
-        positionOnCursorMonitor(true);
+        if (isRendererReady()) renderer_.invalidateWindowBackdrop();
+        clampWindowToMonitor(targetMon, nullptr, true);
+        if (wasIconic || wasZoomed) {
+            if (isRendererReady()) renderer_.invalidateBackdropCapture(true);
+        }
+    } else if (shouldFollow) {
+        HMONITOR currentMon = MonitorFromWindow(window_, MONITOR_DEFAULTTONEAREST);
+        if (targetMon && targetMon != currentMon) {
+            clampWindowToMonitor(targetMon, nullptr, true);
+            if (isRendererReady()) renderer_.invalidateBackdropCapture(true);
+        } else {
+            clampWindowToMonitor(currentMon, nullptr, false);
+        }
     } else {
         HMONITOR mon = MonitorFromWindow(window_, MONITOR_DEFAULTTONEAREST);
         clampWindowToMonitor(mon, nullptr, false);
@@ -821,33 +1262,68 @@ void App::show(bool activate) {
 
     if (activate) {
         isActive_ = true;
+        if (IsIconic(window_) || IsZoomed(window_)) {
+            ShowWindow(window_, SW_RESTORE);
+        }
         SetWindowPos(window_, HWND_NOTOPMOST, 0, 0, 0, 0,
                      SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
-        ShowWindow(window_, SW_RESTORE);
         SetForegroundWindow(window_);
     } else {
-        if (IsIconic(window_)) ShowWindow(window_, SW_SHOWNOACTIVATE);
         SetWindowPos(window_, HWND_TOPMOST, 0, 0, 0, 0,
                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
     }
+
+    // Post-show safeguard: if Shell kept the window bound to a previous virtual desktop,
+    // retire any stale composed frame first and move it onto the active desktop now.
+    if (!isHwndOnCurrentVirtualDesktop(window_) || isHwndCloaked(window_)) {
+        if (isRendererReady() && renderer_.hasPresentedFrame()) {
+            renderer_.clearPresentedFrame();
+        }
+        if (migrateHwndToCurrentVirtualDesktop(window_, &movedDesktop)) {
+            SetWindowPos(window_, activate ? HWND_NOTOPMOST : HWND_TOPMOST, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | (activate ? 0 : SWP_NOACTIVATE) | SWP_SHOWWINDOW);
+            if (activate) {
+                SetForegroundWindow(window_);
+            }
+        }
+    }
+
+    if (isHwndVisibleOnActiveDesktop(window_)) {
+        GUID presentedDesktop{};
+        if (queryHwndVirtualDesktopId(window_, presentedDesktop)) {
+            lastPresentedDesktopId_ = presentedDesktop;
+            hasLastPresentedDesktopId_ = true;
+        } else if (!isNullGuid(movedDesktop)) {
+            lastPresentedDesktopId_ = movedDesktop;
+            hasLastPresentedDesktopId_ = true;
+        } else if (activeDesktopTrusted && !isNullGuid(activeDesktop)) {
+            lastPresentedDesktopId_ = activeDesktop;
+            hasLastPresentedDesktopId_ = true;
+        }
+    }
+
+    if (retireBeforeShow || !wasVisible) {
+        InvalidateRect(window_, nullptr, FALSE);
+    }
+
     syncVeil();
     syncAnimationTimer();
 }
 
-void App::openFromTray() {
+void App::openFromTray(HMONITOR preferredMonitor) {
     const bool hudLockActive = (phase_ == Phase::preparing || phase_ == Phase::locked);
     if (!hudLockActive) {
         refreshAutoStart(false);
         recomputeLayout();
-        show(true);
+        show(true, MonitorFollow::always, preferredMonitor);
         renderCurrentFrame();
         return;
     }
     if (!closeGate_.allowsShowFromWorker(lastAckedCancelToken_)) {
         return;
     }
-    show(false);
-    const bool rendered = isHudVisible() && renderCurrentFrame();
+    show(false, MonitorFollow::always, preferredMonitor);
+    const bool rendered = isHudVisibleForPhase() && renderCurrentFrame();
     if (!rendered) {
         worker_.cancelSession(sessionId_, Issue::renderFailed);
     }
@@ -867,12 +1343,19 @@ void App::hideToTray() {
     }
     const auto token = closeGate_.beginClose();
     worker_.cancel(Issue::cancelled, token);
-    if (veil_) ShowWindow(veil_, SW_HIDE);
-    if (window_) {
-        SetWindowPos(window_, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        ShowWindow(window_, SW_HIDE);
+    if (window_ && IsWindowVisible(window_)) {
+        GUID currentDesktop{};
+        if (queryHwndVirtualDesktopId(window_, currentDesktop)) {
+            lastPresentedDesktopId_ = currentDesktop;
+            hasLastPresentedDesktopId_ = true;
+        }
     }
-    if (isRendererReady()) renderer_.setBackdropCaptureActive(false);
+    if (veil_) hideWindowNoActivate(veil_, false);
+    if (window_) hideWindowNoActivate(window_, true);
+    if (isRendererReady()) {
+        renderer_.setBackdropCaptureActive(false);
+        renderer_.invalidateWindowBackdrop();
+    }
     isActive_ = false;
     hovered_ = HitTarget::none;
     pressed_ = HitTarget::none;
@@ -1384,11 +1867,77 @@ void App::trayMenu() {
 
     POINT pos{};
     GetCursorPos(&pos);
+    const HMONITOR menuMon = MonitorFromPoint(pos, MONITOR_DEFAULTTONEAREST);
     SetForegroundWindow(window_);
     const auto choice = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pos.x, pos.y, 0, window_, nullptr);
     DestroyMenu(menu);
-    if (choice) PostMessageW(window_, WM_COMMAND, choice, 0);
+    if (choice) {
+        pendingTrayCommands_.push_back(TrayCommandPayload{static_cast<UINT>(choice), menuMon});
+        if (!PostMessageW(window_, trayCommandMessage, 0, 0)) {
+            pendingTrayCommands_.pop_back();
+        }
+    }
     PostMessageW(window_, WM_NULL, 0, 0);
+}
+
+bool App::handleCommand(UINT command, HMONITOR preferredMonitor) {
+    switch (command) {
+    case startButton:
+    case trayStart:
+        if (phase_ == Phase::ready) {
+            worker_.start(settings_.targets, command == trayStart ? preferredMonitor : nullptr);
+        } else if (phase_ != Phase::draining) {
+            worker_.cancel();
+        }
+        return true;
+    case trayOpen:
+        openFromTray(preferredMonitor);
+        return true;
+    case openSettings:
+        if (phase_ != Phase::ready) return true;
+        openSettingsPage();
+        show(true, MonitorFollow::always, preferredMonitor);
+        renderCurrentFrame();
+        return true;
+    case closeSettings:
+        if (phase_ != Phase::ready) return true;
+        closeSettingsPage();
+        return true;
+    case toggleLockKeyboard:
+        if (phase_ != Phase::ready) return true;
+        toggleLockTarget(true);
+        return true;
+    case toggleLockPointer:
+        if (phase_ != Phase::ready) return true;
+        toggleLockTarget(false);
+        return true;
+    case resetShortcut:
+        if (phase_ != Phase::ready) return true;
+        if (!recordingShortcut_ && settings_.lockShortcut != Shortcut::defaultLock()) {
+            worker_.resetShortcutToDefault();
+        }
+        return true;
+    case trayExit:
+        DestroyWindow(window_);
+        return true;
+    case openLog:
+        if (phase_ != Phase::ready) return true;
+        openDiagnostics();
+        return true;
+    case toggleAutoStart:
+        if (phase_ != Phase::ready) return true;
+        toggleAutoStartAction();
+        return true;
+    case openStartupSettings:
+        if (phase_ != Phase::ready) return true;
+        AutoStart::openStartupSettings(window_);
+        return true;
+    case closeToTray:
+        hideToTray();
+        return true;
+    default:
+        return false;
+    }
 }
 
 // --- UiaHostCallback implementation ---
@@ -1582,14 +2131,15 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
     case WM_CREATE:
         createProxyControls();
         createVeilWindow();
+        renderer_.setBackdropFrameNotificationMessage(backdropFrameMessage);
         recomputeLayout();
         uia_.attach(window_, this);
         taskbarCreated_ = RegisterWindowMessageW(L"TaskbarCreated");
         addTray();
         WTSRegisterSessionNotification(window_, NOTIFY_FOR_THIS_SESSION);
         diagnostics_.launch(window_);
-        if (!worker_.launch(window_, settings_)) return -1;
         bluetoothKeyboards_.attach(window_);
+        if (!worker_.launch(window_, settings_)) return -1;
         return 0;
 
     case WM_GETOBJECT:
@@ -1864,6 +2414,7 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
     case WM_SETTINGCHANGE:
     case WM_THEMECHANGED:
         refreshSystemAppearance();
+        if (isRendererReady()) renderer_.invalidateWindowBackdrop();
         if (rendererState_ != RendererState::initializing && IsWindowVisible(window_)) renderCurrentFrame();
         return 0;
 
@@ -2009,17 +2560,36 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
         const bool allowedToShow = closeGate_.allowsShowFromWorker(snap.ackedCancelToken);
         if (phase_ == Phase::preparing || phase_ == Phase::locked) {
             if (allowedToShow) {
-                if (IsWindowVisible(window_) && !isWindowOnCurrentVirtualDesktop()) {
-                    ShowWindow(window_, SW_HIDE);
-                }
-                if (lastPhase != phase_ || !IsWindowVisible(window_)) {
+                const bool isNewSessionForHud = (sessionId_ != 0 && sessionId_ != positionedSessionId_);
+                const bool needsShow = isNewSessionForHud
+                    || (lastPhase != phase_)
+                    || !isHudVisibleForPhase();
+                if (needsShow) {
+                    const HMONITOR sessionMon = isNewSessionForHud ? snap.sessionMonitor : nullptr;
+                    const bool shouldSelectMonitor = isNewSessionForHud
+                        || (sessionId_ == 0 && lastPhase == Phase::ready)
+                        || !IsWindowVisible(window_);
+                    const MonitorFollow follow = sessionMon
+                        ? MonitorFollow::always
+                        : (shouldSelectMonitor ? MonitorFollow::ifInactive : MonitorFollow::none);
+                    show(false, follow, sessionMon);
+                    if (isNewSessionForHud) {
+                        positionedSessionId_ = sessionId_;
+                    }
                     if (isRendererReady()) renderer_.invalidateBackdropCapture();
-                    show(false);
+                } else {
+                    if (phase_ == Phase::locked && secondsChanged) {
+                        SetWindowPos(window_, HWND_TOPMOST, 0, 0, 0, 0,
+                                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                    }
+                    syncVeil();
                 }
-                const bool rendered = isHudVisible() && renderCurrentFrame();
+                const bool rendered = isHudVisibleForPhase() && renderCurrentFrame();
                 if (!rendered) {
                     worker_.cancelSession(sessionId_, Issue::renderFailed);
                 }
+            } else {
+                syncVeil();
             }
         } else {
             if (lastPhase == Phase::locked || lastPhase == Phase::preparing) {
@@ -2028,9 +2598,9 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
                 if (isRendererReady()) renderer_.invalidateBackdropCapture(true);
             }
             if (IsWindowVisible(window_)) renderCurrentFrame();
+            syncVeil();
         }
 
-        syncVeil();
         syncAnimationTimer();
         if (lastPhase != phase_ || lastIssue != issue_ || lastPage != page_) {
             uia_.notifyPhaseOrStatusChanged();
@@ -2045,7 +2615,7 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
             || !closeGate_.allowsShowFromWorker(lastAckedCancelToken_)) {
             return 0;
         }
-        const bool rendered = isHudVisible() && renderCurrentFrame();
+        const bool rendered = isHudVisibleForPhase() && renderCurrentFrame();
         if (rendered) {
             worker_.confirmHudRendered(sid, verifySeq);
         } else {
@@ -2055,7 +2625,7 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
     }
 
     case backdropFrameMessage:
-        if (isRendererReady() && IsWindowVisible(window_)) renderCurrentFrame();
+        if (isRendererReady() && IsWindowVisible(window_) && !destroying_) renderCurrentFrame();
         return 0;
 
     case diagnosticsChangedMessage:
@@ -2071,7 +2641,7 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
         case queryUsingGdiFallback: return (isRendererReady() && renderer_.isUsingGdiFallback()) ? 1 : 0;
         case queryGpuRecoveryCount: return static_cast<LRESULT>(renderer_.gpuRecoveryCount());
         case queryRenderFailCount: return static_cast<LRESULT>(renderFailCount_);
-        case queryVeilVisible: return (veil_ && IsWindowVisible(veil_)) ? 1 : 0;
+        case queryVeilVisible: return (veil_ && isHwndVisibleOnActiveDesktop(veil_)) ? 1 : 0;
         case querySettingsOpen: return (page_ == AppPage::settings) ? 1 : 0;
         case queryLockTargetsMask: return static_cast<LRESULT>(settings_.targets.mask());
         case queryLockShortcutPacked: return static_cast<LRESULT>(settings_.lockShortcut.pack());
@@ -2080,6 +2650,13 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
         case queryRendererInitialized: return isRendererReady() ? 1 : 0;
         case queryLayoutRecomputeCount: return static_cast<LRESULT>(layoutRecomputeCount_);
         case queryVeilSetWindowPosCount: return static_cast<LRESULT>(veilSetWindowPosCount_);
+        case queryUsingWinRtComp: return (isRendererReady() && renderer_.isUsingWinRtComp()) ? 1 : 0;
+        case queryGpuFrameCount: return static_cast<LRESULT>(renderer_.gpuFrameCount());
+        case queryGpuDeviceGeneration: return static_cast<LRESULT>(renderer_.gpuDeviceGeneration());
+        case queryLastPresentedGpuGeneration: return static_cast<LRESULT>(renderer_.lastPresentedGpuGeneration());
+        case queryBackdropPixelDiscardCount: return static_cast<LRESULT>(renderer_.backdropPixelDiscardCount());
+        case queryPresentedFrameClearCount: return static_cast<LRESULT>(renderer_.presentedFrameClearCount());
+        case queryHasPresentedFrame: return (isRendererReady() && renderer_.hasPresentedFrame()) ? 1 : 0;
         default: return 0;
         }
 
@@ -2106,64 +2683,28 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
         }
         return 0;
 
-    case WM_COMMAND:
-        switch (LOWORD(w)) {
-        case startButton:
-        case trayStart:
-            if (phase_ == Phase::ready) worker_.start(settings_.targets);
-            else if (phase_ != Phase::draining) worker_.cancel();
-            return 0;
-        case trayOpen:
-            openFromTray();
-            return 0;
-        case openSettings:
-            if (phase_ != Phase::ready) return 0;
-            openSettingsPage();
-            show(true);
-            renderCurrentFrame();
-            return 0;
-        case closeSettings:
-            if (phase_ != Phase::ready) return 0;
-            closeSettingsPage();
-            return 0;
-        case toggleLockKeyboard:
-            if (phase_ != Phase::ready) return 0;
-            toggleLockTarget(true);
-            return 0;
-        case toggleLockPointer:
-            if (phase_ != Phase::ready) return 0;
-            toggleLockTarget(false);
-            return 0;
-        case resetShortcut:
-            if (phase_ == Phase::ready && !recordingShortcut_
-                && settings_.lockShortcut != Shortcut::defaultLock()) {
-                worker_.resetShortcutToDefault();
-            }
-            return 0;
-        case trayExit:
-            DestroyWindow(window_);
-            return 0;
-        case openLog:
-            if (phase_ != Phase::ready) return 0;
-            openDiagnostics();
-            return 0;
-        case toggleAutoStart:
-            if (phase_ != Phase::ready) return 0;
-            toggleAutoStartAction();
-            return 0;
-        case openStartupSettings:
-            if (phase_ != Phase::ready) return 0;
-            AutoStart::openStartupSettings(window_);
-            return 0;
-        case closeToTray:
-            hideToTray();
-            return 0;
+    case trayCommandMessage: {
+        if (pendingTrayCommands_.empty()) return 0;
+        const TrayCommandPayload payload = pendingTrayCommands_.front();
+        pendingTrayCommands_.pop_front();
+        if (!destroying_) {
+            handleCommand(payload.command, payload.monitor);
         }
+        return 0;
+    }
+
+    case WM_COMMAND:
+        if (handleCommand(LOWORD(w), nullptr)) return 0;
         break;
 
     case trayMessage:
         if (l == WM_LBUTTONUP) {
-            openFromTray();
+            POINT pt{};
+            HMONITOR clickMon = nullptr;
+            if (GetCursorPos(&pt)) {
+                clickMon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+            }
+            openFromTray(clickMon);
         } else if (l == WM_RBUTTONUP) {
             trayMenu();
         }
@@ -2174,7 +2715,10 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
         return 0;
 
     case WM_WTSSESSION_CHANGE:
-        if (isRendererReady()) renderer_.invalidateBackdropCapture(true);
+        if (isRendererReady()) {
+            renderer_.invalidateBackdropCapture(true);
+            renderer_.invalidateWindowBackdrop();
+        }
         if (w == WTS_SESSION_LOCK || w == WTS_SESSION_LOGOFF || w == WTS_CONSOLE_DISCONNECT
             || w == WTS_REMOTE_DISCONNECT) {
             worker_.cancel(Issue::sessionChanged, 0);
@@ -2182,16 +2726,25 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
         return 0;
 
     case WM_POWERBROADCAST:
-        if (isRendererReady()) renderer_.invalidateBackdropCapture(true);
+        if (isRendererReady()) {
+            renderer_.invalidateBackdropCapture(true);
+            renderer_.invalidateWindowBackdrop();
+        }
         if (w == PBT_APMSUSPEND || w == PBT_APMRESUMEAUTOMATIC) {
             worker_.cancel(Issue::powerChanged, 0);
         }
         return TRUE;
 
     case WM_DISPLAYCHANGE:
+        for (auto& pending : pendingTrayCommands_) {
+            pending.monitor = nullptr;
+        }
         worker_.cancel(Issue::displayChanged, 0);
-        if (isRendererReady()) renderer_.invalidateBackdropCapture(true);
-        if (IsWindowVisible(window_)) {
+        if (isRendererReady()) {
+            renderer_.invalidateBackdropCapture(true);
+            renderer_.invalidateWindowBackdrop();
+        }
+        if (IsWindowVisible(window_) && !IsIconic(window_)) {
             HMONITOR mon = MonitorFromWindow(window_, MONITOR_DEFAULTTONEAREST);
             clampWindowToMonitor(mon, nullptr, false);
             renderCurrentFrame();
@@ -2208,6 +2761,7 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
 
     case WM_DESTROY: {
         destroying_ = true;
+        pendingTrayCommands_.clear();
         KillTimer(window_, bluetoothNoticeTimerId);
         uia_.detachAndDestroy();
         if (animTimerRunning_) {
@@ -2218,6 +2772,7 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
             DestroyWindow(veil_);
             veil_ = nullptr;
         }
+        veilBoundsApplied_ = false;
         bluetoothKeyboards_.detach();
         worker_.shutdown();
         diagnostics_.shutdown();

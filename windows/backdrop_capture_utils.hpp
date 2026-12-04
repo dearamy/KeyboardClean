@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -162,6 +163,111 @@ struct CapturedFrameEval {
         }
     }
     return CapturedFrameEval{disp, scan.rgbHash};
+}
+
+inline constexpr int kSingleMipDownsampleFactor = 8;
+inline constexpr int kSingleMipBinomialPasses = 2;
+inline constexpr std::size_t kBgraBytesPerPixel = 4u;
+inline constexpr int kBgraRgbChannelCount = 3;
+inline constexpr std::uint8_t kOpaqueAlphaByte = 255u;
+inline constexpr unsigned int kBinomialCenterWeight = 2u;
+inline constexpr unsigned int kBinomialRoundingBias = 2u;
+inline constexpr unsigned int kBinomialKernelSum = 4u;
+
+// Area-average desktop capture by ~8x + two separable [1, 2, 1] / 4 binomial-Gaussian passes
+// for smooth, banding-free 1-mip frosted backdrop fallback.
+inline void downsampleBackdropForSingleMip(const std::uint8_t* src, int srcW, int srcH,
+                                           int& outW, int& outH, std::vector<std::uint8_t>& outBgra) {
+    if (!src || srcW <= 0 || srcH <= 0) {
+        outW = 0;
+        outH = 0;
+        outBgra.clear();
+        return;
+    }
+
+    outW = 1 + (srcW - 1) / kSingleMipDownsampleFactor;
+    outH = 1 + (srcH - 1) / kSingleMipDownsampleFactor;
+    const std::size_t outWsz = static_cast<std::size_t>(outW);
+    const std::size_t outHsz = static_cast<std::size_t>(outH);
+    const std::size_t srcWsz = static_cast<std::size_t>(srcW);
+    std::vector<std::uint8_t> coarse(outWsz * outHsz * kBgraBytesPerPixel, kOpaqueAlphaByte);
+
+    for (int dy = 0; dy < outH; ++dy) {
+        const int y0 = static_cast<int>((static_cast<std::int64_t>(dy) * srcH) / outH);
+        const int y1 = (std::min)(
+            srcH,
+            (std::max)(y0 + 1, static_cast<int>((static_cast<std::int64_t>(dy + 1) * srcH) / outH)));
+        for (int dx = 0; dx < outW; ++dx) {
+            const int x0 = static_cast<int>((static_cast<std::int64_t>(dx) * srcW) / outW);
+            const int x1 = (std::min)(
+                srcW,
+                (std::max)(x0 + 1, static_cast<int>((static_cast<std::int64_t>(dx + 1) * srcW) / outW)));
+            std::uint32_t sumB = 0;
+            std::uint32_t sumG = 0;
+            std::uint32_t sumR = 0;
+            std::uint32_t count = 0;
+            for (int y = y0; y < y1; ++y) {
+                const std::uint8_t* row = src + static_cast<std::size_t>(y) * srcWsz * kBgraBytesPerPixel;
+                for (int x = x0; x < x1; ++x) {
+                    const std::size_t si = static_cast<std::size_t>(x) * kBgraBytesPerPixel;
+                    sumB += row[si + 0];
+                    sumG += row[si + 1];
+                    sumR += row[si + 2];
+                    ++count;
+                }
+            }
+            const std::size_t di =
+                (static_cast<std::size_t>(dy) * outWsz + static_cast<std::size_t>(dx)) * kBgraBytesPerPixel;
+            coarse[di + 0] = static_cast<std::uint8_t>(count ? (sumB + count / 2u) / count : 0u);
+            coarse[di + 1] = static_cast<std::uint8_t>(count ? (sumG + count / 2u) / count : 0u);
+            coarse[di + 2] = static_cast<std::uint8_t>(count ? (sumR + count / 2u) / count : 0u);
+            coarse[di + 3] = kOpaqueAlphaByte;
+        }
+    }
+
+    // Two separable [1, 2, 1] / 4 binomial-Gaussian passes (exact Nyquist zero kills 16px stripe aliasing).
+    std::vector<std::uint8_t> tmp(coarse.size(), kOpaqueAlphaByte);
+    outBgra = std::move(coarse);
+    for (int pass = 0; pass < kSingleMipBinomialPasses; ++pass) {
+        // Horizontal [1, 2, 1] / 4
+        for (int y = 0; y < outH; ++y) {
+            const std::size_t rowOffset = static_cast<std::size_t>(y) * outWsz;
+            for (int x = 0; x < outW; ++x) {
+                const std::size_t xm = static_cast<std::size_t>((std::max)(0, x - 1));
+                const std::size_t xc = static_cast<std::size_t>(x);
+                const std::size_t xp = static_cast<std::size_t>((std::min)(outW - 1, x + 1));
+                const std::size_t im = (rowOffset + xm) * kBgraBytesPerPixel;
+                const std::size_t ic = (rowOffset + xc) * kBgraBytesPerPixel;
+                const std::size_t ip = (rowOffset + xp) * kBgraBytesPerPixel;
+                for (int c = 0; c < kBgraRgbChannelCount; ++c) {
+                    tmp[ic + c] = static_cast<std::uint8_t>(
+                        (outBgra[im + c] + kBinomialCenterWeight * outBgra[ic + c] + outBgra[ip + c]
+                         + kBinomialRoundingBias)
+                        / kBinomialKernelSum);
+                }
+                tmp[ic + kBgraRgbChannelCount] = kOpaqueAlphaByte;
+            }
+        }
+        // Vertical [1, 2, 1] / 4
+        for (int y = 0; y < outH; ++y) {
+            const std::size_t ymRow = static_cast<std::size_t>((std::max)(0, y - 1)) * outWsz;
+            const std::size_t ycRow = static_cast<std::size_t>(y) * outWsz;
+            const std::size_t ypRow = static_cast<std::size_t>((std::min)(outH - 1, y + 1)) * outWsz;
+            for (int x = 0; x < outW; ++x) {
+                const std::size_t xc = static_cast<std::size_t>(x);
+                const std::size_t im = (ymRow + xc) * kBgraBytesPerPixel;
+                const std::size_t ic = (ycRow + xc) * kBgraBytesPerPixel;
+                const std::size_t ip = (ypRow + xc) * kBgraBytesPerPixel;
+                for (int c = 0; c < kBgraRgbChannelCount; ++c) {
+                    outBgra[ic + c] = static_cast<std::uint8_t>(
+                        (tmp[im + c] + kBinomialCenterWeight * tmp[ic + c] + tmp[ip + c]
+                         + kBinomialRoundingBias)
+                        / kBinomialKernelSum);
+                }
+                outBgra[ic + kBgraRgbChannelCount] = kOpaqueAlphaByte;
+            }
+        }
+    }
 }
 
 } // namespace clean

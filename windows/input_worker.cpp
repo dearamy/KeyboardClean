@@ -60,7 +60,8 @@ bool snapshotsEqual(const InputSnapshot& a, const InputSnapshot& b) {
         && a.configuredShortcut == b.configuredShortcut
         && a.sessionShortcut == b.sessionShortcut
         && a.issue == b.issue && a.seconds == b.seconds && a.hold == b.hold
-        && a.sessionId == b.sessionId && a.ackedCancelToken == b.ackedCancelToken
+        && a.sessionId == b.sessionId && a.sessionMonitor == b.sessionMonitor
+        && a.ackedCancelToken == b.ackedCancelToken
         && a.startShortcutAvailable == b.startShortcutAvailable
         && a.recordingActive == b.recordingActive
         && a.recordingPreviewMods == b.recordingPreviewMods
@@ -155,13 +156,14 @@ void InputWorker::run(HANDLE ready) {
             case WM_HOTKEY:
                 if (static_cast<int>(message.wParam) == activeHotkeyId_) {
                     if (!recordingActive_) {
-                        begin(configuredTargets_);
+                        begin(configuredTargets_, nullptr);
                     }
                 }
                 break;
             case startMessage: {
                 const LockTargets t = LockTargets::fromMask(static_cast<std::uint32_t>(message.wParam));
-                begin(t.any() ? t : configuredTargets_);
+                const HMONITOR preferredMonitor = reinterpret_cast<HMONITOR>(message.lParam);
+                begin(t.any() ? t : configuredTargets_, preferredMonitor);
                 break;
             }
             case targetsMessage: {
@@ -251,8 +253,11 @@ void InputWorker::shutdown() {
     thread_.join();
 }
 
-void InputWorker::start(LockTargets targets) {
-    if (threadId_) PostThreadMessageW(threadId_, startMessage, static_cast<WPARAM>(targets.mask()), 0);
+void InputWorker::start(LockTargets targets, HMONITOR preferredMonitor) {
+    if (threadId_) {
+        PostThreadMessageW(threadId_, startMessage, static_cast<WPARAM>(targets.mask()),
+                           reinterpret_cast<LPARAM>(preferredMonitor));
+    }
 }
 
 void InputWorker::setTargets(LockTargets targets) {
@@ -386,11 +391,12 @@ ShortcutUpdateStatus InputWorker::commitShortcut(Shortcut candidate, bool fromRe
     return ShortcutUpdateStatus::applied;
 }
 
-void InputWorker::begin(LockTargets targets) {
+void InputWorker::begin(LockTargets targets, HMONITOR preferredMonitor) {
     if (phase_ != Phase::ready || !targets.any()) return;
     if (recordingActive_) endRecording();
     sessionTargets_ = targets;
     sessionShortcut_ = configuredShortcut_;
+    sessionMonitor_ = preferredMonitor;
     issue_ = Issue::none;
     phase_ = Phase::preparing;
     currentSessionId_ = ++nextSessionId_;
@@ -558,6 +564,7 @@ void InputWorker::end(bool drain) {
         phase_ = Phase::ready;
         sessionTargets_ = configuredTargets_;
         sessionShortcut_ = configuredShortcut_;
+        sessionMonitor_ = nullptr;
         tail_.reset();
         rearm();
     }
@@ -598,6 +605,7 @@ void InputWorker::publishAt(Clock::time_point now, bool force) {
     next.seconds = timeline_ ? timeline_->seconds(now) : 0;
     next.hold = timeline_ ? timeline_->progress(now) : 0;
     next.sessionId = currentSessionId_;
+    next.sessionMonitor = (phase_ == Phase::ready) ? nullptr : sessionMonitor_;
     next.ackedCancelToken = lastCancelToken_;
     next.startShortcutAvailable = !startConflict_;
     next.recordingActive = recordingActive_ && !recordingPendingStop_;
