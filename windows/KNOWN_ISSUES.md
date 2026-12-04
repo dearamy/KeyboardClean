@@ -13,11 +13,36 @@ This document records resolved regression milestones, remaining verification ite
   2. **Veil settle state machine & toolwindow classification** (`windows/window_placement.hpp`, `windows/app.cpp`): Added `classifyVirtualDesktopQuery`, `isMainWindowActiveOnDesktop`, `isToolWindowActiveOnDesktop`, and `evaluateVeilSettleStep` (300ms settle budget) so `WS_EX_TOOLWINDOW` veils returning `TYPE_E_ELEMENTNOTFOUND` are accepted when visible, uncloaked, topmost, and directly below an active topmost HUD; off-desktop veils attempt `MoveWindowToDesktop` and wait through uncloak before falling back to a single recreate; and `StashedHudVerify` preserves `verifySeq` across same-session preparing reveals.
   3. **GDI `LWA_ALPHA` retirement & `WM_QUIT` preservation** (`windows/glass_renderer.cpp`, `windows/app.cpp`): Retired legacy GDI layered frames cleanly via `LWA_ALPHA` without flickering or leaking stale frames across virtual desktops, and ensured WinRT commit message pumping preserves `WM_QUIT` without swallowing shutdown signals.
   4. **`failure_stage` diagnostic logging** (`windows/session.hpp`, `windows/diagnostics.*`, `windows/input_worker.cpp`, `windows/app.cpp`): Packed `RenderFailureStage` (`hudDesktopPlacement`, `veilPlacement`, `frameRetirement`, `frameRender`, `hudVerify`, `prepareTimeout`) into session-cancel payloads so every `render_failed` event records its exact failing stage in diagnostics logs.
-- **Verification status**: Local deterministic CTest suites pass, while the live Windows 11 Build 26300 four-virtual-desktop 94ms `render_failed` fix verification and live GDI presentation check remain **pending interactive verification on `WinSta0\Default`** until executed and observed passing (see Section 3).
+- **Verification status**: Local deterministic CTest suites pass (**5/5**, including active WinRT `WM_QUIT` preservation and first-entry + retired GDI `COMPLEXREGION` clip-coverage checks), while the live Windows 11 Build 26300 four-virtual-desktop 94ms `render_failed` fix verification and live GDI presentation check remain **pending interactive verification on `WinSta0\Default`** until executed and observed passing (see Section 4).
 
 ---
 
-## 2. Round 3 Codex Review Fixes Pending Independent Re-Verification (Prior Rollout)
+## 2. Round 3 Codex Review Fixes Pending Independent 4th-Pass Audit (94ms Reveal Rollout)
+
+### Details
+- **Commit / Files**: `5436d8c` (`windows/glass_renderer.cpp`, `windows/gdi_retirement_tests.cpp`, `windows/window_placement.hpp`, `windows/session_tests.cpp`, `windows/app_ui.hpp`, `windows/app.cpp`, `windows/desktop_test.cpp`) atop `72d3251`, `92e27d1`, and `506b910`.
+- **Items addressed after Codex Sol 6.2 Max Review Round 3**:
+  1. **First-entry clipped GDI draw authorization (`windows/glass_renderer.cpp`, `windows/gdi_retirement_tests.cpp`)**: `GlassRenderer::paintFallbackGdi()` now enforces `GetClipBox(dc, &clipBox) == SIMPLEREGION` full-client coverage and `GdiFlush() != FALSE` for every `fullSurfacePaint == true` call (including initial `!gdiSurfaceHidden_` GDI entry), clears `hasPresentedFrame_` and returns `false` on partial/clipped full paints, and never sets `hasPresentedFrame_ = true` from a partial `fullSurfacePaint == false` `WM_PAINT`. Covered by deterministic first-entry `COMPLEXREGION` `GetDC` and partial-paint assertions in `GlassRendererGdiRetirement`.
+  2. **Recreated veil inheriting destroyed HWND's move target GUID (`windows/app.cpp`, `windows/window_placement.hpp`, `windows/session_tests.cpp`)**: `App::stepPendingVeilSettle()` now clears `hasMoveTargetGuid` and `moveTargetGuid` when recreating the veil HWND (`recoverRecreate`), and `evaluateVeilSettleStep()` treats `prog.recreated` as superseding any prior `moveTargetGuid`. Covered in `CleaningSession`.
+  3. **Late registry move starting past the 360ms cutoff (`windows/app.cpp`)**: `App::executeRevealAction()` (`migrateRegistry`) now rechecks live elapsed time against `kVirtualDesktopRegistryMoveCutoffMs` (and `kVirtualDesktopMaxRegistryMoveRetries`) immediately before `MoveWindowToDesktop`, marking `registryMoveExhausted = true` and returning immediately so late retirement/registry stalls never steal the probe's reveal budget.
+  4. **Post-recovery veil expiry preserving `failHudLost` priority (`windows/app.cpp`)**: `App::stepPendingVeilSettle()` now revalidates `isHwndVisibleOnActiveDesktop(window_) && isHwndTopmost(window_)` via `failExpiredVeilSettle` before emitting post-move or post-recreate expiry, recording `hud_desktop_placement` whenever the HUD itself was lost instead of `veil_placement`.
+  5. **Review R3 Nits (`windows/app_ui.hpp`, `windows/app.cpp`, `windows/desktop_test.cpp`, `windows/glass_renderer.cpp`, `windows/gdi_retirement_tests.cpp`, `windows/window_placement.hpp`)**: Added `queryDeferredShowReplayCount` and asserted `== 1` in `testRevealAndVeilSettleLifecycle` Part 4 (`--test-inject-tray-open-during-render`); added `PeekMessageW(..., WM_QUIT, WM_QUIT, PM_NOREMOVE | PM_QS_POSTMESSAGE)` in `commitWinRtComposition()` plus deterministic `testWinRtCommitPreservesWmQuit()` verified passing on the active WinRT composition path; removed the unused `VirtualDesktopMoveSource` enum.
+
+### Why This Remains Documented Here
+- Per the global review workflow cap (maximum 3 rounds of Codex Review → Fix), three full review-and-fix cycles were completed (`R1 → 92e27d1`, `R2 → 506b910`, `R3 → 5436d8c`) and a 4th Codex review pass was intentionally not started to avoid unbounded review loops.
+- Commit `5436d8c` compiles cleanly across all 8 Release targets with **0 `/W4` warnings** and passes **5/5** local deterministic CTest suites (`CleaningSession`, `InputWorkerTiming`, `CursorWatchPreparation`, `BackdropCapture`, `GlassRendererGdiRetirement`), while `5436d8c` itself has not undergone a 4th independent Codex pass.
+
+### Impact & Workaround
+- **Impact**: Low. All four Round 3 fixes are narrow, defensive state/guard tightening changes with direct deterministic CTest coverage for the GDI coverage, WinRT `WM_QUIT` preservation, and veil recreate policy paths.
+- **Workaround / Verification**: Inspect `git show 5436d8c` for any desired follow-up audit sign-off, and run `KeyboardCleanDesktopTest.exe` (including Part 4 `--test-inject-tray-open-during-render` and `--allow-virtual-desktop-shortcuts`) on a real `WinSta0\Default` Windows 11 session (see Section 4).
+
+### Next Steps
+- Complete the live `WinSta0\Default` verification checklist in Section 4 (including the 4-virtual-desktop shortcut reveal scenario on Build 26300 and `KeyboardCleanDesktopTest.exe --allow-virtual-desktop-shortcuts`).
+- Optionally run a focused audit of `git show 5436d8c` if an independent 4th sign-off is desired.
+
+---
+
+## 3. Round 3 Codex Review Fixes Pending Independent Re-Verification (Prior Rollout)
 
 ### Details
 - **Commits / Files**: `a121c0b` (`windows/glass_renderer.hpp`, `windows/glass_renderer.cpp`, `windows/app.cpp`)
@@ -31,25 +56,25 @@ This document records resolved regression milestones, remaining verification ite
 
 ### Impact & Workaround
 - **Impact**: Low. Normal steady-state rendering (`!surfaceVisualHidden_ && !pendingFirstFrameCommit_`) does not wait on composition commits; the new guards only engage during virtual-desktop frame retirement and post-recovery first frames.
-- **Workaround / Verification**: Exercise virtual-desktop switching and `--test-simulate-device-loss` via `KeyboardCleanDesktopTest.exe` in an interactive Windows 11 session (see Section 3).
+- **Workaround / Verification**: Exercise virtual-desktop switching and `--test-simulate-device-loss` via `KeyboardCleanDesktopTest.exe` in an interactive Windows 11 session (see Section 4).
 
 ### Next Steps
 - Run a focused review of `git show a121c0b` if additional audit sign-off is needed, and execute the live Win11 interactive desktop harness to validate the WinRT commit-wait and recovery paths end-to-end.
 
 ---
 
-## 3. Interactive Desktop Integration Tests & Live Visual QA Pending on Real `WinSta0\Default`
+## 4. Interactive Desktop Integration Tests & Live Visual QA Pending on Real `WinSta0\Default`
 
 ### Details
 - **Deterministic local CTest suites (all 5 run locally)**:
-  - `CleaningSession` (`KeyboardCleanTests`: includes premultiplied full-pixel WARP D3D11 contrast, mipmap & single-mip fallback stripe-banding, DirectWrite + GDI `150x150` / `28 DIP` text fitting, High Contrast system-color pairing, mixed-DPI & virtual-desktop helpers, `classifyVirtualDesktopQuery`, `isMainWindowActiveOnDesktop`, `isToolWindowActiveOnDesktop`, `evaluateRevealStep` including pre-cutoff post-probe handoff, `evaluateVeilSettleStep`, `StashedHudVerify`, `RenderFailureStage` cancel payload roundtrips, production `formatSessionEndJson` exact JSON serialization checks, and `SessionWindowTracker` race sequences)
+  - `CleaningSession` (`KeyboardCleanTests`: includes premultiplied full-pixel WARP D3D11 contrast, mipmap & single-mip fallback stripe-banding, DirectWrite + GDI `150x150` / `28 DIP` text fitting, High Contrast system-color pairing, mixed-DPI & virtual-desktop helpers, `classifyVirtualDesktopQuery`, `isMainWindowActiveOnDesktop`, `isToolWindowActiveOnDesktop`, `evaluateRevealStep` including pre-cutoff post-probe handoff, `evaluateVeilSettleStep` including recreated-veil GUID override and `onCurrent && cloaked` move-fallback recreate, `StashedHudVerify`, `RenderFailureStage` cancel payload roundtrips, production `formatSessionEndJson` exact JSON serialization checks, and `SessionWindowTracker` race sequences)
   - `InputWorkerTiming` (`KeyboardCleanInputWorkerTests`: wait scheduling, sub-ms ceiling, hold/drain timers, `shouldAcceptSessionCancel`, and `RenderFailureStage` cancel payload roundtrips)
   - `CursorWatchPreparation` (`KeyboardCleanCursorTests`)
   - `BackdropCapture` (`KeyboardCleanCaptureTests`)
-  - `GlassRendererGdiRetirement` (`KeyboardCleanRendererTests`: deterministic GDI `LWA_ALPHA` frame retirement checks)
+  - `GlassRendererGdiRetirement` (`KeyboardCleanRendererTests`: deterministic GDI `LWA_ALPHA` frame retirement checks, first-entry and hidden-surface `COMPLEXREGION` clip-coverage checks, disjoint `BeginPaint` checks, and active WinRT `commitWinRtComposition()` `WM_QUIT` preservation checks)
 - **Pending live interactive `WinSta0\Default` suites / checks (pending interactive verification on `WinSta0\Default` until executed and observed passing)**:
   - **Live Windows 11 Build 26300 four-virtual-desktop 94ms `render_failed` fix verification**: Re-running the global shortcut reveal across all four virtual desktops against `.build\windows\Release\KeyboardClean.exe` (and synced `dist\KeyboardClean.exe`) to confirm zero `render_failed` aborts.
-  - `.build\windows\Release\KeyboardCleanDesktopTest.exe .\.build\windows\Release\KeyboardClean.exe` — especially `--allow-virtual-desktop-shortcuts` — covering `STARTF_USESHOWWINDOW` non-activating first show, hidden `--background` first reveal, delayed-reveal (`--test-delay-reveal-ms 250`) preparing-phase `trayOpen` stashed `verifySeq` preservation, `--test-force-veil-settle-timeout` active veil-settle observation, `failure_stage=veil_placement` JSONL verification, and immediate input restoration, WinRT resize & device-loss recovery, multi-monitor / per-monitor DPI placement, two-desktop virtual-desktop migration (including toolwindow veil settle validation and second shortcut re-entry), held-chord Esc, hidden-tray non-activating error notice, held-mouse-capture zero-Ready-paint auto-hide, stale `trayEnd` queue, late `cancelSession` during draining, explicit `trayOpen` during draining, queued `openSettings` during draining, nested lock during `openFromTray` / minimized restore, and worker-independent 2s deadline during UI stall.
+  - `.build\windows\Release\KeyboardCleanDesktopTest.exe .\.build\windows\Release\KeyboardClean.exe` — especially `--allow-virtual-desktop-shortcuts` — covering `STARTF_USESHOWWINDOW` non-activating first show, hidden `--background` first reveal, delayed-reveal (`--test-delay-reveal-ms 250`) preparing-phase `trayOpen` stashed `verifySeq` preservation, in-render `trayOpen` deferral/replay (`--test-inject-tray-open-during-render` with `queryDeferredShowReplayCount == 1`), `--test-force-veil-settle-timeout` active veil-settle observation, `failure_stage=veil_placement` JSONL verification, and immediate input restoration, WinRT resize & device-loss recovery, multi-monitor / per-monitor DPI placement, two-desktop virtual-desktop migration (including toolwindow veil settle validation and second shortcut re-entry), held-chord Esc, hidden-tray non-activating error notice, held-mouse-capture zero-Ready-paint auto-hide, stale `trayEnd` queue, late `cancelSession` during draining, explicit `trayOpen` during draining, queued `openSettings` during draining, nested lock during `openFromTray` / minimized restore, and worker-independent 2s deadline during UI stall.
   - **Live GDI presentation check (pending interactive verification on `WinSta0\Default`)**: Live desktop visual verification of `.build\windows\Release\KeyboardClean.exe` (and synced `dist\KeyboardClean.exe`) under both WinRT Composition and live GDI presentation fallback, comparing Ready, Settings, Keyboard-only Locked, and Full-Lock Keyboard & Pointer against `assets/screenshots/macos-*.png`.
 
 ### Root Cause
