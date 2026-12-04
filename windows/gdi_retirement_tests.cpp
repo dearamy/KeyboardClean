@@ -3,9 +3,11 @@
 #include <objbase.h>
 #include <roapi.h>
 #include <cstdint>
+#include <exception>
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 
 using namespace clean;
 
@@ -13,6 +15,8 @@ namespace {
 
 constexpr wchar_t kWindowClassName[] = L"KeyboardCleanGdiRetirementTestWindow";
 constexpr wchar_t kWindowTitle[] = L"KeyboardClean GDI Retirement Test";
+constexpr wchar_t kWinRtTestWindowClassName[] = L"KeyboardCleanWinRtQuitTestWindow";
+constexpr wchar_t kWinRtTestWindowTitle[] = L"KeyboardClean WinRT Quit Test";
 constexpr int kWindowOriginX = 80;
 constexpr int kWindowOriginY = 80;
 constexpr int kWindowWidthPx = 320;
@@ -25,6 +29,7 @@ constexpr COLORREF kOldMarkerColor = RGB(0xFF, 0x00, 0xFF);
 constexpr BYTE kHiddenAlpha = 0;
 constexpr BYTE kOpaqueAlpha = 255;
 constexpr std::uint32_t kExpectedClearCount = 1;
+constexpr int kTestQuitExitCode = 73;
 constexpr int kMaxPumpMessages = 64;
 constexpr UINT kShowWindowFlags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
 constexpr UINT kHideWindowFlags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_HIDEWINDOW;
@@ -66,19 +71,20 @@ private:
 
 class ScopedWindowClass {
 public:
-    ScopedWindowClass(HINSTANCE instance, WNDPROC proc) : instance_(instance) {
+    ScopedWindowClass(HINSTANCE instance, WNDPROC proc, const wchar_t* className = kWindowClassName)
+        : instance_(instance), className_(className) {
         WNDCLASSEXW wc{};
         wc.cbSize = sizeof(wc);
         wc.lpfnWndProc = proc;
         wc.hInstance = instance_;
-        wc.lpszClassName = kWindowClassName;
+        wc.lpszClassName = className_;
         atom_ = RegisterClassExW(&wc);
-        expect(atom_ != 0, "RegisterClassExW failed for GDI retirement test window");
+        expect(atom_ != 0, "RegisterClassExW failed for renderer test window");
     }
 
     ~ScopedWindowClass() {
         if (atom_ != 0) {
-            UnregisterClassW(kWindowClassName, instance_);
+            UnregisterClassW(className_, instance_);
         }
     }
 
@@ -87,6 +93,7 @@ public:
 
 private:
     HINSTANCE instance_ = nullptr;
+    const wchar_t* className_ = nullptr;
     ATOM atom_ = 0;
 };
 
@@ -251,6 +258,34 @@ void expectLayeredAlpha(HWND hwnd, BYTE expectedAlpha, const char* message) {
     expect(alpha == expectedAlpha, message);
 }
 
+bool paintFallbackWithDisjointComplexClip(
+    HWND hwnd, GlassRenderer& renderer, const GlassViewModel& vm, const GlassLayout& layout) {
+    ScopedWindowDc dc(hwnd);
+    ScopedRegion topLeftRgn(CreateRectRgn(0, 0, kDisjointPatchExtentPx, kDisjointPatchExtentPx));
+    ScopedRegion bottomRightRgn(CreateRectRgn(
+        kWindowWidthPx - kDisjointPatchExtentPx,
+        kWindowHeightPx - kDisjointPatchExtentPx,
+        kWindowWidthPx,
+        kWindowHeightPx));
+    ScopedRegion complexRgn(CreateRectRgn(0, 0, 0, 0));
+    expect(CombineRgn(complexRgn.get(), topLeftRgn.get(), bottomRightRgn.get(), RGN_OR) == COMPLEXREGION,
+           "CombineRgn must produce COMPLEXREGION for disjoint corner rects");
+    expect(SelectClipRgn(dc.get(), complexRgn.get()) == COMPLEXREGION,
+           "SelectClipRgn on GetDC must select COMPLEXREGION");
+
+    RECT clipBox{};
+    expect(GetClipBox(dc.get(), &clipBox) == COMPLEXREGION,
+           "GetClipBox on clipped GetDC must report COMPLEXREGION");
+    expect(clipBox.left <= 0 && clipBox.top <= 0
+           && clipBox.right >= kWindowWidthPx && clipBox.bottom >= kWindowHeightPx,
+           "Clipped GetDC COMPLEXREGION clip box must span full client bounds");
+
+    const bool painted = renderer.paintFallbackGdi(dc.get(), vm, layout, true);
+    expect(SelectClipRgn(dc.get(), nullptr) != ERROR,
+           "Clearing GetDC clip region failed");
+    return painted;
+}
+
 void testGdiFallbackRetirementLifecycle() {
     ScopedRuntimeInit runtimeInit;
 
@@ -284,6 +319,28 @@ void testGdiFallbackRetirementLifecycle() {
     expect(SetWindowPos(hwnd, nullptr, 0, 0, 0, 0, kShowWindowFlags) != FALSE,
            "Initial SetWindowPos(SWP_SHOWWINDOW) failed");
     pumpMessages();
+
+    // First-entry GDI fallback (!isGdiSurfaceHidden && !hasPresentedFrame):
+    // clipped COMPLEXREGION full-surface paint must fail and NOT mark hasPresentedFrame.
+    expect(!renderer.isGdiSurfaceHidden(), "isGdiSurfaceHidden must be false on initial GDI fallback entry");
+    expect(!renderer.hasPresentedFrame(), "hasPresentedFrame must be false before initial GDI render");
+    expect(!paintFallbackWithDisjointComplexClip(hwnd, renderer, lightVm, layout),
+           "Initial clipped GetDC COMPLEXREGION paintFallbackGdi(fullSurfacePaint=true) must return false");
+    expect(!renderer.hasPresentedFrame(),
+           "Initial clipped GetDC COMPLEXREGION paint must keep hasPresentedFrame == false");
+    expect(!renderer.isGdiSurfaceHidden(),
+           "Initial clipped GetDC COMPLEXREGION paint must keep isGdiSurfaceHidden == false");
+
+    // Partial paint on first entry (!isGdiSurfaceHidden && !hasPresentedFrame) must NOT mark hasPresentedFrame.
+    {
+        ScopedWindowDc dc(hwnd);
+        expect(renderer.paintFallbackGdi(dc.get(), lightVm, layout, false),
+               "Initial partial paintFallbackGdi(fullSurfacePaint=false) must succeed");
+    }
+    expect(!renderer.hasPresentedFrame(),
+           "Initial partial paintFallbackGdi(fullSurfacePaint=false) must keep hasPresentedFrame == false");
+    expect(!renderer.isGdiSurfaceHidden(),
+           "Initial partial paintFallbackGdi(fullSurfacePaint=false) must keep isGdiSurfaceHidden == false");
 
     expect(renderer.render(lightVm, layout), "Initial light GDI fallback render failed");
     expect(renderer.hasPresentedFrame(), "hasPresentedFrame must be true after initial GDI render");
@@ -366,33 +423,8 @@ void testGdiFallbackRetirementLifecycle() {
 
     // Clipped GetDC simulating COMPLEXREGION (two disjoint corner rects spanning full client bounds)
     // must report failure for full-surface paint and keep the GDI surface hidden.
-    {
-        ScopedWindowDc dc(hwnd);
-        ScopedRegion topLeftRgn(CreateRectRgn(0, 0, kDisjointPatchExtentPx, kDisjointPatchExtentPx));
-        ScopedRegion bottomRightRgn(CreateRectRgn(
-            kWindowWidthPx - kDisjointPatchExtentPx,
-            kWindowHeightPx - kDisjointPatchExtentPx,
-            kWindowWidthPx,
-            kWindowHeightPx));
-        ScopedRegion complexRgn(CreateRectRgn(0, 0, 0, 0));
-        expect(CombineRgn(complexRgn.get(), topLeftRgn.get(), bottomRightRgn.get(), RGN_OR) == COMPLEXREGION,
-               "CombineRgn must produce COMPLEXREGION for disjoint corner rects");
-        expect(SelectClipRgn(dc.get(), complexRgn.get()) == COMPLEXREGION,
-               "SelectClipRgn on GetDC must select COMPLEXREGION");
-
-        RECT clipBox{};
-        expect(GetClipBox(dc.get(), &clipBox) == COMPLEXREGION,
-               "GetClipBox on clipped GetDC must report COMPLEXREGION");
-        expect(clipBox.left <= 0 && clipBox.top <= 0
-               && clipBox.right >= kWindowWidthPx && clipBox.bottom >= kWindowHeightPx,
-               "Clipped GetDC COMPLEXREGION clip box must span full client bounds");
-
-        const bool clippedFullPaintOk = renderer.paintFallbackGdi(dc.get(), darkVm, layout, true);
-        expect(SelectClipRgn(dc.get(), nullptr) != ERROR,
-               "Clearing GetDC clip region failed");
-        expect(!clippedFullPaintOk,
-               "Clipped GetDC COMPLEXREGION paintFallbackGdi(fullSurfacePaint=true) must return false");
-    }
+    expect(!paintFallbackWithDisjointComplexClip(hwnd, renderer, darkVm, layout),
+           "Clipped GetDC COMPLEXREGION paintFallbackGdi(fullSurfacePaint=true) must return false");
     expectLayeredAlpha(hwnd, kHiddenAlpha, "Clipped GetDC COMPLEXREGION must keep LWA_ALPHA == 0");
     expect(renderer.isGdiSurfaceHidden(), "Clipped GetDC COMPLEXREGION must keep isGdiSurfaceHidden == true");
     expect(!renderer.hasPresentedFrame(), "Clipped GetDC COMPLEXREGION must keep hasPresentedFrame == false");
@@ -428,11 +460,91 @@ void testGdiFallbackRetirementLifecycle() {
            "clearPresentedFrame after shutdown must return false safely");
 }
 
+void testWinRtCommitPreservesWmQuit() {
+    std::exception_ptr threadError;
+    std::thread worker([&]() {
+        try {
+            ScopedRuntimeInit runtimeInit;
+
+            HINSTANCE instance = GetModuleHandleW(nullptr);
+            ScopedWindowClass windowClass(instance, testWindowProc, kWinRtTestWindowClassName);
+            ScopedHwnd window(CreateWindowExW(
+                0,
+                kWinRtTestWindowClassName,
+                kWinRtTestWindowTitle,
+                WS_POPUP,
+                kWindowOriginX,
+                kWindowOriginY,
+                kWindowWidthPx,
+                kWindowHeightPx,
+                nullptr,
+                nullptr,
+                instance,
+                nullptr));
+            HWND hwnd = window.get();
+
+            GlassRenderer renderer;
+            expect(renderer.initialize(hwnd, kWindowWidthPx, kWindowHeightPx, kWindowDpi),
+                   "GlassRenderer::initialize failed for WinRT WM_QUIT test");
+
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            pumpMessages();
+
+            if (GlassRenderer::isWin11HostBackdropSupported()) {
+                expect(!renderer.isUsingGdiFallback(),
+                       "WinRT WM_QUIT test expected GPU pipeline (not GDI fallback) on Windows 11");
+                expect(renderer.isUsingWinRtComp(),
+                       "WinRT WM_QUIT test expected active WinRT composition on Windows 11");
+            }
+
+            if (!renderer.isUsingWinRtComp()) {
+                std::cout << "WinRT WM_QUIT preservation test skipped: WinRT composition unavailable on this host.\n";
+                renderer.shutdown();
+                return;
+            }
+
+            const GlassLayout layout = makeLayout();
+            const GlassViewModel lightVm = makeViewModel(false);
+
+            expect(renderer.render(lightVm, layout), "Initial WinRT render failed");
+            expect(renderer.hasPresentedFrame(), "hasPresentedFrame must be true after WinRT render");
+
+            PostQuitMessage(kTestQuitExitCode);
+            const bool cleared = renderer.clearPresentedFrame();
+            expect(!cleared, "clearPresentedFrame must return false when WM_QUIT is pending");
+            expect(renderer.hasPresentedFrame(),
+                   "hasPresentedFrame must remain true when WinRT commit aborts due to pending WM_QUIT");
+            expect(renderer.presentedFrameClearCount() == 0,
+                   "presentedFrameClearCount must remain 0 when WinRT commit aborts due to pending WM_QUIT");
+            expect(!renderer.render(lightVm, layout),
+                   "render must fail closed once WM_QUIT has been observed");
+
+            MSG quitMsg{};
+            expect(PeekMessageW(&quitMsg, nullptr, WM_QUIT, WM_QUIT, PM_REMOVE) != FALSE,
+                   "Pending WM_QUIT must be preserved in the thread message queue");
+            expect(quitMsg.message == WM_QUIT,
+                   "Dequeued quit message must have message == WM_QUIT");
+            expect(static_cast<int>(quitMsg.wParam) == kTestQuitExitCode,
+                   "Preserved WM_QUIT wParam must match kTestQuitExitCode");
+
+            renderer.shutdown();
+            std::cout << "WinRT commit WM_QUIT preservation test passed on active WinRT composition path.\n";
+        } catch (...) {
+            threadError = std::current_exception();
+        }
+    });
+    worker.join();
+    if (threadError) {
+        std::rethrow_exception(threadError);
+    }
+}
+
 } // namespace
 
 int main() {
     try {
         testGdiFallbackRetirementLifecycle();
+        testWinRtCommitPreservesWmQuit();
         std::cout << "All GDI retirement tests passed.\n";
         return 0;
     } catch (const std::exception& ex) {

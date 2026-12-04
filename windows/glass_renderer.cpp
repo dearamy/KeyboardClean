@@ -581,6 +581,17 @@ void GlassRenderer::resetWinRtCompTree() {
 
 bool GlassRenderer::commitWinRtComposition() {
     if (!hwnd_ || quitObserved_ || committingComposition_ || !compositor_) return false;
+    const auto observePendingQuit = [&]() -> bool {
+        MSG quitMsg{};
+        if (PeekMessageW(&quitMsg, nullptr, WM_QUIT, WM_QUIT, PM_NOREMOVE | PM_QS_POSTMESSAGE) != FALSE) {
+            quitObserved_ = true;
+            return true;
+        }
+        return false;
+    };
+    if (observePendingQuit()) {
+        return false;
+    }
     ScopedBoolFlag commitGuard(committingComposition_);
 
     ComPtr<WUC::ICompositor5> comp5;
@@ -606,6 +617,9 @@ bool GlassRenderer::commitWinRtComposition() {
     const DWORD selfTid = GetCurrentThreadId();
     const ULONGLONG deadline = GetTickCount64() + kWinRtCommitTimeoutMs;
     for (;;) {
+        if (observePendingQuit()) {
+            return false;
+        }
         if (WaitForSingleObject(handler->event(), 0) == WAIT_OBJECT_0) {
             break;
         }
@@ -629,7 +643,7 @@ bool GlassRenderer::commitWinRtComposition() {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
                 dispatched = true;
-                if (!hwnd_ || quitObserved_) {
+                if (!hwnd_ || quitObserved_ || observePendingQuit()) {
                     return false;
                 }
                 if (WaitForSingleObject(handler->event(), 0) == WAIT_OBJECT_0
@@ -637,7 +651,7 @@ bool GlassRenderer::commitWinRtComposition() {
                     break;
                 }
             }
-            if (!hwnd_ || quitObserved_) {
+            if (!hwnd_ || quitObserved_ || observePendingQuit()) {
                 return false;
             }
             if (WaitForSingleObject(handler->event(), 0) == WAIT_OBJECT_0
@@ -646,7 +660,7 @@ bool GlassRenderer::commitWinRtComposition() {
             }
         }
 
-        if (!hwnd_ || quitObserved_) {
+        if (!hwnd_ || quitObserved_ || observePendingQuit()) {
             return false;
         }
         if (WaitForSingleObject(handler->event(), 0) == WAIT_OBJECT_0) {
@@ -665,7 +679,7 @@ bool GlassRenderer::commitWinRtComposition() {
         }
     }
 
-    if (!hwnd_ || quitObserved_) {
+    if (!hwnd_ || quitObserved_ || observePendingQuit()) {
         return false;
     }
     if (WaitForSingleObject(handler->event(), 0) != WAIT_OBJECT_0) {
@@ -4415,7 +4429,7 @@ bool GlassRenderer::paintFallbackGdi(HDC dc, const GlassViewModel& vm, const Gla
     }
 
     bool fullCoverage = fullSurfacePaint;
-    if (fullCoverage && gdiSurfaceHidden_) {
+    if (fullCoverage) {
         RECT clipBox{};
         const int clipType = GetClipBox(dc, &clipBox);
         fullCoverage = (clipType == SIMPLEREGION)
@@ -4455,11 +4469,16 @@ bool GlassRenderer::paintFallbackGdi(HDC dc, const GlassViewModel& vm, const Gla
         return blitted != FALSE;
     }
 
-    if (blitted != FALSE) {
-        hasPresentedFrame_ = true;
-        return true;
+    if (fullSurfacePaint) {
+        if (blitted != FALSE && flushed != FALSE && fullCoverage) {
+            hasPresentedFrame_ = true;
+            return true;
+        }
+        hasPresentedFrame_ = false;
+        return false;
     }
-    return false;
+
+    return blitted != FALSE;
 }
 
 }

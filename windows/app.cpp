@@ -589,6 +589,7 @@ private:
     bool renderInProgress_ = false;
     bool deferredRenderRequested_ = false;
     std::uint32_t readyFramePaintCount_ = 0;
+    std::uint32_t deferredShowReplayCount_ = 0;
     bool testInjectedLockBeforeRestoreOnce_ = false;
     bool testInjectedLockDuringOpenOnce_ = false;
     bool testInjectedTrayOpenDuringRenderOnce_ = false;
@@ -971,6 +972,12 @@ void App::stepPendingVeilSettle() {
             worker_.cancelSession(expectedSid, Issue::renderFailed, stage);
         }
     };
+    const auto failExpiredVeilSettle = [&]() {
+        const bool hudOk = isHwndVisibleOnActiveDesktop(window_) && isHwndTopmost(window_);
+        if (!stillOwnsSettle()) return;
+        failVeilSettle(hudOk ? RenderFailureStage::veilPlacement
+                             : RenderFailureStage::hudDesktopPlacement);
+    };
 
     const VeilSettleAction action = evaluateVeilSettleStep(obs, pendingVeilSettle_.progress);
     switch (action) {
@@ -1006,7 +1013,7 @@ void App::stepPendingVeilSettle() {
         if (!stillOwnsSettle()) return;
         const ULONGLONG postMoveNow = GetTickCount64();
         if (pendingVeilSettle_.deadlineTick > 0 && postMoveNow >= pendingVeilSettle_.deadlineTick) {
-            failVeilSettle(RenderFailureStage::veilPlacement);
+            failExpiredVeilSettle();
             return;
         }
         pendingVeilSettle_.progress.moveCallFailed = !moved || FAILED(hr);
@@ -1020,6 +1027,8 @@ void App::stepPendingVeilSettle() {
 
     case VeilSettleAction::recoverRecreate: {
         pendingVeilSettle_.progress.recreated = true;
+        pendingVeilSettle_.progress.hasMoveTargetGuid = false;
+        pendingVeilSettle_.progress.moveTargetGuid = {};
         recreateVeilWindow();
         if (!stillOwnsSettle()) return;
         if (veil_) {
@@ -1036,7 +1045,7 @@ void App::stepPendingVeilSettle() {
         }
         if (!stillOwnsSettle()) return;
         if (pendingVeilSettle_.deadlineTick > 0 && GetTickCount64() >= pendingVeilSettle_.deadlineTick) {
-            failVeilSettle(RenderFailureStage::veilPlacement);
+            failExpiredVeilSettle();
             return;
         }
         return;
@@ -1963,6 +1972,15 @@ void App::executeRevealAction(std::uint64_t gen) {
             pendingReveal_.progress.registryMoveExhausted = true;
             return;
         }
+        const ULONGLONG preMoveNow = GetTickCount64();
+        const DWORD preMoveElapsedMs = (preMoveNow >= pendingReveal_.startTick)
+            ? static_cast<DWORD>(std::min<ULONGLONG>(preMoveNow - pendingReveal_.startTick, kVirtualDesktopRevealDeadlineMs))
+            : 0;
+        if (preMoveElapsedMs >= kVirtualDesktopRegistryMoveCutoffMs
+            || pendingReveal_.progress.registryMoveAttempts >= kVirtualDesktopMaxRegistryMoveRetries) {
+            pendingReveal_.progress.registryMoveExhausted = true;
+            return;
+        }
         HRESULT moveHr = E_FAIL;
         const bool moved = moveHwndToVirtualDesktopId(window_, regGuid, &moveHr);
         if (!stillOwnsValidBeforeDeadline()) return;
@@ -2661,6 +2679,7 @@ App::RenderFrameResult App::renderCurrentFrame(bool callerHandlesStashedVerify) 
                  deferred.isNewSessionForHud);
         }
         if (activeRevealGeneration_ != genBefore) {
+            ++deferredShowReplayCount_;
             return RenderFrameResult::deferred;
         }
     }
@@ -4202,6 +4221,7 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
         case queryPendingRevealActive: return pendingReveal_.active ? 1 : 0;
         case queryPendingVeilSettleActive: return pendingVeilSettle_.active ? 1 : 0;
         case queryStashedVerifyActive: return stashedVerify_.active ? 1 : 0;
+        case queryDeferredShowReplayCount: return static_cast<LRESULT>(deferredShowReplayCount_);
         default: return 0;
         }
 

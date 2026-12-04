@@ -49,14 +49,6 @@ inline constexpr std::size_t kGuidByteHexDigits = 2;
 inline constexpr int kHexAlphaValueBase = 10;
 inline constexpr unsigned int kBitsPerHexNibble = 4;
 
-enum class VirtualDesktopMoveSource {
-    alreadyOnCurrent,
-    registryGuid,
-    ownWindowGuid,
-    probeWindowGuid,
-    failed
-};
-
 [[nodiscard]] constexpr bool guidsEqual(const GUID& a, const GUID& b) noexcept {
     if (a.Data1 != b.Data1 || a.Data2 != b.Data2 || a.Data3 != b.Data3) {
         return false;
@@ -383,7 +375,8 @@ struct VeilProgress {
     const bool veilActive = isToolWindowActiveOnDesktop(
         obs.visible, obs.iconic, obs.cloaked, obs.isToolWindow,
         obs.hudVisibleOnActiveDesktop, obs.topmost, obs.directlyBelowHud, obs.presence);
-    const bool destGuidOk = !prog.hasMoveTargetGuid
+    const bool destGuidOk = prog.recreated
+        || !prog.hasMoveTargetGuid
         || !obs.hasActualDesktopGuid
         || guidsEqual(obs.actualDesktopGuid, prog.moveTargetGuid);
     if (veilActive && destGuidOk) {

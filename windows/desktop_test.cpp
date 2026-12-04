@@ -2539,6 +2539,8 @@ void testRevealAndVeilSettleLifecycle(const wchar_t* exe, HWND probe) {
 
         require(until([&] { return locked(app.window) && IsWindowVisible(app.window); }, kLockEnterTimeout),
                 "In-render openFromTray during renderInProgress_ lost stashed verifySeq or prevented transition to locked");
+        require(queryState(app.window, clean::queryDeferredShowReplayCount) == 1,
+                "In-render trayOpen test did not defer and replay the injected openFromTray request");
         require(isTopmost(app.window),
                 "Locked HUD after in-render trayOpen was not WS_EX_TOPMOST");
         require(GetForegroundWindow() == probe,

@@ -2387,6 +2387,22 @@ void testVirtualDesktopRevealVeilAndCancelPayload() {
         staleGuidProg.moveTargetGuid = kDesktop2;
         expect(evaluateVeilSettleStep(staleGuidObs, staleGuidProg) == VeilSettleAction::recoverRecreate,
                "Veil with stale pre-move actualDesktopGuid at kVeilMoveFallbackAfterMs must trigger recoverRecreate");
+
+        // Defense-in-depth after recoverRecreate: recreated veil on Desktop1 (different from old moveTargetGuid Desktop2)
+        // must still wait while cloaked, then settle once uncloaked BOTH even if hasMoveTargetGuid remained set AND when cleared.
+        staleGuidProg.recreated = true;
+        staleGuidObs.elapsedMs = kVeilSettleDeadlineMs - kOneMs;
+        staleGuidObs.cloaked = true;
+        expect(evaluateVeilSettleStep(staleGuidObs, staleGuidProg) == VeilSettleAction::wait,
+               "Recreated veil still cloaked on Desktop1 must wait even with stale moveTargetGuid");
+
+        staleGuidObs.cloaked = false;
+        expect(evaluateVeilSettleStep(staleGuidObs, staleGuidProg) == VeilSettleAction::settled,
+               "Recreated active uncloaked veil on Desktop1 must settle even if stale hasMoveTargetGuid remained set");
+
+        staleGuidProg.hasMoveTargetGuid = false;
+        expect(evaluateVeilSettleStep(staleGuidObs, staleGuidProg) == VeilSettleAction::settled,
+               "Recreated active uncloaked veil on Desktop1 must settle when hasMoveTargetGuid is cleared");
     }
 
     // 5. StashedHudVerify & RenderFailureStage cancel payload
