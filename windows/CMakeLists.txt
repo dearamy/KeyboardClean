@@ -57,7 +57,7 @@ if(BUILD_TESTING)
   add_executable(KeyboardCleanDesktopTest desktop_test.cpp)
   target_link_libraries(KeyboardCleanDesktopTest PRIVATE user32 shell32 ole32 oleaut32 uuid uiautomationcore dwmapi)
   add_executable(KeyboardCleanRendererTests gdi_retirement_tests.cpp glass_renderer.cpp KeyboardClean.rc)
-  add_dependencies(KeyboardCleanRendererTests KeyboardCleanShaders)
+  add_dependencies(KeyboardCleanRendererTests KeyboardCleanShaders KeyboardClean)
   target_include_directories(KeyboardCleanRendererTests PRIVATE "${GENERATED_SHADER_DIR}")
   target_link_libraries(KeyboardCleanRendererTests PRIVATE
     user32 gdi32 ole32 oleaut32 uuid dwmapi d2d1 dwrite d3d11 d3dcompiler dxgi dcomp dxguid runtimeobject coremessaging windowscodecs

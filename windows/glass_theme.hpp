@@ -129,9 +129,10 @@ inline constexpr float kRec709LumaR = 0.2126f;
 inline constexpr float kRec709LumaG = 0.7152f;
 inline constexpr float kRec709LumaB = 0.0722f;
 
-// Blur calibration (DIP)
+// Blur calibration (DIP), empirically verified on Windows 11 Build 26300 (2560x1440 @ 1x):
+// D2D OpticsFxNode vs WARP HLSL Capture matches within 0.43-2.77 DIP at 96 DPI (30.75 vs 32.49 Dark, 25.08 vs 27.07 Light) and 144 DPI (30.57 vs 31.00 Dark, 24.97 vs 27.73 Light).
+// Bare HostBackdropBrush pre-blurs ~75.5 px (sigma ~29.5 px) on Build 26300; +10.2 DIP adds in quadrature (+2.6 px / +3.5% Light 96 DPI), keeps frosted blur on non-pre-blurring builds, and yields 0.35-0.70/255 live DWM plateau parity vs LiveCaptureHlsl.
 inline constexpr float kHostBackdropBlurDip = 10.2f;
-inline constexpr float kPanelFrostedBlurDip = 11.0f;
 
 // Dark luminosity-guarded backdrop transfer & frosted wash/layer alphas
 inline constexpr float kDarkTransferAmplitude = 0.395f;

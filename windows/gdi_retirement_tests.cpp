@@ -1,7 +1,9 @@
+#include "app_ui.hpp"
 #include "glass_renderer.hpp"
 #include "liquid_glass_shader.hpp"
 #include "liquid_glass_bytecode.hpp"
 #include <windows.h>
+#include <dwmapi.h>
 #include <objbase.h>
 #include <roapi.h>
 #include <algorithm>
@@ -10,10 +12,14 @@
 #include <cstdint>
 #include <cstring>
 #include <exception>
+#include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -29,12 +35,19 @@ constexpr wchar_t kWinRtBackdropTestWindowClassName[] = L"KeyboardCleanWinRtBack
 constexpr wchar_t kWinRtBackdropTestWindowTitle[] = L"KeyboardClean WinRT Backdrop Test";
 constexpr wchar_t kWinRtFaultTestWindowClassName[] = L"KeyboardCleanWinRtFaultTestWindow";
 constexpr wchar_t kWinRtFaultTestWindowTitle[] = L"KeyboardClean WinRT Fault Test";
+constexpr wchar_t kCalibBgWindowClassName[] = L"KeyboardCleanBlurCalibSplitBgWindow";
+constexpr wchar_t kCalibBgWindowTitle[] = L"KeyboardClean Blur Calibration Split Backdrop";
+constexpr wchar_t kCalibTargetWindowClassName[] = L"KeyboardCleanBlurCalibTargetWindow";
+constexpr wchar_t kCalibTargetWindowTitle[] = L"KeyboardClean Blur Calibration Target";
 constexpr int kWindowOriginX = 80;
 constexpr int kWindowOriginY = 80;
 constexpr int kWindowWidthPx = 320;
 constexpr int kWindowHeightPx = 240;
+constexpr int kResizeMicroWidthPx = 200;
+constexpr int kResizeMicroHeightPx = 200;
 constexpr int kWindowDpi = 96;
 constexpr int kHighDpi = 144;
+constexpr float kDpiBaseFloat = 96.0f;
 constexpr int kPendingSuccessPolls = 2;
 constexpr int kStalePendingPolls = 3;
 constexpr int kNoPendingPolls = 0;
@@ -45,6 +58,21 @@ constexpr ULONGLONG kIdlePendingTimeoutMs = 150;
 constexpr ULONGLONG kIdlePostExpiryQuietMs = 150;
 constexpr ULONGLONG kIdleLoopSafetyTimeoutMs = 1500;
 constexpr int kMaxDwmOptOutRetryFailures = 3;
+constexpr int kDwmOptOutPostCapFrames = 3;
+constexpr int kBrushBindFailuresForBlurOnlyStepDown = 2;
+constexpr int kTotalBrushBindRetryBudget = 6;
+constexpr DWORD kAppLaunchTimeoutMs = 4000;
+constexpr DWORD kAppStatePollMs = 15;
+constexpr DWORD kAppIdleSettleMs = 60;
+constexpr DWORD kAppIdleSpinCheckMs = 200;
+constexpr DWORD kAppCloseTimeoutMs = 3000;
+constexpr DWORD kAppTerminateWaitMs = 1000;
+constexpr DWORD kAppExpectedExitCode = 0;
+constexpr int kAppChildFailCountTransient = 1;
+constexpr int kAppChildFailCountStepDown = 2;
+constexpr wchar_t kAppExeFileName[] = L"KeyboardClean.exe";
+constexpr wchar_t kAppSuffixTransientPrefix[] = L"putbrush1_";
+constexpr wchar_t kAppSuffixStepDownPrefix[] = L"putbrush2_";
 constexpr std::uint8_t kBlackChannelByte = 0u;
 constexpr std::uint8_t kWhiteChannelByte = 255u;
 constexpr std::uint32_t kMinInitialHostBackdropBindCount = 1;
@@ -52,8 +80,55 @@ constexpr DWORD kHostBackdropSettlePollMs = 10;
 constexpr ULONGLONG kHostBackdropSettleTimeoutMs = 2000;
 constexpr int kParityFrameWidthPx = 680;
 constexpr int kParityFrameHeightPx = 588;
+constexpr int kParityFrameWidth144Px = 1020;
+constexpr int kParityFrameHeight144Px = 882;
 constexpr int kGraphPatchSizePx = 128;
 constexpr int kGraphPatchCenterPx = kGraphPatchSizePx / 2;
+constexpr int kSplitEdgePatchWidthPx = 256;
+constexpr int kSplitEdgePatchHeightPx = 128;
+constexpr int kSplitEdgeSeamX = kSplitEdgePatchWidthPx / 2;
+constexpr int kSplitEdgeBandTopY = 48;
+constexpr int kSplitEdgeBandBottomY = 80;
+constexpr int kSplitEdgeLeftPlateauBegin = 8;
+constexpr int kSplitEdgeLeftPlateauEnd = 48;
+constexpr int kSplitEdgeRightPlateauBegin = 208;
+constexpr int kSplitEdgeRightPlateauEnd = 248;
+constexpr int kWarpSplitLeftPlateauBeginDip = 80;
+constexpr int kWarpSplitLeftPlateauEndDip = 180;
+constexpr int kWarpSplitRightPlateauBeginDip = 500;
+constexpr int kWarpSplitRightPlateauEndDip = 600;
+constexpr int kWarpSplitBandHalfHeightDip = 16;
+constexpr double kEdgeLowFraction = 0.10;
+constexpr double kEdgeMidFraction = 0.50;
+constexpr double kEdgeHighFraction = 0.90;
+constexpr double kEdgeMinSpan = 1e-4;
+constexpr double kEdgeInterpEpsilon = 1e-9;
+constexpr double kWinRtMinSpreadDip = 16.0;
+constexpr double kWinRtMaxSpreadDip = 34.0;
+constexpr double kMaxWinRtDpiSpreadDeltaDip = 1.5;
+constexpr double kMaxWarpDpiSpreadDeltaDip = 2.5;
+constexpr double kMaxWinRtVsCaptureSpreadDeltaDip = 3.5;
+constexpr int kCalibBgWidthPx = 1120;
+constexpr int kCalibBgHeightPx = 960;
+constexpr int kCalibPlateauNearDip = 120;
+constexpr int kCalibPlateauFarDip = 180;
+constexpr float kCalibBandCtaPadDip = 26.0f;
+constexpr float kCalibBandFooterPadDip = 22.0f;
+constexpr float kCalibMinBandHeightDip = 12.0f;
+constexpr DWORD kCalibBgSettleSleepMs = 120;
+constexpr DWORD kCalibModeSettleSleepMs = 80;
+constexpr ULONGLONG kCalibCaptureWaitTimeoutMs = 1500;
+constexpr DWORD kCalibCapturePollMs = 40;
+constexpr UINT kCalibBackdropReadyMsg = WM_APP + 77;
+constexpr std::string_view kCalibFlagArg = "--calibrate-blur";
+constexpr double kCalibMaxLivePlateauDeltaRgb = 2.0;
+constexpr double kCalibCaptureMinSpreadDip = 22.0;
+constexpr double kCalibCaptureMaxSpreadDip = 36.0;
+constexpr double kCalibMaxCaptureDpiDeltaDip = 1.5;
+constexpr int kCalibReportDecimalPrecision = 2;
+constexpr double kRec709LumaRDouble = 0.2126;
+constexpr double kRec709LumaGDouble = 0.7152;
+constexpr double kRec709LumaBDouble = 0.0722;
 constexpr std::size_t kBgraBytesPerPixel = 4;
 constexpr std::size_t kBgraBlueOffset = 0;
 constexpr std::size_t kBgraGreenOffset = 1;
@@ -362,6 +437,146 @@ void expectPostPresentDwmOptOutOrder(const std::vector<HostBackdropOp>& ops, con
            message);
 }
 
+void expectPostPresentGeometryUpdateOrder(const std::vector<HostBackdropOp>& ops, const char* message) {
+    const auto idxPresent = findOpIndex(ops, HostBackdropOp::present);
+    const auto idxFlush = findOpIndex(ops, HostBackdropOp::dwmFlush);
+    const auto idxGeom = findOpIndex(ops, HostBackdropOp::updateGeometry);
+    const auto idxCommit = findOpIndex(ops, HostBackdropOp::commitPostPresent);
+    expect(idxPresent.has_value() && idxFlush.has_value() && idxGeom.has_value() && idxCommit.has_value()
+           && *idxPresent < *idxFlush && *idxFlush < *idxGeom && *idxGeom < *idxCommit,
+           message);
+}
+
+struct EdgeSpreadMetrics {
+    double x10 = 0.0;
+    double x90 = 0.0;
+    double spreadPx = 0.0;
+    double leftVal = 0.0;
+    double rightVal = 0.0;
+};
+
+[[nodiscard]] std::vector<double> extractHorizontalLumaProfile(
+    const std::vector<std::uint8_t>& bgra,
+    int width,
+    int height,
+    int yBegin,
+    int yEnd) {
+    expect(width > 0 && height > 0 && yBegin >= 0 && yEnd > yBegin && yEnd <= height,
+           "Invalid vertical band for horizontal luma profile extraction");
+    const std::size_t expectedBytes =
+        static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * kBgraBytesPerPixel;
+    expect(bgra.size() == expectedBytes,
+           "BGRA buffer size mismatch in extractHorizontalLumaProfile");
+
+    std::vector<double> profile(static_cast<std::size_t>(width), 0.0);
+    const double rowCount = static_cast<double>(yEnd - yBegin);
+    for (int y = yBegin; y < yEnd; ++y) {
+        const std::size_t rowOff =
+            static_cast<std::size_t>(y) * static_cast<std::size_t>(width) * kBgraBytesPerPixel;
+        for (int x = 0; x < width; ++x) {
+            const std::size_t pxOff = rowOff + static_cast<std::size_t>(x) * kBgraBytesPerPixel;
+            const double b = static_cast<double>(bgra[pxOff + kBgraBlueOffset]);
+            const double g = static_cast<double>(bgra[pxOff + kBgraGreenOffset]);
+            const double r = static_cast<double>(bgra[pxOff + kBgraRedOffset]);
+            profile[static_cast<std::size_t>(x)] +=
+                kRec709LumaRDouble * r + kRec709LumaGDouble * g + kRec709LumaBDouble * b;
+        }
+    }
+    for (double& v : profile) {
+        v /= rowCount;
+    }
+    return profile;
+}
+
+[[nodiscard]] EdgeSpreadMetrics measureEdgeSpread10To90(
+    const std::vector<double>& profile,
+    int leftBegin,
+    int leftEnd,
+    int rightBegin,
+    int rightEnd,
+    const char* context) {
+    const int n = static_cast<int>(profile.size());
+    expect(n >= 4 && leftBegin >= 0 && leftEnd > leftBegin
+           && rightBegin > leftEnd && rightEnd > rightBegin && rightEnd <= n,
+           context);
+
+    double leftSum = 0.0;
+    for (int x = leftBegin; x < leftEnd; ++x) {
+        leftSum += profile[static_cast<std::size_t>(x)];
+    }
+    double rightSum = 0.0;
+    for (int x = rightBegin; x < rightEnd; ++x) {
+        rightSum += profile[static_cast<std::size_t>(x)];
+    }
+
+    EdgeSpreadMetrics out{};
+    out.leftVal = leftSum / static_cast<double>(leftEnd - leftBegin);
+    out.rightVal = rightSum / static_cast<double>(rightEnd - rightBegin);
+    const double span = out.rightVal - out.leftVal;
+    expect(span > kEdgeMinSpan, context);
+
+    const double t10 = out.leftVal + kEdgeLowFraction * span;
+    const double t50 = out.leftVal + kEdgeMidFraction * span;
+    const double t90 = out.leftVal + kEdgeHighFraction * span;
+
+    const auto interpolateCrossing = [&](int x, double threshold) -> double {
+        const double v0 = profile[static_cast<std::size_t>(x)];
+        const double v1 = profile[static_cast<std::size_t>(x + 1)];
+        const double denom = v1 - v0;
+        const double frac = (std::fabs(denom) > kEdgeInterpEpsilon) ? ((threshold - v0) / denom) : 0.0;
+        return static_cast<double>(x) + std::clamp(frac, 0.0, 1.0);
+    };
+
+    // Anchor at the 50% crossing inside [leftEnd, rightBegin), then walk outward so any
+    // tiny micro-grain ripple in the far-field plateaus never corrupts x10 or x90.
+    int midIdx = -1;
+    for (int x = leftEnd; x < rightBegin; ++x) {
+        if (profile[static_cast<std::size_t>(x)] >= t50) {
+            midIdx = x;
+            break;
+        }
+    }
+    expect(midIdx >= leftEnd, context);
+
+    std::optional<double> foundX10;
+    const int x10Start = std::max(leftBegin, midIdx - 1);
+    for (int x = x10Start; x >= leftBegin; --x) {
+        const double v0 = profile[static_cast<std::size_t>(x)];
+        const double v1 = profile[static_cast<std::size_t>(x + 1)];
+        if (v0 <= t10 && v1 >= t10) {
+            foundX10 = interpolateCrossing(x, t10);
+            break;
+        }
+    }
+    if (!foundX10.has_value()) {
+        for (int x = leftBegin; x + 1 < rightEnd; ++x) {
+            const double v0 = profile[static_cast<std::size_t>(x)];
+            const double v1 = profile[static_cast<std::size_t>(x + 1)];
+            if (v0 <= t10 && v1 >= t10) {
+                foundX10 = interpolateCrossing(x, t10);
+                break;
+            }
+        }
+    }
+
+    std::optional<double> foundX90;
+    const int x90Start = std::max(leftBegin, midIdx - 1);
+    for (int x = x90Start; x + 1 < rightEnd; ++x) {
+        const double v0 = profile[static_cast<std::size_t>(x)];
+        const double v1 = profile[static_cast<std::size_t>(x + 1)];
+        if (v0 <= t90 && v1 >= t90) {
+            foundX90 = interpolateCrossing(x, t90);
+            break;
+        }
+    }
+
+    expect(foundX10.has_value() && foundX90.has_value() && *foundX90 >= *foundX10, context);
+    out.x10 = *foundX10;
+    out.x90 = *foundX90;
+    out.spreadPx = out.x90 - out.x10;
+    return out;
+}
+
 [[nodiscard]] float sdRoundedBoxDip(float px, float py, const DipRect& rect, float radius) noexcept {
     constexpr float kHalf = 0.5f;
     const float cx = kHalf * (rect.left + rect.right);
@@ -528,7 +743,7 @@ void testGdiFallbackRetirementLifecycle() {
     ScopedRuntimeInit runtimeInit;
 
     HINSTANCE instance = GetModuleHandleW(nullptr);
-    ScopedWindowClass windowClass(instance, testWindowProc);
+    ScopedWindowClass registeredWindowClass(instance, testWindowProc);
     ScopedHwnd window(CreateWindowExW(
         0,
         kWindowClassName,
@@ -705,7 +920,7 @@ void testWinRtCommitPreservesWmQuit() {
             ScopedRuntimeInit runtimeInit;
 
             HINSTANCE instance = GetModuleHandleW(nullptr);
-            ScopedWindowClass windowClass(instance, testWindowProc, kWinRtTestWindowClassName);
+            ScopedWindowClass registeredWindowClass(instance, testWindowProc, kWinRtTestWindowClassName);
             ScopedHwnd window(CreateWindowExW(
                 0,
                 kWinRtTestWindowClassName,
@@ -790,7 +1005,7 @@ void verifySimulatedRenderFault(SimulatedRenderFault fault, const char* faultLab
             ScopedRuntimeInit runtimeInit;
 
             HINSTANCE instance = GetModuleHandleW(nullptr);
-            ScopedWindowClass windowClass(instance, testWindowProc, kWinRtFaultTestWindowClassName);
+            ScopedWindowClass registeredWindowClass(instance, testWindowProc, kWinRtFaultTestWindowClassName);
             ScopedHwnd window(createTestPopupHwnd(
                 instance, kWinRtFaultTestWindowClassName, kWinRtFaultTestWindowTitle));
             HWND hwnd = window.get();
@@ -927,7 +1142,7 @@ void testWinRtFrostedHostBackdropLifecycle() {
             ScopedRuntimeInit runtimeInit;
 
             HINSTANCE instance = GetModuleHandleW(nullptr);
-            ScopedWindowClass windowClass(instance, testWindowProc, kWinRtBackdropTestWindowClassName);
+            ScopedWindowClass registeredWindowClass(instance, testWindowProc, kWinRtBackdropTestWindowClassName);
             ScopedHwnd window(createTestPopupHwnd(
                 instance, kWinRtBackdropTestWindowClassName, kWinRtBackdropTestWindowTitle));
             HWND hwnd = window.get();
@@ -1031,6 +1246,85 @@ void testWinRtFrostedHostBackdropLifecycle() {
                    "Test 1: hostBackdropBindCount must be >= 1 after initial bind");
             expect(renderer.lastRenderedFrameLuminosityGuarded(),
                    "Test 1: settled initial transparent frame must be luminosity-guarded");
+
+            // Test 1B — Same-DPI Resize (320x240 -> 200x200 & 200x200 -> 320x240 at 96 DPI):
+            // Slab clip shifts outward when crossing compact->micro (8 DIP -> 3 DIP), so the
+            // transition frame must fail closed and update clip geometry strictly AFTER Present + DwmFlush,
+            // then upgrade cleanly to 0.26 guarded wash on the single follow-up repaint.
+            {
+                const GlassLayout layout320 = GlassLayout::compute(
+                    static_cast<float>(kWindowWidthPx),
+                    static_cast<float>(kWindowHeightPx),
+                    Phase::ready,
+                    LockTargets::both(),
+                    AppPage::main,
+                    false,
+                    false);
+                const GlassLayout layout200 = GlassLayout::compute(
+                    static_cast<float>(kResizeMicroWidthPx),
+                    static_cast<float>(kResizeMicroHeightPx),
+                    Phase::ready,
+                    LockTargets::both(),
+                    AppPage::main,
+                    false,
+                    false);
+                expect(layout320.slabRect.left > layout200.slabRect.left,
+                       "Test 1B: 320x240 -> 200x200 must shift slabRect.left outward (compact 8 DIP -> micro 3 DIP)");
+
+                const std::uint32_t bindsBeforeSameDpiResize = renderer.hostBackdropBindCount();
+                const std::uint32_t flushesBeforeShrink = renderer.hostBackdropTransitionFlushCount();
+                expect(renderer.resize(kResizeMicroWidthPx, kResizeMicroHeightPx, kWindowDpi),
+                       "Test 1B: same-DPI shrink resize (320x240 -> 200x200 at 96 DPI) failed");
+                expect(renderer.render(darkVm, layout200),
+                       "Test 1B: transition render after 320x240 -> 200x200 same-DPI shrink failed");
+                expect(!renderer.lastRenderedFrameLuminosityGuarded(),
+                       "Test 1B: same-DPI shrink transition frame must fail closed (never 0.26 over stale clip)");
+                expect(renderer.lastHostBackdropTransitionOrder() == HostBackdropTransitionOrder::postPresentBind,
+                       "Test 1B: same-DPI shrink transition must use postPresentBind ordering");
+                expect(renderer.hostBackdropTransitionFlushCount() > flushesBeforeShrink,
+                       "Test 1B: same-DPI shrink transition must flush after Present before moving clip");
+                expectPostPresentGeometryUpdateOrder(
+                    renderer.lastRenderOpsForTest(),
+                    "Test 1B: same-DPI shrink must execute present < dwmFlush < updateGeometry < commitPostPresent");
+                expect(renderer.hostBackdropBindCount() == bindsBeforeSameDpiResize,
+                       "Test 1B: same-DPI shrink must reuse committed brush without redundant rebind");
+                expect(renderer.consumeNeedsBackdropFollowupRepaint(),
+                       "Test 1B: same-DPI shrink transition must schedule one follow-up repaint");
+
+                expect(renderer.render(darkVm, layout200),
+                       "Test 1B: follow-up render at 200x200 failed");
+                expect(renderer.lastRenderedFrameLuminosityGuarded(),
+                       "Test 1B: follow-up render over committed 200x200 clip must upgrade to luminosity-guarded wash");
+                expect(!renderer.consumeNeedsBackdropFollowupRepaint(),
+                       "Test 1B: follow-up render at 200x200 must clear follow-up repaint flag");
+
+                // Reverse grow direction: 200x200 -> 320x240 at the same 96 DPI.
+                const std::uint32_t flushesBeforeGrow = renderer.hostBackdropTransitionFlushCount();
+                expect(renderer.resize(kWindowWidthPx, kWindowHeightPx, kWindowDpi),
+                       "Test 1B: same-DPI grow resize (200x200 -> 320x240 at 96 DPI) failed");
+                expect(renderer.render(darkVm, layout320),
+                       "Test 1B: transition render after 200x200 -> 320x240 same-DPI grow failed");
+                expect(!renderer.lastRenderedFrameLuminosityGuarded(),
+                       "Test 1B: same-DPI grow transition frame must fail closed");
+                expect(renderer.lastHostBackdropTransitionOrder() == HostBackdropTransitionOrder::postPresentBind,
+                       "Test 1B: same-DPI grow transition must use postPresentBind ordering");
+                expect(renderer.hostBackdropTransitionFlushCount() > flushesBeforeGrow,
+                       "Test 1B: same-DPI grow transition must flush after Present before moving clip");
+                expectPostPresentGeometryUpdateOrder(
+                    renderer.lastRenderOpsForTest(),
+                    "Test 1B: same-DPI grow must execute present < dwmFlush < updateGeometry < commitPostPresent");
+                expect(renderer.consumeNeedsBackdropFollowupRepaint(),
+                       "Test 1B: same-DPI grow transition must schedule one follow-up repaint");
+
+                expect(renderer.render(darkVm, layout320),
+                       "Test 1B: follow-up render back at 320x240 failed");
+                expect(renderer.lastRenderedFrameLuminosityGuarded(),
+                       "Test 1B: follow-up render over restored 320x240 clip must restore luminosity-guarded wash");
+                expect(!renderer.consumeNeedsBackdropFollowupRepaint(),
+                       "Test 1B: follow-up render back at 320x240 must clear follow-up repaint flag");
+                expect(renderer.hostBackdropBindCount() == bindsBeforeSameDpiResize,
+                       "Test 1B: same-DPI grow must preserve committed brush without redundant rebind");
+            }
 
             // Test 2 — DPI Resize Rebuild (96 -> 144) & Theme Toggle (Dark -> Light)
             const std::uint32_t bindsBeforeDpiResize = renderer.hostBackdropBindCount();
@@ -1318,83 +1612,191 @@ void testWinRtFrostedHostBackdropLifecycle() {
                        "Test 3 (idle): recovered Light 96-DPI frame must be luminosity-guarded");
             }
 
-            // Test 4 — Rejected put_Brush Preserves Committed Brush & Returning to Committed Theme Needs Zero Rebind
+            // Test 4 — Bounded put_Brush Retry, Tier Step-Down, Actual-vs-Requested Cache, & Exhaustion Cap
             const int dpiBeforePutFail = renderer.appliedHostBackdropDpi();
             const bool darkBeforePutFail = renderer.appliedHostBackdropDark();
             const std::uint32_t bindsBeforePutFail = renderer.hostBackdropBindCount();
             expect(!darkBeforePutFail && dpiBeforePutFail == kWindowDpi
+                   && renderer.appliedHostBackdropActualMode() == HostBackdropEffectDegradeMode::none
                    && renderer.isUsingFrostedHostBackdropEffect()
                    && renderer.isUsingLuminosityGuardedHostBackdrop(),
-                   "Test 4: precondition requires committed Light 96-DPI guarded brush");
+                   "Test 4: precondition requires committed Light 96-DPI Tier-1 guarded brush");
 
+            // 4A: 1 rejected Dark put_Brush schedules bounded follow-up retry while preserving committed Light brush.
             renderer.setSimulateHostBackdropPutBrushFailureForTest(true);
             renderUntilHostBackdropSettled(
                 renderer, darkVm, layout,
-                "Test 4: render with simulated put_Brush failure must still complete safely");
+                "Test 4A: render with simulated put_Brush failure must still complete safely");
             expect(renderer.isUsingWinRtComp(),
-                   "Test 4: simulated put_Brush failure must keep WinRT composition active");
+                   "Test 4A: simulated put_Brush failure must keep WinRT composition active");
             expect(renderer.lastHostBackdropBindFailed(),
-                   "Test 4: lastHostBackdropBindFailed must be true when put_Brush rejects new brush");
+                   "Test 4A: lastHostBackdropBindFailed must be true when put_Brush rejects new brush");
             expect(!renderer.lastRenderedFrameLuminosityGuarded(),
-                   "Test 4: rejected Dark frame must fall back to fail-closed wash (not luminosity-guarded)");
+                   "Test 4A: rejected Dark frame must fall back to fail-closed wash (not luminosity-guarded)");
             expect(renderer.appliedHostBackdropDark() == darkBeforePutFail,
-                   "Test 4: appliedHostBackdropDark must preserve committed Light theme when put_Brush fails");
+                   "Test 4A: appliedHostBackdropDark must preserve committed Light theme when put_Brush fails");
             expect(renderer.appliedHostBackdropDpi() == dpiBeforePutFail,
-                   "Test 4: appliedHostBackdropDpi must preserve committed 96 DPI when put_Brush fails");
+                   "Test 4A: appliedHostBackdropDpi must preserve committed 96 DPI when put_Brush fails");
+            expect(renderer.appliedHostBackdropActualMode() == HostBackdropEffectDegradeMode::none,
+                   "Test 4A: appliedHostBackdropActualMode must preserve committed Tier-1 none mode");
             expect(renderer.isUsingFrostedHostBackdropEffect(),
-                   "Test 4: committed frosted host backdrop metadata must be preserved when put_Brush fails");
+                   "Test 4A: committed frosted host backdrop metadata must be preserved when put_Brush fails");
             expect(renderer.isUsingLuminosityGuardedHostBackdrop(),
-                   "Test 4: committed luminosity-guarded host backdrop metadata must be preserved when put_Brush fails");
+                   "Test 4A: committed luminosity-guarded host backdrop metadata must be preserved when put_Brush fails");
             expect(renderer.hostBackdropBindCount() == bindsBeforePutFail,
-                   "Test 4: hostBackdropBindCount must not increment when put_Brush fails");
-            expect(!renderer.consumeNeedsBackdropFollowupRepaint(),
-                   "Test 4: failed put_Brush must not request a follow-up repaint");
+                   "Test 4A: hostBackdropBindCount must not increment when put_Brush fails");
+            expect(renderer.consumeNeedsBackdropFollowupRepaint(),
+                   "Test 4A: first failed put_Brush must schedule a bounded follow-up retry");
 
             // Switching BACK to the previously committed Light theme while the fault is still active
-            // must succeed via the committed-brush fast path with zero redundant rebind.
+            // must hit Fast Path 1 with zero redundant rebind and immediately clear the failure/retry state.
             expect(renderer.render(lightVm, layout),
-                   "Test 4: returning to previously committed Light theme while put_Brush fault is active failed");
+                   "Test 4A: returning to previously committed Light theme while put_Brush fault is active failed");
             expect(renderer.isUsingFrostedHostBackdropEffect(),
-                   "Test 4: frosted host backdrop effect must remain active on return to committed Light theme");
+                   "Test 4A: frosted host backdrop effect must remain active on return to committed Light theme");
             expect(renderer.isUsingLuminosityGuardedHostBackdrop(),
-                   "Test 4: luminosity-guarded host backdrop must remain active on return to committed Light theme");
+                   "Test 4A: luminosity-guarded host backdrop must remain active on return to committed Light theme");
             expect(renderer.lastRenderedFrameLuminosityGuarded(),
-                   "Test 4: returning to previously committed Light theme must render luminosity-guarded");
+                   "Test 4A: returning to previously committed Light theme must render luminosity-guarded");
             expect(!renderer.appliedHostBackdropDark(),
-                   "Test 4: appliedHostBackdropDark must remain false for committed Light theme");
+                   "Test 4A: appliedHostBackdropDark must remain false for committed Light theme");
             expect(renderer.appliedHostBackdropDpi() == dpiBeforePutFail,
-                   "Test 4: appliedHostBackdropDpi must remain 96 on return to committed Light theme");
+                   "Test 4A: appliedHostBackdropDpi must remain 96 on return to committed Light theme");
+            expect(renderer.appliedHostBackdropActualMode() == HostBackdropEffectDegradeMode::none,
+                   "Test 4A: appliedHostBackdropActualMode must remain none on committed Light fast path");
             expect(renderer.hostBackdropBindCount() == bindsBeforePutFail,
-                   "Test 4: returning to previously committed Light theme must perform zero redundant rebinds");
+                   "Test 4A: returning to previously committed Light theme must perform zero redundant rebinds");
             expect(!renderer.lastHostBackdropBindFailed(),
-                   "Test 4: lastHostBackdropBindFailed must clear on committed Light theme fast path");
+                   "Test 4A: lastHostBackdropBindFailed must clear on committed Light theme fast path");
             expect(!renderer.consumeNeedsBackdropFollowupRepaint(),
-                   "Test 4: returning to previously committed Light theme must not request a follow-up repaint");
+                   "Test 4A: returning to previously committed Light theme must not request a follow-up repaint");
 
+            // 4B: 2 Tier-1 failures -> step-down to blurOnly (zero steady-state churn) -> same-theme/same-DPI
+            // invalidateWindowBackdrop() recovers Tier-1 luminosity guard!
             renderer.setSimulateHostBackdropPutBrushFailureForTest(false);
+            renderer.setSimulateHostBackdropPutBrushFailureCountForTest(kBrushBindFailuresForBlurOnlyStepDown);
+
             renderUntilHostBackdropSettled(
                 renderer, darkVm, layout,
-                "Test 4: dark transparent recovery render failed after clearing put_Brush fault");
+                "Test 4B: attempt 1 dark render with 2-failure put_Brush fault failed");
+            expect(renderer.lastHostBackdropBindFailed(),
+                   "Test 4B: attempt 1 must report lastHostBackdropBindFailed");
+            expect(!renderer.lastRenderedFrameLuminosityGuarded(),
+                   "Test 4B: attempt 1 rejected Dark frame must remain fail-closed");
             expect(renderer.consumeNeedsBackdropFollowupRepaint(),
-                   "Test 4: Light->Dark recovery swap must request one follow-up repaint");
-            expect(renderer.render(darkVm, layout),
-                   "Test 4: follow-up dark transparent recovery render failed");
-            expect(!renderer.consumeNeedsBackdropFollowupRepaint(),
-                   "Test 4: follow-up dark recovery render must clear follow-up repaint flag");
-            expect(renderer.isUsingFrostedHostBackdropEffect(),
-                   "Test 4: frosted host backdrop effect must recover after clearing put_Brush fault");
-            expect(renderer.isUsingLuminosityGuardedHostBackdrop(),
-                   "Test 4: luminosity-guarded GammaTransfer host backdrop effect must recover after clearing put_Brush fault");
+                   "Test 4B: attempt 1 failure must schedule bounded retry 2");
+
+            renderUntilHostBackdropSettled(
+                renderer, darkVm, layout,
+                "Test 4B: attempt 2 dark render with 2-failure put_Brush fault failed");
+            expect(renderer.lastHostBackdropBindFailed(),
+                   "Test 4B: attempt 2 must report lastHostBackdropBindFailed");
+            expect(!renderer.lastRenderedFrameLuminosityGuarded(),
+                   "Test 4B: attempt 2 rejected Dark frame must remain fail-closed");
+            expect(renderer.consumeNeedsBackdropFollowupRepaint(),
+                   "Test 4B: attempt 2 failure must schedule step-down attempt 3 (blurOnly)");
+
+            renderUntilHostBackdropSettled(
+                renderer, darkVm, layout,
+                "Test 4B: attempt 3 blurOnly step-down render failed");
             expect(renderer.appliedHostBackdropDark(),
-                   "Test 4: appliedHostBackdropDark must advance to true after put_Brush recovery");
+                   "Test 4B: attempt 3 blurOnly step-down must commit Dark theme");
             expect(renderer.appliedHostBackdropDpi() == kWindowDpi,
-                   "Test 4: appliedHostBackdropDpi must remain 96 after put_Brush recovery");
-            expect(renderer.hostBackdropBindCount() > bindsBeforePutFail,
-                   "Test 4: hostBackdropBindCount must increment after put_Brush recovery");
+                   "Test 4B: attempt 3 blurOnly step-down must keep 96 DPI");
+            expect(renderer.appliedHostBackdropActualMode() == HostBackdropEffectDegradeMode::blurOnly,
+                   "Test 4B: attempt 3 must record actualMode == blurOnly");
+            expect(renderer.isUsingFrostedHostBackdropEffect(),
+                   "Test 4B: attempt 3 blurOnly must report frosted host backdrop active");
+            expect(!renderer.isUsingLuminosityGuardedHostBackdrop(),
+                   "Test 4B: attempt 3 blurOnly must NOT report luminosity-guarded host backdrop");
+            expect(!renderer.lastRenderedFrameLuminosityGuarded(),
+                   "Test 4B: attempt 3 blurOnly frame must remain fail-closed");
             expect(!renderer.lastHostBackdropBindFailed(),
-                   "Test 4: lastHostBackdropBindFailed must be false after put_Brush recovery");
+                   "Test 4B: attempt 3 successful blurOnly bind must clear lastHostBackdropBindFailed");
+            expect(!renderer.consumeNeedsBackdropFollowupRepaint(),
+                   "Test 4B: settled blurOnly step-down must not request further follow-up repaints");
+
+            const std::uint32_t bindsOnBlurOnly = renderer.hostBackdropBindCount();
+            expect(renderer.render(darkVm, layout),
+                   "Test 4B: steady-state dark render on settled blurOnly failed");
+            expect(renderer.hostBackdropBindCount() == bindsOnBlurOnly,
+                   "Test 4B: steady-state dark render on settled blurOnly must have zero rebind churn");
+            expect(renderer.appliedHostBackdropActualMode() == HostBackdropEffectDegradeMode::blurOnly,
+                   "Test 4B: steady-state dark render must stay on settled blurOnly until invalidated");
+            expect(!renderer.consumeNeedsBackdropFollowupRepaint(),
+                   "Test 4B: steady-state dark render on settled blurOnly must not schedule follow-up repaint");
+
+            renderer.invalidateWindowBackdrop();
+            renderUntilHostBackdropSettled(
+                renderer, darkVm, layout,
+                "Test 4B: Tier-1 recovery after same-theme/same-DPI invalidateWindowBackdrop failed");
+            expect(renderer.appliedHostBackdropDark() && renderer.appliedHostBackdropDpi() == kWindowDpi,
+                   "Test 4B: Tier-1 recovery must stay at Dark 96 DPI");
+            expect(renderer.appliedHostBackdropActualMode() == HostBackdropEffectDegradeMode::none,
+                   "Test 4B: same-theme/same-DPI invalidateWindowBackdrop must recover Tier-1 none mode");
+            expect(renderer.isUsingFrostedHostBackdropEffect(),
+                   "Test 4B: frosted host backdrop must remain active after Tier-1 recovery");
+            expect(renderer.isUsingLuminosityGuardedHostBackdrop(),
+                   "Test 4B: luminosity-guarded host backdrop must recover after invalidateWindowBackdrop");
             expect(renderer.lastRenderedFrameLuminosityGuarded(),
-                   "Test 4: recovered Dark frame must be luminosity-guarded");
+                   "Test 4B: recovered Tier-1 Dark frame must be luminosity-guarded");
+            expect(renderer.hostBackdropBindCount() > bindsOnBlurOnly,
+                   "Test 4B: Tier-1 recovery must rebind the upgraded brush");
+            expect(!renderer.consumeNeedsBackdropFollowupRepaint(),
+                   "Test 4B: Tier-1 prePresent upgrade must not leave pending follow-up repaint");
+
+            // 4C: Exhaust all 6 bounded retries across all 3 tiers -> zero spin & preserved Dark Tier-1 metadata.
+            const std::uint32_t bindsBeforeExhaust = renderer.hostBackdropBindCount();
+            renderer.setSimulateHostBackdropPutBrushFailureForTest(true);
+            for (int attempt = 1; attempt <= kTotalBrushBindRetryBudget; ++attempt) {
+                renderUntilHostBackdropSettled(
+                    renderer, lightVm, layout,
+                    "Test 4C: persistent put_Brush failure render across 3 tiers failed");
+                expect(renderer.lastHostBackdropBindFailed(),
+                       "Test 4C: lastHostBackdropBindFailed must be true on rejected Light bind");
+                expect(!renderer.lastRenderedFrameLuminosityGuarded(),
+                       "Test 4C: rejected Light frame must stay fail-closed");
+                expect(renderer.appliedHostBackdropDark(),
+                       "Test 4C: appliedHostBackdropDark must preserve committed Dark Tier-1 metadata");
+                expect(renderer.appliedHostBackdropActualMode() == HostBackdropEffectDegradeMode::none,
+                       "Test 4C: appliedHostBackdropActualMode must preserve committed Tier-1 none mode");
+                expect(renderer.isUsingFrostedHostBackdropEffect()
+                       && renderer.isUsingLuminosityGuardedHostBackdrop(),
+                       "Test 4C: committed Dark Tier-1 metadata must stay intact across retry exhaustion");
+                expect(renderer.hostBackdropBindCount() == bindsBeforeExhaust,
+                       "Test 4C: hostBackdropBindCount must not increment on rejected put_Brush");
+
+                const bool wantsRetry = renderer.consumeNeedsBackdropFollowupRepaint();
+                if (attempt < kTotalBrushBindRetryBudget) {
+                    expect(wantsRetry,
+                           "Test 4C: put_Brush failure below 6-attempt retry cap must schedule follow-up retry");
+                } else {
+                    expect(!wantsRetry,
+                           "Test 4C: exhausting all 6 bounded retries across 3 tiers must stop follow-up repaints (zero spin)");
+                }
+            }
+
+            // Extra Light render after exhaustion must stay completely quiet (zero spin).
+            expect(renderer.render(lightVm, layout),
+                   "Test 4C: post-exhaustion steady Light render failed");
+            expect(!renderer.consumeNeedsBackdropFollowupRepaint(),
+                   "Test 4C: post-exhaustion steady Light render must not schedule follow-up repaint");
+            expect(renderer.hostBackdropBindCount() == bindsBeforeExhaust,
+                   "Test 4C: post-exhaustion steady Light render must perform zero binds");
+
+            // Returning to committed Dark Tier-1 while fault is STILL active must immediately recover guarded wash with zero rebind.
+            expect(renderer.render(darkVm, layout),
+                   "Test 4C: returning to committed Dark Tier-1 after Light exhaustion failed");
+            expect(renderer.lastRenderedFrameLuminosityGuarded(),
+                   "Test 4C: returning to committed Dark Tier-1 must immediately restore luminosity-guarded wash");
+            expect(!renderer.lastHostBackdropBindFailed(),
+                   "Test 4C: returning to committed Dark Tier-1 must clear lastHostBackdropBindFailed");
+            expect(!renderer.consumeNeedsBackdropFollowupRepaint(),
+                   "Test 4C: returning to committed Dark Tier-1 must not schedule follow-up repaint");
+            expect(renderer.hostBackdropBindCount() == bindsBeforeExhaust,
+                   "Test 4C: returning to committed Dark Tier-1 must perform zero redundant rebinds");
+
+            renderer.setSimulateHostBackdropPutBrushFailureForTest(false);
 
             // Test 5 — Degrade (none -> blurOnly -> rawHostBackdrop -> none) & Two-Phase Transition Order
             renderer.setHostBackdropEffectDegradeModeForTest(HostBackdropEffectDegradeMode::blurOnly);
@@ -1529,13 +1931,17 @@ void testWinRtFrostedHostBackdropLifecycle() {
             expect(renderer.lastRenderedFrameLuminosityGuarded(),
                    "Test 6C: WinRT host backdrop frame must be luminosity-guarded after clearing external backdrop");
 
-            // Test 6D — DWM Opt-Out Failure & Bounded Retry (3 total failures then stop)
+            // Test 6D — DWM Opt-Out Failure & Bounded Retry (3 total failures then zero-flush cap on frames 4..6)
+            const std::uint32_t flushesBeforeOptOutFault = renderer.hostBackdropTransitionFlushCount();
             renderer.setSimulateHostBackdropDwmOptOutFailureForTest(true);
             for (int attempt = 1; attempt <= kMaxDwmOptOutRetryFailures; ++attempt) {
                 expect(renderer.render(opaqueDarkVm, layout),
                        "Test 6D: opaque dark render with simulated DWM opt-out failure failed");
                 expect(renderer.appliedHostBackdropDwmEnabled(),
                        "Test 6D: appliedHostBackdropDwmEnabled must stay truthfully true when DWM opt-out fails");
+                expect(renderer.hostBackdropTransitionFlushCount()
+                       == flushesBeforeOptOutFault + static_cast<std::uint32_t>(attempt),
+                       "Test 6D: DWM opt-out attempts 1..3 must each perform exactly one transition flush");
                 const bool wantsRetry = renderer.consumeNeedsBackdropFollowupRepaint();
                 if (attempt < kMaxDwmOptOutRetryFailures) {
                     expect(wantsRetry,
@@ -1544,6 +1950,27 @@ void testWinRtFrostedHostBackdropLifecycle() {
                     expect(!wantsRetry,
                            "Test 6D: DWM opt-out failure at retry limit must stop scheduling retries (no spin)");
                 }
+            }
+
+            // Frames 4, 5, 6 under persistent DWM opt-out failure must execute ZERO DwmFlush(),
+            // ZERO commitPostPresent, ZERO dwmOptOut, and ZERO follow-up repaints.
+            for (int postCapFrame = 1; postCapFrame <= kDwmOptOutPostCapFrames; ++postCapFrame) {
+                expect(renderer.render(opaqueDarkVm, layout),
+                       "Test 6D: post-cap opaque dark render (frames 4..6) failed");
+                expect(renderer.appliedHostBackdropDwmEnabled(),
+                       "Test 6D: appliedHostBackdropDwmEnabled must remain truthfully true on post-cap frames");
+                expect(renderer.hostBackdropTransitionFlushCount()
+                       == flushesBeforeOptOutFault + static_cast<std::uint32_t>(kMaxDwmOptOutRetryFailures),
+                       "Test 6D: post-cap opaque frames 4..6 must execute ZERO additional DwmFlush() calls");
+                expect(!renderer.consumeNeedsBackdropFollowupRepaint(),
+                       "Test 6D: post-cap opaque frames 4..6 must not schedule follow-up repaints");
+                const auto& postCapOps = renderer.lastRenderOpsForTest();
+                expect(!findOpIndex(postCapOps, HostBackdropOp::dwmFlush).has_value(),
+                       "Test 6D: post-cap opaque frames 4..6 must not record HostBackdropOp::dwmFlush");
+                expect(!findOpIndex(postCapOps, HostBackdropOp::commitPostPresent).has_value(),
+                       "Test 6D: post-cap opaque frames 4..6 must not record HostBackdropOp::commitPostPresent");
+                expect(!findOpIndex(postCapOps, HostBackdropOp::dwmOptOut).has_value(),
+                       "Test 6D: post-cap opaque frames 4..6 must not record HostBackdropOp::dwmOptOut");
             }
 
             renderer.setSimulateHostBackdropDwmOptOutFailureForTest(false);
@@ -1637,6 +2064,307 @@ void testWinRtFrostedHostBackdropLifecycle() {
     if (threadError) {
         std::rethrow_exception(threadError);
     }
+}
+
+[[nodiscard]] bool isSystemTransparencyReadyForAppTest() noexcept {
+    DWORD val = 1;
+    DWORD len = sizeof(val);
+    bool transparent = true;
+    if (RegGetValueW(HKEY_CURRENT_USER,
+                     L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                     L"EnableTransparency",
+                     RRF_RT_REG_DWORD,
+                     nullptr,
+                     &val,
+                     &len) == ERROR_SUCCESS) {
+        transparent = (val != 0);
+    }
+    HIGHCONTRASTW hc{};
+    hc.cbSize = sizeof(hc);
+    const bool highContrast = SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(hc), &hc, 0) != FALSE
+        && ((hc.dwFlags & HCF_HIGHCONTRASTON) != 0);
+    return transparent && !highContrast;
+}
+
+[[nodiscard]] std::wstring resolveSiblingAppExePath() {
+    std::wstring path(MAX_PATH, L'\0');
+    for (;;) {
+        const DWORD copied = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
+        expect(copied > 0, "GetModuleFileNameW failed while locating KeyboardClean.exe");
+        if (copied < path.size()) {
+            path.resize(copied);
+            break;
+        }
+        path.resize(path.size() * 2);
+    }
+    const std::size_t slashPos = path.find_last_of(L"\\/");
+    expect(slashPos != std::wstring::npos, "Module path lacked directory separator");
+    path.resize(slashPos + 1);
+    path += kAppExeFileName;
+    const DWORD attrs = GetFileAttributesW(path.c_str());
+    expect(attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0,
+           "Sibling KeyboardClean.exe not found next to test executable");
+    return path;
+}
+
+[[nodiscard]] HWND findWindowForPid(DWORD targetPid) noexcept {
+    struct SearchCtx {
+        DWORD pid = 0;
+        HWND hwnd = nullptr;
+    } ctx{targetPid, nullptr};
+
+    EnumWindows(
+        [](HWND hwnd, LPARAM lParam) -> BOOL {
+            auto* c = reinterpret_cast<SearchCtx*>(lParam);
+            DWORD winPid = 0;
+            GetWindowThreadProcessId(hwnd, &winPid);
+            if (winPid != c->pid || IsWindowVisible(hwnd) == FALSE) {
+                return TRUE;
+            }
+            wchar_t cls[128]{};
+            if (GetClassNameW(hwnd, cls, ARRAYSIZE(cls)) <= 0) {
+                return TRUE;
+            }
+            if (std::wstring_view(cls) == clean::windowClass) {
+                c->hwnd = hwnd;
+                return FALSE;
+            }
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&ctx));
+    return ctx.hwnd;
+}
+
+class ScopedChildAppProcess {
+public:
+    ScopedChildAppProcess(const std::wstring& exePath, const std::wstring& args) {
+        std::wstring cmdLine = L"\"" + exePath + L"\" " + args;
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION pi{};
+        expect(CreateProcessW(
+                   exePath.c_str(),
+                   cmdLine.data(),
+                   nullptr,
+                   nullptr,
+                   FALSE,
+                   0,
+                   nullptr,
+                   nullptr,
+                   &si,
+                   &pi) != FALSE,
+               "CreateProcessW failed for KeyboardClean.exe child process");
+        CloseHandle(pi.hThread);
+        process_ = pi.hProcess;
+        pid_ = pi.dwProcessId;
+    }
+
+    ~ScopedChildAppProcess() {
+        if (process_ == nullptr) {
+            return;
+        }
+        if (WaitForSingleObject(process_, 0) == WAIT_TIMEOUT) {
+            HWND target = hwnd_ ? hwnd_ : findWindowForPid(pid_);
+            if (target != nullptr) {
+                PostMessageW(target, WM_COMMAND, static_cast<WPARAM>(clean::trayExit), 0);
+                (void)WaitForSingleObject(process_, kAppCloseTimeoutMs);
+            }
+            if (WaitForSingleObject(process_, 0) == WAIT_TIMEOUT) {
+                TerminateProcess(process_, 1u);
+                (void)WaitForSingleObject(process_, kAppTerminateWaitMs);
+            }
+        }
+        CloseHandle(process_);
+        process_ = nullptr;
+    }
+
+    ScopedChildAppProcess(const ScopedChildAppProcess&) = delete;
+    ScopedChildAppProcess& operator=(const ScopedChildAppProcess&) = delete;
+
+    [[nodiscard]] DWORD pid() const noexcept { return pid_; }
+
+    void trackWindow(HWND hwnd) noexcept { hwnd_ = hwnd; }
+
+    [[nodiscard]] bool hasExited(DWORD& exitCodeOut) const noexcept {
+        if (process_ == nullptr) {
+            return true;
+        }
+        if (WaitForSingleObject(process_, 0) != WAIT_OBJECT_0) {
+            return false;
+        }
+        exitCodeOut = 0;
+        (void)GetExitCodeProcess(process_, &exitCodeOut);
+        return true;
+    }
+
+    [[nodiscard]] DWORD closeGracefullyAndWait(HWND hwnd, const char* context) {
+        hwnd_ = hwnd;
+        expect(PostMessageW(hwnd, WM_COMMAND, static_cast<WPARAM>(clean::trayExit), 0) != FALSE,
+               context);
+        const DWORD waitRes = WaitForSingleObject(process_, kAppCloseTimeoutMs);
+        expect(waitRes == WAIT_OBJECT_0, context);
+        DWORD exitCode = 1;
+        expect(GetExitCodeProcess(process_, &exitCode) != FALSE, context);
+        CloseHandle(process_);
+        process_ = nullptr;
+        hwnd_ = nullptr;
+        return exitCode;
+    }
+
+private:
+    HANDLE process_ = nullptr;
+    DWORD pid_ = 0;
+    HWND hwnd_ = nullptr;
+};
+
+[[nodiscard]] LRESULT queryChildState(HWND hwnd, TestStateQuery query) noexcept {
+    return SendMessageW(hwnd, clean::queryTestStateMessage, static_cast<WPARAM>(query), 0);
+}
+
+void testAppMessageLoopPutBrushRecovery() {
+    DWORD sessionId = 0;
+    if (!ProcessIdToSessionId(GetCurrentProcessId(), &sessionId) || sessionId == 0) {
+        std::cout << "App message-loop put_Brush recovery test skipped: running in non-interactive session 0.\n";
+        return;
+    }
+    if (!isSystemTransparencyReadyForAppTest()) {
+        std::cout << "App message-loop put_Brush recovery test skipped: system transparency off or high contrast on.\n";
+        return;
+    }
+
+    const std::wstring exePath = resolveSiblingAppExePath();
+    const std::wstring selfPidStr = std::to_wstring(GetCurrentProcessId());
+
+    const auto waitForVisibleAppWindow = [](ScopedChildAppProcess& child, const char* context) -> HWND {
+        const ULONGLONG deadline = GetTickCount64() + kAppLaunchTimeoutMs;
+        while (GetTickCount64() < deadline) {
+            DWORD earlyExit = 0;
+            if (child.hasExited(earlyExit)) {
+                throw std::runtime_error(
+                    std::string(context) + " (child exited early with code " + std::to_string(earlyExit) + ")");
+            }
+            HWND hwnd = findWindowForPid(child.pid());
+            if (hwnd != nullptr && queryChildState(hwnd, queryRendererInitialized) == 1) {
+                child.trackWindow(hwnd);
+                return hwnd;
+            }
+            Sleep(kAppStatePollMs);
+        }
+        throw std::runtime_error(context);
+    };
+
+    const auto waitForCondition = [](ScopedChildAppProcess& child, auto predicate, const char* context) {
+        const ULONGLONG deadline = GetTickCount64() + kAppLaunchTimeoutMs;
+        while (GetTickCount64() < deadline) {
+            DWORD earlyExit = 0;
+            if (child.hasExited(earlyExit)) {
+                throw std::runtime_error(
+                    std::string(context) + " (child exited early with code " + std::to_string(earlyExit) + ")");
+            }
+            if (predicate()) {
+                return;
+            }
+            Sleep(kAppStatePollMs);
+        }
+        expect(predicate(), context);
+    };
+
+    // Sub-case 1: 1 transient put_Brush failure -> completely idle App recovers Tier-1 luminosity guard automatically.
+    {
+        const std::wstring args = L"--no-autostart --test-hooks --test-instance-suffix "
+            + std::wstring(kAppSuffixTransientPrefix) + selfPidStr
+            + L" --test-disable-backdrop-capture --test-fail-put-brush-count "
+            + std::to_wstring(kAppChildFailCountTransient);
+        ScopedChildAppProcess child(exePath, args);
+        HWND appHwnd = waitForVisibleAppWindow(
+            child, "App message-loop test (sub-case 1): timed out waiting for visible KeyboardClean window");
+
+        const bool usingWinRt = (queryChildState(appHwnd, queryUsingWinRtComp) == 1);
+        if (GlassRenderer::isWin11HostBackdropSupported()) {
+            expect(usingWinRt,
+                   "App message-loop test (sub-case 1): expected active WinRT composition on Windows 11");
+        }
+        if (!usingWinRt) {
+            const DWORD exitCode = child.closeGracefullyAndWait(
+                appHwnd, "App message-loop test (sub-case 1): failed to close child when skipping non-WinRT host");
+            expect(exitCode == kAppExpectedExitCode,
+                   "App message-loop test (sub-case 1): child exit code must be 0 when skipping");
+            std::cout << "App message-loop put_Brush recovery test skipped: WinRT composition unavailable.\n";
+            return;
+        }
+
+        // Send ZERO paint/click/window messages; verify App's own posted follow-up repaint recovers Tier-1 guard.
+        waitForCondition(
+            child,
+            [appHwnd]() {
+                return queryChildState(appHwnd, queryUsingLuminosityGuardedHostBackdrop) == 1
+                    && queryChildState(appHwnd, queryLastRenderedFrameLuminosityGuarded) == 1
+                    && queryChildState(appHwnd, queryUsingFrostedHostBackdropEffect) == 1
+                    && queryChildState(appHwnd, queryHostBackdropBindCount) >= 1
+                    && queryChildState(appHwnd, queryHasPendingHostBackdropEffect) == 0;
+            },
+            "App message-loop test (sub-case 1): idle App failed to recover Tier-1 luminosity guard after 1 put_Brush failure");
+
+        const DWORD exitCode = child.closeGracefullyAndWait(
+            appHwnd, "App message-loop test (sub-case 1): child did not exit cleanly on trayExit");
+        expect(exitCode == kAppExpectedExitCode,
+               "App message-loop test (sub-case 1): child exited with non-zero exit code");
+    }
+
+    // Sub-case 2: 2 Tier-1 failures -> idle App settles cleanly on blurOnly with zero spin ->
+    // WM_THEMECHANGED at the exact same theme & DPI recovers Tier-1 luminosity guard!
+    {
+        const std::wstring args = L"--no-autostart --test-hooks --test-instance-suffix "
+            + std::wstring(kAppSuffixStepDownPrefix) + selfPidStr
+            + L" --test-disable-backdrop-capture --test-fail-put-brush-count "
+            + std::to_wstring(kAppChildFailCountStepDown);
+        ScopedChildAppProcess child(exePath, args);
+        HWND appHwnd = waitForVisibleAppWindow(
+            child, "App message-loop test (sub-case 2): timed out waiting for visible KeyboardClean window");
+
+        expect(queryChildState(appHwnd, queryUsingWinRtComp) == 1,
+               "App message-loop test (sub-case 2): expected active WinRT composition");
+
+        waitForCondition(
+            child,
+            [appHwnd]() {
+                return queryChildState(appHwnd, queryUsingFrostedHostBackdropEffect) == 1
+                    && queryChildState(appHwnd, queryUsingLuminosityGuardedHostBackdrop) == 0
+                    && queryChildState(appHwnd, queryLastRenderedFrameLuminosityGuarded) == 0
+                    && queryChildState(appHwnd, queryHasPendingHostBackdropEffect) == 0
+                    && queryChildState(appHwnd, queryHostBackdropBindCount) >= 1;
+            },
+            "App message-loop test (sub-case 2): idle App failed to settle on blurOnly after 2 Tier-1 put_Brush failures");
+
+        // Allow any immediate window-creation paint to finish, then confirm zero idle frame spin over 200ms.
+        Sleep(kAppIdleSettleMs);
+        const LRESULT framesBefore = queryChildState(appHwnd, queryGpuFrameCount);
+        Sleep(kAppIdleSpinCheckMs);
+        const LRESULT framesAfter = queryChildState(appHwnd, queryGpuFrameCount);
+        expect(framesAfter == framesBefore,
+               "App message-loop test (sub-case 2): settled blurOnly App spun extra GPU frames while idle");
+
+        const LRESULT bindsBeforeTheme = queryChildState(appHwnd, queryHostBackdropBindCount);
+        (void)SendMessageW(appHwnd, WM_THEMECHANGED, 0, 0);
+
+        waitForCondition(
+            child,
+            [appHwnd, bindsBeforeTheme]() {
+                return queryChildState(appHwnd, queryUsingLuminosityGuardedHostBackdrop) == 1
+                    && queryChildState(appHwnd, queryLastRenderedFrameLuminosityGuarded) == 1
+                    && queryChildState(appHwnd, queryUsingFrostedHostBackdropEffect) == 1
+                    && queryChildState(appHwnd, queryHasPendingHostBackdropEffect) == 0
+                    && queryChildState(appHwnd, queryHostBackdropBindCount) > bindsBeforeTheme;
+            },
+            "App message-loop test (sub-case 2): WM_THEMECHANGED at same theme & DPI failed to recover Tier-1 luminosity guard");
+
+        const DWORD exitCode = child.closeGracefullyAndWait(
+            appHwnd, "App message-loop test (sub-case 2): child did not exit cleanly on trayExit");
+        expect(exitCode == kAppExpectedExitCode,
+               "App message-loop test (sub-case 2): child exited with non-zero exit code");
+    }
+
+    std::cout << "App message-loop put_Brush recovery test passed (sub-cases 1 & 2).\n";
 }
 
 void testProductionWinRtEffectGraphParityWithWarp() {
@@ -1956,16 +2684,803 @@ void testProductionWinRtEffectGraphParityWithWarp() {
                "GaussianBlur split transition across x=56..72 lacked smooth intermediate blur levels");
     }
 
+    // 100% (96 DPI) & 150% (144 DPI) Split-Edge Spread Checks:
+    // Compare Production WinRT OpticsFxNode (256x128) against Precompiled WARP HLSL Capture shader
+    // (680x588 at 96 DPI and 1020x882 at 144 DPI with full mipmaps) for both Dark and Light themes.
+    const auto renderWarpSplitCaptureFrame = [&](bool isDark, int dpi, int widthPx, int heightPx,
+                                                 std::vector<std::uint8_t>& outBgra) {
+        D3D11_TEXTURE2D_DESC splitRtDesc{};
+        splitRtDesc.Width = static_cast<UINT>(widthPx);
+        splitRtDesc.Height = static_cast<UINT>(heightPx);
+        splitRtDesc.MipLevels = 1;
+        splitRtDesc.ArraySize = 1;
+        splitRtDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        splitRtDesc.SampleDesc.Count = 1;
+        splitRtDesc.Usage = D3D11_USAGE_DEFAULT;
+        splitRtDesc.BindFlags = D3D11_BIND_RENDER_TARGET;
+        ComPtr<ID3D11Texture2D> splitRtTex;
+        ComPtr<ID3D11RenderTargetView> splitRtv;
+        expect(SUCCEEDED(dev->CreateTexture2D(&splitRtDesc, nullptr, splitRtTex.put()))
+               && SUCCEEDED(dev->CreateRenderTargetView(splitRtTex.get(), nullptr, splitRtv.put())),
+               "WARP split capture RT creation failed");
+
+        D3D11_TEXTURE2D_DESC splitStgDesc = splitRtDesc;
+        splitStgDesc.Usage = D3D11_USAGE_STAGING;
+        splitStgDesc.BindFlags = 0;
+        splitStgDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        ComPtr<ID3D11Texture2D> splitStgTex;
+        expect(SUCCEEDED(dev->CreateTexture2D(&splitStgDesc, nullptr, splitStgTex.put())) && splitStgTex,
+               "WARP split capture staging texture creation failed");
+
+        D3D11_TEXTURE2D_DESC splitBgDesc{};
+        splitBgDesc.Width = static_cast<UINT>(widthPx);
+        splitBgDesc.Height = static_cast<UINT>(heightPx);
+        splitBgDesc.MipLevels = 0;
+        splitBgDesc.ArraySize = 1;
+        splitBgDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        splitBgDesc.SampleDesc.Count = 1;
+        splitBgDesc.Usage = D3D11_USAGE_DEFAULT;
+        splitBgDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+        splitBgDesc.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
+        ComPtr<ID3D11Texture2D> splitBgTex;
+        ComPtr<ID3D11ShaderResourceView> splitBgSrv;
+        expect(SUCCEEDED(dev->CreateTexture2D(&splitBgDesc, nullptr, splitBgTex.put()))
+               && SUCCEEDED(dev->CreateShaderResourceView(splitBgTex.get(), nullptr, splitBgSrv.put())),
+               "WARP mipmapped split backdrop texture creation failed");
+
+        const int seamPx = widthPx / 2;
+        const std::size_t rowBytes = static_cast<std::size_t>(widthPx) * kBgraBytesPerPixel;
+        std::vector<std::uint8_t> splitBgPixels(static_cast<std::size_t>(heightPx) * rowBytes, kOpaqueAlpha);
+        for (int y = 0; y < heightPx; ++y) {
+            const std::size_t rowOff = static_cast<std::size_t>(y) * rowBytes;
+            for (int x = 0; x < widthPx; ++x) {
+                const std::uint8_t tone = (x < seamPx) ? kBlackChannelByte : kWhiteChannelByte;
+                const std::size_t pxOff = rowOff + static_cast<std::size_t>(x) * kBgraBytesPerPixel;
+                splitBgPixels[pxOff + kBgraBlueOffset] = tone;
+                splitBgPixels[pxOff + kBgraGreenOffset] = tone;
+                splitBgPixels[pxOff + kBgraRedOffset] = tone;
+                splitBgPixels[pxOff + kBgraAlphaOffset] = kOpaqueAlpha;
+            }
+        }
+        ctx->UpdateSubresource(splitBgTex.get(), 0, nullptr, splitBgPixels.data(), static_cast<UINT>(rowBytes), 0);
+        ctx->GenerateMips(splitBgSrv.get());
+
+        LiquidGlassCB cb = makeParityCb(isDark, true, false);
+        cb.windowMetrics[2] = static_cast<float>(dpi) / kDpiBaseFloat;
+        D3D11_MAPPED_SUBRESOURCE cbMap{};
+        expect(SUCCEEDED(ctx->Map(dynCb.get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &cbMap)),
+               "WARP split capture CB Map failed");
+        std::memcpy(cbMap.pData, &cb, sizeof(cb));
+        ctx->Unmap(dynCb.get(), 0);
+
+        const D3D11_VIEWPORT vp{
+            0.0f, 0.0f, static_cast<float>(widthPx), static_cast<float>(heightPx), 0.0f, 1.0f
+        };
+        ID3D11RenderTargetView* rtvPtr = splitRtv.get();
+        ID3D11Buffer* cbPtr = dynCb.get();
+        ID3D11SamplerState* sampPtr = sampler.get();
+        ID3D11ShaderResourceView* srvPtr = splitBgSrv.get();
+
+        ctx->ClearRenderTargetView(rtvPtr, kClearZero);
+        ctx->OMSetRenderTargets(1, &rtvPtr, nullptr);
+        ctx->OMSetBlendState(blend.get(), kClearZero, kFullSampleMask);
+        ctx->RSSetViewports(1, &vp);
+        ctx->IASetInputLayout(nullptr);
+        ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ctx->VSSetShader(vs.get(), nullptr, 0);
+        ctx->PSSetShader(ps.get(), nullptr, 0);
+        ctx->PSSetConstantBuffers(0, 1, &cbPtr);
+        ctx->PSSetSamplers(0, 1, &sampPtr);
+        ctx->PSSetShaderResources(0, 1, &srvPtr);
+        ctx->Draw(kFullscreenTriangleVertices, 0);
+
+        ID3D11ShaderResourceView* nullSrv = nullptr;
+        ctx->PSSetShaderResources(0, 1, &nullSrv);
+        ID3D11RenderTargetView* nullRtv = nullptr;
+        ctx->OMSetRenderTargets(1, &nullRtv, nullptr);
+        ctx->CopyResource(splitStgTex.get(), splitRtTex.get());
+
+        D3D11_MAPPED_SUBRESOURCE map{};
+        expect(SUCCEEDED(ctx->Map(splitStgTex.get(), 0, D3D11_MAP_READ, 0, &map)),
+               "WARP split capture staging Map failed");
+        outBgra.resize(static_cast<std::size_t>(heightPx) * rowBytes);
+        const auto* srcBase = static_cast<const std::uint8_t*>(map.pData);
+        for (int y = 0; y < heightPx; ++y) {
+            std::memcpy(&outBgra[static_cast<std::size_t>(y) * rowBytes],
+                        srcBase + static_cast<std::size_t>(y) * map.RowPitch,
+                        rowBytes);
+        }
+        ctx->Unmap(splitStgTex.get(), 0);
+    };
+
+    const std::size_t split256Bytes =
+        static_cast<std::size_t>(kSplitEdgePatchWidthPx)
+        * static_cast<std::size_t>(kSplitEdgePatchHeightPx)
+        * kBgraBytesPerPixel;
+    std::vector<std::uint8_t> splitPatch256(split256Bytes, kOpaqueAlpha);
+    for (int y = 0; y < kSplitEdgePatchHeightPx; ++y) {
+        const std::size_t rowOff =
+            static_cast<std::size_t>(y) * static_cast<std::size_t>(kSplitEdgePatchWidthPx) * kBgraBytesPerPixel;
+        for (int x = 0; x < kSplitEdgePatchWidthPx; ++x) {
+            const std::uint8_t tone = (x < kSplitEdgeSeamX) ? kBlackChannelByte : kWhiteChannelByte;
+            const std::size_t pxOff = rowOff + static_cast<std::size_t>(x) * kBgraBytesPerPixel;
+            splitPatch256[pxOff + kBgraBlueOffset] = tone;
+            splitPatch256[pxOff + kBgraGreenOffset] = tone;
+            splitPatch256[pxOff + kBgraRedOffset] = tone;
+            splitPatch256[pxOff + kBgraAlphaOffset] = kOpaqueAlpha;
+        }
+    }
+
+    for (bool isDark : {true, false}) {
+        const char* themeLabel = isDark ? "Dark" : "Light";
+        double winRtSpreadDip96 = 0.0;
+        double winRtSpreadDip144 = 0.0;
+        double captureSpreadDip96 = 0.0;
+        double captureSpreadDip144 = 0.0;
+
+        for (int dpi : {kWindowDpi, kHighDpi}) {
+            const double scale = static_cast<double>(dpi) / static_cast<double>(kDpiBaseFloat);
+            const int frameW = (dpi == kWindowDpi) ? kParityFrameWidthPx : kParityFrameWidth144Px;
+            const int frameH = (dpi == kWindowDpi) ? kParityFrameHeightPx : kParityFrameHeight144Px;
+
+            std::vector<std::uint8_t> winRtSplitOut;
+            expect(GlassRenderer::evaluateProductionHostBackdropGraphForTest(
+                       isDark, dpi, splitPatch256.data(),
+                       kSplitEdgePatchWidthPx, kSplitEdgePatchHeightPx, winRtSplitOut),
+                   "Production WinRT OpticsFxNode 256x128 split evaluation failed");
+            const std::vector<double> winRtProfile = extractHorizontalLumaProfile(
+                winRtSplitOut, kSplitEdgePatchWidthPx, kSplitEdgePatchHeightPx,
+                kSplitEdgeBandTopY, kSplitEdgeBandBottomY);
+            const EdgeSpreadMetrics winRtEdge = measureEdgeSpread10To90(
+                winRtProfile,
+                kSplitEdgeLeftPlateauBegin, kSplitEdgeLeftPlateauEnd,
+                kSplitEdgeRightPlateauBegin, kSplitEdgeRightPlateauEnd,
+                "Production WinRT OpticsFxNode split-edge 10%-90% spread measurement failed");
+            const double winRtSpreadDip = winRtEdge.spreadPx / scale;
+            expect(winRtSpreadDip >= kWinRtMinSpreadDip && winRtSpreadDip <= kWinRtMaxSpreadDip,
+                   "Production WinRT OpticsFxNode split-edge spreadDip fell outside [16.0, 34.0] DIP");
+
+            std::vector<std::uint8_t> warpSplitOut;
+            renderWarpSplitCaptureFrame(isDark, dpi, frameW, frameH, warpSplitOut);
+            const int centerY = frameH / 2;
+            const int halfBandPx = static_cast<int>(std::lround(static_cast<double>(kWarpSplitBandHalfHeightDip) * scale));
+            const std::vector<double> warpProfile = extractHorizontalLumaProfile(
+                warpSplitOut, frameW, frameH, centerY - halfBandPx, centerY + halfBandPx);
+            const int leftBeginPx = static_cast<int>(std::lround(static_cast<double>(kWarpSplitLeftPlateauBeginDip) * scale));
+            const int leftEndPx = static_cast<int>(std::lround(static_cast<double>(kWarpSplitLeftPlateauEndDip) * scale));
+            const int rightBeginPx = static_cast<int>(std::lround(static_cast<double>(kWarpSplitRightPlateauBeginDip) * scale));
+            const int rightEndPx = static_cast<int>(std::lround(static_cast<double>(kWarpSplitRightPlateauEndDip) * scale));
+            const EdgeSpreadMetrics warpEdge = measureEdgeSpread10To90(
+                warpProfile, leftBeginPx, leftEndPx, rightBeginPx, rightEndPx,
+                "WARP HLSL Capture split-edge 10%-90% spread measurement failed");
+            const double captureSpreadDip = warpEdge.spreadPx / scale;
+
+            expect(std::fabs(winRtSpreadDip - captureSpreadDip) <= kMaxWinRtVsCaptureSpreadDeltaDip,
+                   "WinRT OpticsFxNode vs WARP HLSL Capture split-edge spreadDip delta exceeded 3.5 DIP");
+
+            if (dpi == kWindowDpi) {
+                winRtSpreadDip96 = winRtSpreadDip;
+                captureSpreadDip96 = captureSpreadDip;
+            } else {
+                winRtSpreadDip144 = winRtSpreadDip;
+                captureSpreadDip144 = captureSpreadDip;
+            }
+
+            std::cout << std::fixed << std::setprecision(2)
+                      << "Split-edge blur spread [" << themeLabel << ", " << dpi << " DPI]: "
+                      << "WinRT=" << winRtEdge.spreadPx << " px (" << winRtSpreadDip << " DIP), "
+                      << "WARP Capture=" << warpEdge.spreadPx << " px (" << captureSpreadDip << " DIP), "
+                      << "delta=" << std::fabs(winRtSpreadDip - captureSpreadDip) << " DIP\n";
+        }
+
+        expect(std::fabs(winRtSpreadDip144 - winRtSpreadDip96) <= kMaxWinRtDpiSpreadDeltaDip,
+               "Production WinRT OpticsFxNode 144-DPI vs 96-DPI spreadDip scaling delta exceeded 1.5 DIP");
+        expect(std::fabs(captureSpreadDip144 - captureSpreadDip96) <= kMaxWarpDpiSpreadDeltaDip,
+               "WARP HLSL Capture 144-DPI vs 96-DPI spreadDip scaling delta exceeded 2.5 DIP");
+    }
+
     std::cout << "Production WinRT OpticsFxNode graph vs WARP HLSL parity and GaussianBlur test passed.\n";
+}
+
+LRESULT CALLBACK calibSplitBgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (msg == WM_ERASEBKGND) {
+        return 1;
+    }
+    if (msg == WM_PAINT) {
+        PAINTSTRUCT ps{};
+        HDC dc = BeginPaint(hwnd, &ps);
+        if (dc != nullptr) {
+            RECT rc{};
+            GetClientRect(hwnd, &rc);
+            const int midX = rc.right / 2;
+            const RECT leftRc{0, 0, midX, rc.bottom};
+            const RECT rightRc{midX, 0, rc.right, rc.bottom};
+            HBRUSH blackBrush = CreateSolidBrush(RGB(kBlackChannelByte, kBlackChannelByte, kBlackChannelByte));
+            HBRUSH whiteBrush = CreateSolidBrush(RGB(kWhiteChannelByte, kWhiteChannelByte, kWhiteChannelByte));
+            if (blackBrush) {
+                FillRect(dc, &leftRc, blackBrush);
+                DeleteObject(blackBrush);
+            }
+            if (whiteBrush) {
+                FillRect(dc, &rightRc, whiteBrush);
+                DeleteObject(whiteBrush);
+            }
+            EndPaint(hwnd, &ps);
+        }
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+LRESULT CALLBACK calibTargetProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (msg == WM_ERASEBKGND) {
+        return 1;
+    }
+    if (msg == kCalibBackdropReadyMsg) {
+        auto* notified = reinterpret_cast<bool*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        if (notified != nullptr) {
+            *notified = true;
+        }
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+struct RgbMean {
+    double r = 0.0;
+    double g = 0.0;
+    double b = 0.0;
+};
+
+[[nodiscard]] double maxRgbChannelDelta(const RgbMean& a, const RgbMean& b) noexcept {
+    return std::max(std::fabs(a.r - b.r), std::max(std::fabs(a.g - b.g), std::fabs(a.b - b.b)));
+}
+
+struct CalibModeSample {
+    RgbMean leftRgb{};
+    RgbMean rightRgb{};
+    double leftLuma = 0.0;
+    double rightLuma = 0.0;
+    double relX10 = 0.0;
+    double relX90 = 0.0;
+    double spreadPx = 0.0;
+    double spreadDip = 0.0;
+    bool guarded = false;
+    bool captureUploaded = false;
+};
+
+struct CalibTriple {
+    CalibModeSample bareHostBackdrop{};
+    CalibModeSample winRtFrosted{};
+    CalibModeSample liveCaptureHlsl{};
+};
+
+struct CalibDpiPair {
+    CalibTriple dpi96{};
+    CalibTriple dpi144{};
+};
+
+[[nodiscard]] RgbMean computeRgbBandMean(
+    const std::vector<std::uint8_t>& bgra,
+    int width,
+    int height,
+    int xBegin,
+    int xEnd) {
+    expect(width > 0 && height > 0 && xBegin >= 0 && xEnd > xBegin && xEnd <= width,
+           "Invalid horizontal range in computeRgbBandMean");
+    double rSum = 0.0;
+    double gSum = 0.0;
+    double bSum = 0.0;
+    const double count = static_cast<double>(height) * static_cast<double>(xEnd - xBegin);
+    for (int y = 0; y < height; ++y) {
+        const std::size_t rowOff =
+            static_cast<std::size_t>(y) * static_cast<std::size_t>(width) * kBgraBytesPerPixel;
+        for (int x = xBegin; x < xEnd; ++x) {
+            const std::size_t pxOff = rowOff + static_cast<std::size_t>(x) * kBgraBytesPerPixel;
+            bSum += static_cast<double>(bgra[pxOff + kBgraBlueOffset]);
+            gSum += static_cast<double>(bgra[pxOff + kBgraGreenOffset]);
+            rSum += static_cast<double>(bgra[pxOff + kBgraRedOffset]);
+        }
+    }
+    return {rSum / count, gSum / count, bSum / count};
+}
+
+void captureScreenStripBgra(int screenX, int screenY, int width, int height, std::vector<std::uint8_t>& outBgra) {
+    expect(width > 0 && height > 0, "Invalid dimensions in captureScreenStripBgra");
+
+    struct ScopedScreenDc {
+        HDC dc = nullptr;
+        ~ScopedScreenDc() { if (dc) ReleaseDC(nullptr, dc); }
+    } screenDc{GetDC(nullptr)};
+    expect(screenDc.dc != nullptr, "GetDC(nullptr) failed in captureScreenStripBgra");
+
+    struct ScopedMemDc {
+        HDC dc = nullptr;
+        ~ScopedMemDc() { if (dc) DeleteDC(dc); }
+    } memDc{CreateCompatibleDC(screenDc.dc)};
+    expect(memDc.dc != nullptr, "CreateCompatibleDC failed in captureScreenStripBgra");
+
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = width;
+    bmi.bmiHeader.biHeight = -height;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    void* bits = nullptr;
+    struct ScopedDib {
+        HBITMAP bmp = nullptr;
+        ~ScopedDib() { if (bmp) DeleteObject(bmp); }
+    } dib{CreateDIBSection(screenDc.dc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0)};
+    expect(dib.bmp != nullptr && bits != nullptr, "CreateDIBSection failed in captureScreenStripBgra");
+
+    struct ScopedSelect {
+        HDC dc = nullptr;
+        HGDIOBJ old = nullptr;
+        ~ScopedSelect() { if (dc && old) SelectObject(dc, old); }
+    } oldObj{memDc.dc, SelectObject(memDc.dc, dib.bmp)};
+    expect(oldObj.old != nullptr, "SelectObject failed in captureScreenStripBgra");
+
+    if (BitBlt(memDc.dc, 0, 0, width, height, screenDc.dc, screenX, screenY, SRCCOPY) == FALSE) {
+        const DWORD err = GetLastError();
+        throw std::runtime_error(
+            "BitBlt screen capture failed in captureScreenStripBgra (GetLastError=" + std::to_string(err) + ")");
+    }
+    expect(GdiFlush() != FALSE, "GdiFlush failed after screen capture BitBlt");
+
+    const std::size_t byteCount =
+        static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * kBgraBytesPerPixel;
+    outBgra.resize(byteCount);
+    std::memcpy(outBgra.data(), bits, byteCount);
+}
+
+void runLiveDwmBlurCalibration(const char* outPath) {
+    expect(outPath != nullptr && outPath[0] != '\0', "Missing output path for --calibrate-blur");
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
+    ScopedRuntimeInit runtimeInit;
+
+    const HMONITOR primaryMon = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO monInfo{};
+    monInfo.cbSize = sizeof(monInfo);
+    expect(GetMonitorInfoW(primaryMon, &monInfo) != FALSE,
+           "GetMonitorInfoW failed during live DWM blur calibration");
+
+    const int monW = monInfo.rcMonitor.right - monInfo.rcMonitor.left;
+    const int monH = monInfo.rcMonitor.bottom - monInfo.rcMonitor.top;
+    const int seamX = monInfo.rcMonitor.left + monW / 2;
+    const int seamY = monInfo.rcMonitor.top + monH / 2;
+    const int bgW = std::min(kCalibBgWidthPx, monW) & ~1;
+    const int bgH = std::min(kCalibBgHeightPx, monH) & ~1;
+    const int bgLeft = seamX - bgW / 2;
+    const int bgTop = seamY - bgH / 2;
+
+    HINSTANCE instance = GetModuleHandleW(nullptr);
+    ScopedWindowClass bgClass(instance, calibSplitBgProc, kCalibBgWindowClassName);
+    ScopedWindowClass targetClass(instance, calibTargetProc, kCalibTargetWindowClassName);
+
+    constexpr DWORD kCalibExStyle = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+    constexpr DWORD kCalibStyle = WS_POPUP | WS_VISIBLE;
+
+    ScopedHwnd bgWindow(CreateWindowExW(
+        kCalibExStyle,
+        kCalibBgWindowClassName,
+        kCalibBgWindowTitle,
+        kCalibStyle,
+        bgLeft,
+        bgTop,
+        bgW,
+        bgH,
+        nullptr,
+        nullptr,
+        instance,
+        nullptr));
+    HWND bgHwnd = bgWindow.get();
+    expect(SetWindowPos(bgHwnd, HWND_TOPMOST, bgLeft, bgTop, bgW, bgH, SWP_NOACTIVATE | SWP_SHOWWINDOW) != FALSE,
+           "SetWindowPos failed for split-backdrop calibration window");
+    InvalidateRect(bgHwnd, nullptr, FALSE);
+    UpdateWindow(bgHwnd);
+    pumpMessages();
+    (void)DwmFlush();
+    Sleep(kCalibBgSettleSleepMs);
+
+    const int initW = kParityFrameWidthPx;
+    const int initH = kParityFrameHeightPx;
+    ScopedHwnd targetWindow(CreateWindowExW(
+        kCalibExStyle,
+        kCalibTargetWindowClassName,
+        kCalibTargetWindowTitle,
+        kCalibStyle,
+        seamX - initW / 2,
+        seamY - initH / 2,
+        initW,
+        initH,
+        nullptr,
+        nullptr,
+        instance,
+        nullptr));
+    HWND targetHwnd = targetWindow.get();
+    bool backdropNotified = false;
+    SetWindowLongPtrW(targetHwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&backdropNotified));
+    expect(SetWindowPos(targetHwnd, HWND_TOPMOST,
+                        seamX - initW / 2, seamY - initH / 2, initW, initH,
+                        SWP_NOACTIVATE | SWP_SHOWWINDOW) != FALSE,
+           "SetWindowPos failed for target calibration window");
+    expect(SetWindowPos(bgHwnd, targetHwnd, bgLeft, bgTop, bgW, bgH,
+                        SWP_NOACTIVATE | SWP_SHOWWINDOW) != FALSE,
+           "SetWindowPos failed placing split-backdrop directly behind target calibration window");
+    pumpMessages();
+
+    GlassRenderer renderer;
+    expect(renderer.initialize(targetHwnd, initW, initH, kWindowDpi),
+           "GlassRenderer::initialize failed during live DWM blur calibration");
+    expect(renderer.isUsingWinRtComp(),
+           "Live DWM blur calibration requires active WinRT composition on Windows 11");
+    renderer.setBackdropFrameNotificationMessage(kCalibBackdropReadyMsg);
+
+    const GlassLayout layout = GlassLayout::compute(
+        static_cast<float>(kParityFrameWidthPx),
+        static_cast<float>(kParityFrameHeightPx),
+        Phase::ready,
+        LockTargets::both(),
+        AppPage::main,
+        false,
+        false);
+    const float bandTopDip = layout.primaryActionRect.bottom + kCalibBandCtaPadDip;
+    const float bandBottomDip = layout.footerRect.top - kCalibBandFooterPadDip;
+    expect(bandBottomDip - bandTopDip >= kCalibMinBandHeightDip
+           && bandTopDip > layout.slabRect.top
+           && bandBottomDip < layout.slabRect.bottom,
+           "Unobstructed slab calibration band validation failed");
+
+    std::ostringstream report;
+    report << std::fixed << std::setprecision(kCalibReportDecimalPrecision);
+    report << "=== KeyboardClean Live Win11 DWM Blur Calibration Report ===\n";
+    report << "MonitorPx=" << monW << "x" << monH
+           << " SeamScreen=(" << seamX << "," << seamY << ")"
+           << " SplitBgPx=" << bgW << "x" << bgH << "\n";
+    report << "UnobstructedSlabBandDip=[" << bandTopDip << ", " << bandBottomDip
+           << "] SlabRectDip=[" << layout.slabRect.left << ", " << layout.slabRect.top
+           << ", " << layout.slabRect.right << ", " << layout.slabRect.bottom << "]\n";
+    report << "kHostBackdropBlurDip=" << kHostBackdropBlurDip << "\n\n";
+
+    CalibDpiPair darkResults{};
+    CalibDpiPair lightResults{};
+
+    std::vector<std::uint8_t> stripBgra;
+    for (int dpi : {kWindowDpi, kHighDpi}) {
+        const double scale = static_cast<double>(dpi) / static_cast<double>(kDpiBaseFloat);
+        const int winW = (dpi == kWindowDpi) ? kParityFrameWidthPx : kParityFrameWidth144Px;
+        const int winH = (dpi == kWindowDpi) ? kParityFrameHeightPx : kParityFrameHeight144Px;
+        const int targetLeft = seamX - winW / 2;
+        const int targetTop = seamY - winH / 2;
+
+        renderer.setBackdropCaptureActive(false);
+        renderer.setBackdropCaptureDisabledForTest(true);
+        expect(SetWindowPos(targetHwnd, HWND_TOPMOST, targetLeft, targetTop, winW, winH,
+                            SWP_NOACTIVATE | SWP_SHOWWINDOW) != FALSE,
+               "SetWindowPos failed when resizing calibration target window");
+        expect(renderer.resize(winW, winH, dpi),
+               "GlassRenderer::resize failed during live DWM blur calibration");
+        pumpMessages();
+
+        const int bandY0 = static_cast<int>(std::lround(static_cast<double>(bandTopDip) * scale));
+        const int bandY1 = static_cast<int>(std::lround(static_cast<double>(bandBottomDip) * scale));
+        const int stripH = bandY1 - bandY0;
+        const int captureScreenY = targetTop + bandY0;
+        const int localSeamX = winW / 2;
+        const int plateauNearPx = static_cast<int>(std::lround(static_cast<double>(kCalibPlateauNearDip) * scale));
+        const int plateauFarPx = static_cast<int>(std::lround(static_cast<double>(kCalibPlateauFarDip) * scale));
+        const int leftBegin = localSeamX - plateauFarPx;
+        const int leftEnd = localSeamX - plateauNearPx;
+        const int rightBegin = localSeamX + plateauNearPx;
+        const int rightEnd = localSeamX + plateauFarPx;
+
+        const auto captureAndLog = [&](const char* themeLabel,
+                                       const char* modeLabel,
+                                       const char* extraTag,
+                                       bool guarded,
+                                       bool captureUploaded) -> CalibModeSample {
+            pumpMessages();
+            (void)DwmFlush();
+            Sleep(kCalibModeSettleSleepMs);
+            captureScreenStripBgra(targetLeft, captureScreenY, winW, stripH, stripBgra);
+            const RgbMean leftRgb = computeRgbBandMean(stripBgra, winW, stripH, leftBegin, leftEnd);
+            const RgbMean rightRgb = computeRgbBandMean(stripBgra, winW, stripH, rightBegin, rightEnd);
+            const std::vector<double> profile = extractHorizontalLumaProfile(stripBgra, winW, stripH, 0, stripH);
+            const EdgeSpreadMetrics edge = measureEdgeSpread10To90(
+                profile, leftBegin, leftEnd, rightBegin, rightEnd,
+                "Live DWM blur calibration split-edge 10%-90% measurement failed");
+            const double spreadDip = edge.spreadPx / scale;
+            const double relX10 = edge.x10 - static_cast<double>(localSeamX);
+            const double relX90 = edge.x90 - static_cast<double>(localSeamX);
+
+            report << "DPI=" << dpi
+                   << " Win=" << winW << "x" << winH
+                   << " Theme=" << themeLabel
+                   << " Mode=" << modeLabel
+                   << " LeftRGB=(" << leftRgb.r << "," << leftRgb.g << "," << leftRgb.b << ")"
+                   << " RightRGB=(" << rightRgb.r << "," << rightRgb.g << "," << rightRgb.b << ")"
+                   << " LeftLuma=" << edge.leftVal
+                   << " RightLuma=" << edge.rightVal
+                   << " RelX10=" << relX10
+                   << " RelX90=" << relX90
+                   << " SpreadPx=" << edge.spreadPx
+                   << " SpreadDip=" << spreadDip;
+            if (extraTag != nullptr && extraTag[0] != '\0') {
+                report << " " << extraTag;
+            }
+            report << "\n";
+
+            CalibModeSample sample{};
+            sample.leftRgb = leftRgb;
+            sample.rightRgb = rightRgb;
+            sample.leftLuma = edge.leftVal;
+            sample.rightLuma = edge.rightVal;
+            sample.relX10 = relX10;
+            sample.relX90 = relX90;
+            sample.spreadPx = edge.spreadPx;
+            sample.spreadDip = spreadDip;
+            sample.guarded = guarded;
+            sample.captureUploaded = captureUploaded;
+            return sample;
+        };
+
+        for (bool isDark : {true, false}) {
+            const char* themeLabel = isDark ? "Dark" : "Light";
+            CalibDpiPair& themePair = isDark ? darkResults : lightResults;
+            CalibTriple& triple = (dpi == kWindowDpi) ? themePair.dpi96 : themePair.dpi144;
+            GlassViewModel vm = makeTransparentViewModel(isDark);
+            vm.dpi = dpi;
+
+            // Mode 1: Bare HostBackdropBrush (rawHostBackdrop)
+            renderer.setBackdropCaptureActive(false);
+            renderer.setBackdropCaptureDisabledForTest(true);
+            renderer.setHostBackdropEffectDegradeModeForTest(HostBackdropEffectDegradeMode::rawHostBackdrop);
+            renderUntilHostBackdropSettled(renderer, vm, layout, "Calibration BareHostBackdrop render failed");
+            if (renderer.consumeNeedsBackdropFollowupRepaint()) {
+                expect(renderer.render(vm, layout), "Calibration BareHostBackdrop follow-up render failed");
+            }
+            triple.bareHostBackdrop = captureAndLog(themeLabel, "BareHostBackdrop", "", false, false);
+
+            // Mode 2: Full Live WinRT Composition (kHostBackdropBlurDip + ColorMatrix + GammaTransfer)
+            renderer.setBackdropCaptureActive(false);
+            renderer.setBackdropCaptureDisabledForTest(true);
+            renderer.setHostBackdropEffectDegradeModeForTest(HostBackdropEffectDegradeMode::none);
+            renderUntilHostBackdropSettled(renderer, vm, layout, "Calibration WinRtFrosted render failed");
+            if (renderer.consumeNeedsBackdropFollowupRepaint()) {
+                expect(renderer.render(vm, layout), "Calibration WinRtFrosted follow-up render failed");
+            }
+            const bool winRtGuarded = renderer.lastRenderedFrameLuminosityGuarded();
+            triple.winRtFrosted = captureAndLog(
+                themeLabel,
+                "WinRtFrosted",
+                winRtGuarded ? "Guarded=1" : "Guarded=0",
+                winRtGuarded,
+                false);
+
+            // Mode 3: Live Capture HLSL
+            backdropNotified = false;
+            renderer.setHostBackdropEffectDegradeModeForTest(HostBackdropEffectDegradeMode::none);
+            renderer.setBackdropCaptureDisabledForTest(false);
+            renderer.setBackdropCaptureActive(true);
+            renderer.invalidateBackdropCapture(true);
+            expect(renderer.render(vm, layout), "Calibration LiveCaptureHlsl kick render failed");
+            const ULONGLONG captureDeadline = GetTickCount64() + kCalibCaptureWaitTimeoutMs;
+            while (!backdropNotified && GetTickCount64() < captureDeadline) {
+                pumpMessages();
+                if (backdropNotified) {
+                    break;
+                }
+                Sleep(kCalibCapturePollMs);
+                expect(renderer.render(vm, layout), "Calibration LiveCaptureHlsl poll render failed");
+            }
+            expect(renderer.render(vm, layout), "Calibration LiveCaptureHlsl final render failed");
+            if (renderer.consumeNeedsBackdropFollowupRepaint()) {
+                expect(renderer.render(vm, layout), "Calibration LiveCaptureHlsl follow-up render failed");
+            }
+            const bool captureGuarded = renderer.lastRenderedFrameLuminosityGuarded();
+            const std::string captureTag = std::string(backdropNotified ? "CaptureUploaded=1" : "CaptureUploaded=0")
+                + (captureGuarded ? " Guarded=1" : " Guarded=0");
+            triple.liveCaptureHlsl = captureAndLog(
+                themeLabel,
+                "LiveCaptureHlsl",
+                captureTag.c_str(),
+                captureGuarded,
+                backdropNotified);
+
+            renderer.setBackdropCaptureActive(false);
+            renderer.setBackdropCaptureDisabledForTest(true);
+        }
+    }
+
+    renderer.shutdown();
+
+    const auto flushReportToDisk = [&]() -> std::string {
+        const std::string reportStr = report.str();
+        std::ofstream outFile(outPath, std::ios::binary | std::ios::trunc);
+        expect(outFile.is_open(), "Failed to open --calibrate-blur output file");
+        outFile.write(reportStr.data(), static_cast<std::streamsize>(reportStr.size()));
+        outFile.close();
+        expect(outFile.good(), "Failed to write --calibrate-blur output file");
+        return reportStr;
+    };
+
+    const auto expectCalib = [&](bool condition, const std::string& message) {
+        if (!condition) {
+            report << "FAIL: " << message << "\n";
+            try {
+                const std::string failedReport = flushReportToDisk();
+                std::cout << failedReport;
+            } catch (const std::exception& writeEx) {
+                std::cerr << "Warning: failed to flush calibration failure report: " << writeEx.what() << "\n";
+            }
+            expect(false, message.c_str());
+        }
+    };
+
+    struct CalibThemeEntry {
+        const char* label = nullptr;
+        const CalibDpiPair* pair = nullptr;
+    };
+    struct CalibDpiEntry {
+        int dpi = 0;
+        const CalibTriple* triple = nullptr;
+    };
+
+    const CalibThemeEntry themeEntries[] = {
+        {"Dark", &darkResults},
+        {"Light", &lightResults}
+    };
+
+    double maxPlateauDeltaRgb = 0.0;
+    double minCaptureSpreadDip = 0.0;
+    double maxCaptureSpreadDip = 0.0;
+    double maxCaptureDpiDeltaDip = 0.0;
+    double minFrostedMinusBareSpreadPx = 0.0;
+    bool summarySeeded = false;
+
+    report << "\n";
+    for (const CalibThemeEntry& themeEntry : themeEntries) {
+        const CalibDpiEntry dpiEntries[] = {
+            {kWindowDpi, &themeEntry.pair->dpi96},
+            {kHighDpi, &themeEntry.pair->dpi144}
+        };
+        for (const CalibDpiEntry& dpiEntry : dpiEntries) {
+            const CalibTriple& t = *dpiEntry.triple;
+            const double leftDelta = maxRgbChannelDelta(t.winRtFrosted.leftRgb, t.liveCaptureHlsl.leftRgb);
+            const double rightDelta = maxRgbChannelDelta(t.winRtFrosted.rightRgb, t.liveCaptureHlsl.rightRgb);
+            const double plateauDelta = std::max(leftDelta, rightDelta);
+            const double frostedMinusBarePx = t.winRtFrosted.spreadPx - t.bareHostBackdrop.spreadPx;
+
+            if (!summarySeeded) {
+                maxPlateauDeltaRgb = plateauDelta;
+                minCaptureSpreadDip = t.liveCaptureHlsl.spreadDip;
+                maxCaptureSpreadDip = t.liveCaptureHlsl.spreadDip;
+                minFrostedMinusBareSpreadPx = frostedMinusBarePx;
+                summarySeeded = true;
+            } else {
+                maxPlateauDeltaRgb = std::max(maxPlateauDeltaRgb, plateauDelta);
+                minCaptureSpreadDip = std::min(minCaptureSpreadDip, t.liveCaptureHlsl.spreadDip);
+                maxCaptureSpreadDip = std::max(maxCaptureSpreadDip, t.liveCaptureHlsl.spreadDip);
+                minFrostedMinusBareSpreadPx = std::min(minFrostedMinusBareSpreadPx, frostedMinusBarePx);
+            }
+
+            report << "Check DPI=" << dpiEntry.dpi
+                   << " Theme=" << themeEntry.label
+                   << " BareSpreadPx=" << t.bareHostBackdrop.spreadPx
+                   << " WinRtSpreadPx=" << t.winRtFrosted.spreadPx
+                   << " FrostedMinusBarePx=" << frostedMinusBarePx
+                   << " CaptureSpreadDip=" << t.liveCaptureHlsl.spreadDip
+                   << " PlateauDeltaRGB=(" << leftDelta << "," << rightDelta << ")"
+                   << " MaxPlateauDeltaRGB=" << plateauDelta
+                   << " WinRtGuarded=" << (t.winRtFrosted.guarded ? 1 : 0)
+                   << " CaptureUploaded=" << (t.liveCaptureHlsl.captureUploaded ? 1 : 0)
+                   << " CaptureGuarded=" << (t.liveCaptureHlsl.guarded ? 1 : 0)
+                   << "\n";
+        }
+
+        const double captureDpiDeltaDip = std::fabs(
+            themeEntry.pair->dpi144.liveCaptureHlsl.spreadDip - themeEntry.pair->dpi96.liveCaptureHlsl.spreadDip);
+        maxCaptureDpiDeltaDip = std::max(maxCaptureDpiDeltaDip, captureDpiDeltaDip);
+        report << "Check Theme=" << themeEntry.label
+               << " CaptureDpiSpreadDeltaDip=" << captureDpiDeltaDip
+               << " (96DPI=" << themeEntry.pair->dpi96.liveCaptureHlsl.spreadDip
+               << ", 144DPI=" << themeEntry.pair->dpi144.liveCaptureHlsl.spreadDip << ")\n";
+    }
+
+    for (const CalibThemeEntry& themeEntry : themeEntries) {
+        const CalibDpiEntry dpiEntries[] = {
+            {kWindowDpi, &themeEntry.pair->dpi96},
+            {kHighDpi, &themeEntry.pair->dpi144}
+        };
+        for (const CalibDpiEntry& dpiEntry : dpiEntries) {
+            const CalibTriple& t = *dpiEntry.triple;
+            const double leftDelta = maxRgbChannelDelta(t.winRtFrosted.leftRgb, t.liveCaptureHlsl.leftRgb);
+            const double rightDelta = maxRgbChannelDelta(t.winRtFrosted.rightRgb, t.liveCaptureHlsl.rightRgb);
+
+            expectCalib(
+                t.winRtFrosted.guarded,
+                "Live DWM calibration [" + std::string(themeEntry.label) + ", " + std::to_string(dpiEntry.dpi)
+                    + " DPI]: WinRtFrosted Guarded must be 1");
+            expectCalib(
+                t.liveCaptureHlsl.captureUploaded,
+                "Live DWM calibration [" + std::string(themeEntry.label) + ", " + std::to_string(dpiEntry.dpi)
+                    + " DPI]: LiveCaptureHlsl CaptureUploaded must be 1");
+            expectCalib(
+                t.liveCaptureHlsl.guarded,
+                "Live DWM calibration [" + std::string(themeEntry.label) + ", " + std::to_string(dpiEntry.dpi)
+                    + " DPI]: LiveCaptureHlsl Guarded must be 1");
+
+            if (leftDelta > kCalibMaxLivePlateauDeltaRgb || rightDelta > kCalibMaxLivePlateauDeltaRgb) {
+                std::ostringstream msg;
+                msg << std::fixed << std::setprecision(kCalibReportDecimalPrecision)
+                    << "Live DWM calibration [" << themeEntry.label << ", " << dpiEntry.dpi
+                    << " DPI]: WinRtFrosted vs LiveCaptureHlsl plateau RGB max channel delta exceeded "
+                    << kCalibMaxLivePlateauDeltaRgb << " (left=" << leftDelta << ", right=" << rightDelta << ")";
+                expectCalib(false, msg.str());
+            }
+
+            if (t.liveCaptureHlsl.spreadDip < kCalibCaptureMinSpreadDip
+                || t.liveCaptureHlsl.spreadDip > kCalibCaptureMaxSpreadDip) {
+                std::ostringstream msg;
+                msg << std::fixed << std::setprecision(kCalibReportDecimalPrecision)
+                    << "Live DWM calibration [" << themeEntry.label << ", " << dpiEntry.dpi
+                    << " DPI]: LiveCaptureHlsl spreadDip=" << t.liveCaptureHlsl.spreadDip
+                    << " fell outside [" << kCalibCaptureMinSpreadDip << ", " << kCalibCaptureMaxSpreadDip << "] DIP";
+                expectCalib(false, msg.str());
+            }
+
+            if (t.winRtFrosted.spreadPx < t.bareHostBackdrop.spreadPx) {
+                std::ostringstream msg;
+                msg << std::fixed << std::setprecision(kCalibReportDecimalPrecision)
+                    << "Live DWM calibration [" << themeEntry.label << ", " << dpiEntry.dpi
+                    << " DPI]: WinRtFrosted spreadPx=" << t.winRtFrosted.spreadPx
+                    << " was less than BareHostBackdrop spreadPx=" << t.bareHostBackdrop.spreadPx;
+                expectCalib(false, msg.str());
+            }
+        }
+
+        const double captureDpiDeltaDip = std::fabs(
+            themeEntry.pair->dpi144.liveCaptureHlsl.spreadDip - themeEntry.pair->dpi96.liveCaptureHlsl.spreadDip);
+        if (captureDpiDeltaDip > kCalibMaxCaptureDpiDeltaDip) {
+            std::ostringstream msg;
+            msg << std::fixed << std::setprecision(kCalibReportDecimalPrecision)
+                << "Live DWM calibration [" << themeEntry.label
+                << "]: |captureSpreadDip144 - captureSpreadDip96|=" << captureDpiDeltaDip
+                << " exceeded " << kCalibMaxCaptureDpiDeltaDip << " DIP";
+            expectCalib(false, msg.str());
+        }
+    }
+
+    report << "PASS: Live DWM calibration acceptance checks passed"
+           << " (maxPlateauDeltaRGB=" << maxPlateauDeltaRgb << "<=" << kCalibMaxLivePlateauDeltaRgb
+           << ", captureSpreadDip=[" << minCaptureSpreadDip << "," << maxCaptureSpreadDip
+           << "] in [" << kCalibCaptureMinSpreadDip << "," << kCalibCaptureMaxSpreadDip << "]"
+           << ", maxCaptureDpiDeltaDip=" << maxCaptureDpiDeltaDip << "<=" << kCalibMaxCaptureDpiDeltaDip
+           << ", minFrostedMinusBareSpreadPx=" << minFrostedMinusBareSpreadPx
+           << ", bareSpreadPx=[96Dark=" << darkResults.dpi96.bareHostBackdrop.spreadPx
+           << ", 96Light=" << lightResults.dpi96.bareHostBackdrop.spreadPx
+           << ", 144Dark=" << darkResults.dpi144.bareHostBackdrop.spreadPx
+           << ", 144Light=" << lightResults.dpi144.bareHostBackdrop.spreadPx << "])\n";
+
+    const std::string reportStr = flushReportToDisk();
+    std::cout << reportStr;
 }
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     try {
+        if (argc >= 3 && std::string_view(argv[1]) == kCalibFlagArg) {
+            runLiveDwmBlurCalibration(argv[2]);
+            return 0;
+        }
         testGdiFallbackRetirementLifecycle();
         testWinRtCommitPreservesWmQuit();
         testWinRtFrostedHostBackdropLifecycle();
+        testAppMessageLoopPutBrushRecovery();
         testProductionWinRtEffectGraphParityWithWarp();
         std::cout << "All GDI retirement tests passed.\n";
         return 0;

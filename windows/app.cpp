@@ -65,6 +65,8 @@ static_assert(kMaxTestDelayRevealMs <= kVirtualDesktopRevealDeadlineMs - kVirtua
 constexpr long long kMinTestDelayRevealMs = 0;
 constexpr long long kMinTestFailCancelPostCount = 0;
 constexpr long long kMaxTestFailCancelPostCount = 32;
+constexpr long long kMinTestFailPutBrushCount = 0;
+constexpr long long kMaxTestFailPutBrushCount = 16;
 constexpr int kDecimalRadix = 10;
 constexpr int kMaxDeferredRenderPasses = 2;
 constexpr std::chrono::milliseconds kTestInjectLockWaitTimeout{1500};
@@ -113,12 +115,15 @@ struct LaunchOptions {
     bool testInjectTrayOpenDuringRender = false;
     bool testCloakPostRenderOnce = false;
     bool testLoseHudOnFirstLock = false;
+    bool testDisableBackdropCapture = false;
     DWORD testDelayRevealMs = 0;
     DWORD testDelayResumedRevealMs = 0;
     int testFailHudCancelPostsRemaining = 0;
     int testFailCloseCancelPostsRemaining = 0;
+    int testFailPutBrushCount = 0;
     std::optional<std::chrono::milliseconds> testLockDuration;
     std::wstring settingsKey;
+    std::wstring testInstanceSuffix;
     std::optional<GUID> testOverrideDesktopId;
 };
 
@@ -171,6 +176,13 @@ LaunchOptions parseOptions(const wchar_t* cmdLine) {
                     argv[++i], kMinTestFailCancelPostCount, kMaxTestFailCancelPostCount)) {
                 opts.testFailCloseCancelPostsRemaining = static_cast<int>(*clamped);
             }
+        } else if (arg == L"--test-disable-backdrop-capture") {
+            opts.testDisableBackdropCapture = true;
+        } else if (arg == L"--test-fail-put-brush-count" && i + 1 < argc) {
+            if (const auto clamped = parseClampedLongLong(
+                    argv[++i], kMinTestFailPutBrushCount, kMaxTestFailPutBrushCount)) {
+                opts.testFailPutBrushCount = static_cast<int>(*clamped);
+            }
         } else if (arg == L"--test-lock-duration-ms" && i + 1 < argc) {
             if (const auto clamped = parseClampedLongLong(
                     argv[++i], kMinTestLockDuration.count(), kMaxTestLockDuration.count())) {
@@ -178,6 +190,8 @@ LaunchOptions parseOptions(const wchar_t* cmdLine) {
             }
         } else if (arg == L"--settings-key" && i + 1 < argc) {
             opts.settingsKey = argv[++i];
+        } else if (arg == L"--test-instance-suffix" && i + 1 < argc) {
+            opts.testInstanceSuffix = argv[++i];
         } else if (arg == L"--test-override-desktop-id" && i + 1 < argc) {
             GUID parsed{};
             if (parseGuidString(argv[++i], parsed)) {
@@ -643,6 +657,7 @@ private:
     RenderFrameResult renderCurrentFrame(bool callerHandlesStashedVerify = false);
     GlassViewModel buildViewModel() const;
 
+    bool isIsolatedTestInstance() const { return options_.testHooks && !options_.testInstanceSuffix.empty(); }
     HICON trayIconForPhase() const;
     void addTray();
     void updateTray();
@@ -1565,6 +1580,14 @@ bool App::ensureRendererInitialized() {
     }
 
     rendererState_ = RendererState::ready;
+    if (options_.testHooks) {
+        if (options_.testDisableBackdropCapture) {
+            renderer_.setBackdropCaptureDisabledForTest(true);
+        }
+        if (options_.testFailPutBrushCount > 0) {
+            renderer_.setSimulateHostBackdropPutBrushFailureCountForTest(options_.testFailPutBrushCount);
+        }
+    }
     // Sync geometry in case WM_SIZE or WM_DPICHANGED arrived reentrantly during initialize().
     renderer_.resize(widthPx_, heightPx_, dpi_);
     if (std::exchange(reentrantPaintDuringInit_, false) && IsWindowVisible(window_)) {
@@ -4389,6 +4412,7 @@ HICON App::trayIconForPhase() const {
 }
 
 void App::addTray() {
+    if (isIsolatedTestInstance()) return;
     NOTIFYICONDATAW item{sizeof(item)};
     item.hWnd = window_;
     item.uID = trayId;
@@ -4407,6 +4431,7 @@ void App::updateTray() {
         SendMessageW(window_, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(bigIcon));
         SendMessageW(window_, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(smallIcon));
     }
+    if (isIsolatedTestInstance()) return;
     NOTIFYICONDATAW item{sizeof(item)};
     item.hWnd = window_;
     item.uID = trayId;
@@ -5716,8 +5741,12 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
 
     case backdropFollowupRepaintMessage:
         backdropFollowupRepaintPosted_ = false;
-        if (isRendererReady() && !isRenderSuppressed() && IsWindowVisible(window_)) {
-            renderCurrentFrame();
+        if (isRendererReady() && IsWindowVisible(window_)) {
+            if (renderInProgress_) {
+                deferredRenderRequested_ = true;
+            } else if (!isRenderSuppressed()) {
+                renderCurrentFrame();
+            }
         }
         return 0;
 
@@ -5767,6 +5796,16 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
         case queryCloseCancelRetryArmedCount: return static_cast<LRESULT>(closeCancelRetryArmedCount_);
         case queryCloseCancelRetryToken: return static_cast<LRESULT>(lastArmedCloseCancelRetryToken_);
         case queryLastAckedCancelToken: return static_cast<LRESULT>(lastAckedCancelToken_);
+        case queryUsingFrostedHostBackdropEffect:
+            return (isRendererReady() && renderer_.isUsingFrostedHostBackdropEffect()) ? 1 : 0;
+        case queryUsingLuminosityGuardedHostBackdrop:
+            return (isRendererReady() && renderer_.isUsingLuminosityGuardedHostBackdrop()) ? 1 : 0;
+        case queryLastRenderedFrameLuminosityGuarded:
+            return (isRendererReady() && renderer_.lastRenderedFrameLuminosityGuarded()) ? 1 : 0;
+        case queryHostBackdropBindCount:
+            return static_cast<LRESULT>(isRendererReady() ? renderer_.hostBackdropBindCount() : 0u);
+        case queryHasPendingHostBackdropEffect:
+            return (isRendererReady() && renderer_.hasPendingHostBackdropEffect()) ? 1 : 0;
         default: return 0;
         }
 
@@ -5939,10 +5978,12 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
         worker_.shutdown();
         diagnostics_.shutdown();
         WTSUnRegisterSessionNotification(window_);
-        NOTIFYICONDATAW icon{sizeof(icon)};
-        icon.hWnd = window_;
-        icon.uID = trayId;
-        Shell_NotifyIconW(NIM_DELETE, &icon);
+        if (!isIsolatedTestInstance()) {
+            NOTIFYICONDATAW icon{sizeof(icon)};
+            icon.hWnd = window_;
+            icon.uID = trayId;
+            Shell_NotifyIconW(NIM_DELETE, &icon);
+        }
         // A synchronous redraw during initialization can reenter WM_DESTROY.
         // Let the initializer release its resources after that call unwinds.
         if (rendererState_ == RendererState::ready) renderer_.shutdown();
@@ -5972,9 +6013,17 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t* args, int) {
     DWORD session = 0;
     if (!ProcessIdToSessionId(GetCurrentProcessId(), &session) || session == 0) return 2;
 
-    HANDLE only = CreateMutexW(nullptr, FALSE, clean::instanceName);
+    const bool isolatedTestInstance = options.testHooks && !options.testInstanceSuffix.empty();
+    const std::wstring mutexName = isolatedTestInstance
+        ? (std::wstring(clean::instanceName) + L"." + options.testInstanceSuffix)
+        : std::wstring(clean::instanceName);
+    HANDLE only = CreateMutexW(nullptr, FALSE, mutexName.c_str());
     if (!only) return 1;
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        if (isolatedTestInstance) {
+            CloseHandle(only);
+            return 3;
+        }
         if (options.background) {
             CloseHandle(only);
             return 0;

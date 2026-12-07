@@ -66,6 +66,11 @@ enum TestStateQuery : WPARAM {
     queryLastResumedRevealDeadlineDeltaMs = 34,
     queryCloseCancelRetryArmedCount = 35,
     queryCloseCancelRetryToken = 36,
-    queryLastAckedCancelToken = 37
+    queryLastAckedCancelToken = 37,
+    queryUsingFrostedHostBackdropEffect = 38,
+    queryUsingLuminosityGuardedHostBackdrop = 39,
+    queryLastRenderedFrameLuminosityGuarded = 40,
+    queryHostBackdropBindCount = 41,
+    queryHasPendingHostBackdropEffect = 42
 };
 }

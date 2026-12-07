@@ -172,6 +172,9 @@ public:
     }
     [[nodiscard]] int appliedHostBackdropDpi() const noexcept { return cachedOpticsDpi_; }
     [[nodiscard]] bool appliedHostBackdropDark() const noexcept { return cachedOpticsDark_; }
+    [[nodiscard]] HostBackdropEffectDegradeMode appliedHostBackdropActualMode() const noexcept {
+        return cachedOpticsActualMode_;
+    }
     [[nodiscard]] bool appliedHostBackdropDwmEnabled() const noexcept { return appliedHostBackdropDwmEnabled_; }
     [[nodiscard]] HostBackdropTransitionOrder lastHostBackdropTransitionOrder() const noexcept {
         return lastHostBackdropTransitionOrder_;
@@ -197,6 +200,7 @@ public:
     void setHostBackdropPendingPollsForTest(int pendingPolls);
     void setPendingHostBackdropTimeoutMsForTest(ULONGLONG timeoutMs);
     void setSimulateHostBackdropPutBrushFailureForTest(bool fail);
+    void setSimulateHostBackdropPutBrushFailureCountForTest(int count);
     void setSimulatePresentFailureForTest(bool fail);
     void setSimulateFlushFailureForTest(bool fail);
     void setSimulateCommitFailureForTest(bool fail);
@@ -214,11 +218,24 @@ private:
         ComPtr<ABI::Windows::UI::Composition::ICompositionBrush> brush;
         int dpi = 0;
         bool dark = false;
-        HostBackdropEffectDegradeMode degradeMode = HostBackdropEffectDegradeMode::none;
+        HostBackdropEffectDegradeMode requestedMode = HostBackdropEffectDegradeMode::none;
+        HostBackdropEffectDegradeMode actualMode = HostBackdropEffectDegradeMode::none;
         bool hasBlur = false;
         bool hasGuard = false;
         bool needsBind = false;
         bool isPending = false;
+    };
+
+    struct CommittedBackdropGeometry {
+        bool valid = false;
+        int widthPx = 0;
+        int heightPx = 0;
+        int dpi = 0;
+        float slabLeft = 0.0f;
+        float slabTop = 0.0f;
+        float slabRight = 0.0f;
+        float slabBottom = 0.0f;
+        float slabRadius = 0.0f;
     };
 
     void ensureWin32Icons();
@@ -229,6 +246,9 @@ private:
     void clearPendingHostBackdropEffect();
     [[nodiscard]] bool commitWinRtComposition();
     bool createLegacyDCompTree(IDXGIDevice* dxgiDevice);
+    [[nodiscard]] bool backdropGeometryChanged(const GlassLayout& layout) const noexcept;
+    void recordCommittedBackdropGeometry(const GlassLayout& layout) noexcept;
+    [[nodiscard]] bool hasRemainingBrushBindRetries(HostBackdropEffectDegradeMode requestedMode) const noexcept;
     [[nodiscard]] StagedWinRtBackdropBrush prepareWinRtBackdropBrush(bool isDark);
     [[nodiscard]] bool applyStagedWinRtBackdropBrush(const StagedWinRtBackdropBrush& staged);
     void finalizeStagedWinRtBackdropBrush(StagedWinRtBackdropBrush& staged, bool putSucceeded);
@@ -421,10 +441,11 @@ private:
     ComPtr<ABI::Windows::UI::Composition::ICompositionRoundedRectangleGeometry> backdropGeom_;
     int cachedOpticsDpi_ = 0;
     bool cachedOpticsDark_ = false;
-    HostBackdropEffectDegradeMode cachedOpticsDegradeMode_ = HostBackdropEffectDegradeMode::none;
+    HostBackdropEffectDegradeMode cachedOpticsActualMode_ = HostBackdropEffectDegradeMode::none;
     bool frostedHostBackdropEffect_ = false;
     bool frostedBackdropLuminosityGuarded_ = false;
     bool winRtBackdropVisible_ = false;
+    CommittedBackdropGeometry committedBackdropGeom_{};
     bool appliedHostBackdropDwmEnabled_ = false;
     bool needsBackdropFollowupRepaint_ = false;
     HostBackdropTransitionOrder lastHostBackdropTransitionOrder_ = HostBackdropTransitionOrder::none;
@@ -441,6 +462,7 @@ private:
     int pendingBackdropDpi_ = 0;
     bool pendingBackdropDark_ = false;
     HostBackdropEffectDegradeMode pendingBackdropDegradeMode_ = HostBackdropEffectDegradeMode::none;
+    HostBackdropEffectDegradeMode pendingBackdropActualMode_ = HostBackdropEffectDegradeMode::none;
     bool pendingBackdropHasBlur_ = false;
     bool pendingBackdropHasGuard_ = false;
     bool pendingBackdropIncludedSatMatrix_ = false;
@@ -454,6 +476,11 @@ private:
     bool timedOutPendingDark_ = false;
     HostBackdropEffectDegradeMode timedOutPendingDegradeMode_ = HostBackdropEffectDegradeMode::none;
 
+    bool degradedBrushSettledValid_ = false;
+    int degradedBrushSettledDpi_ = 0;
+    bool degradedBrushSettledDark_ = false;
+    HostBackdropEffectDegradeMode degradedBrushSettledRequestedMode_ = HostBackdropEffectDegradeMode::none;
+
     bool failedBrushBindValid_ = false;
     int failedBrushBindDpi_ = 0;
     bool failedBrushBindDark_ = false;
@@ -464,6 +491,7 @@ private:
     HostBackdropEffectDegradeMode hostBackdropDegradeMode_ = HostBackdropEffectDegradeMode::none;
     int hostBackdropPendingPollsForTest_ = 0;
     bool simulateHostBackdropPutBrushFailureForTest_ = false;
+    int simulateHostBackdropPutBrushFailureCountForTest_ = 0;
     bool simulatePresentFailureForTest_ = false;
     bool simulateFlushFailureForTest_ = false;
     bool simulateCommitFailureForTest_ = false;
