@@ -324,7 +324,13 @@ struct RevealProgress {
                 && !prog.reprobedAfterMove
                 && obs.moveElapsedMs >= kVirtualDesktopWrongGuidBailoutMs
                 && (!obs.hasActualDesktopGuid || guidsEqual(obs.actualDesktopGuid, prog.moveTargetGuid)));
-            if (probeTargetConfirmedOffDesktop) {
+            const bool probeTargetConfirmedMismatchedCurrent = (obs.presence == VirtualDesktopPresence::onCurrent
+                && !prog.reprobedAfterMove
+                && obs.moveElapsedMs >= kVirtualDesktopWrongGuidBailoutMs
+                && obs.hasActualDesktopGuid
+                && !isNullGuid(obs.actualDesktopGuid)
+                && !guidsEqual(obs.actualDesktopGuid, prog.moveTargetGuid));
+            if (probeTargetConfirmedOffDesktop || probeTargetConfirmedMismatchedCurrent) {
                 return RevealStepAction::reprobeDesktop;
             }
             return RevealStepAction::wait;
@@ -376,10 +382,16 @@ struct RevealProgress {
 [[nodiscard]] constexpr RevealProgress prepareProgressForFinishResume(
     RevealProgress prog,
     VirtualDesktopPresence obsPresence,
-    bool missingOrChangedProvenance = false) noexcept {
+    bool missingOrChangedProvenance = false,
+    bool hasActualDesktopGuid = false,
+    const GUID& actualDesktopGuid = {}) noexcept {
     if (missingOrChangedProvenance) {
         prog.requireDestinationGuidProof = true;
     }
+    const bool confirmedTargetMismatch = prog.hasMoveTargetGuid
+        && hasActualDesktopGuid
+        && !isNullGuid(actualDesktopGuid)
+        && !guidsEqual(actualDesktopGuid, prog.moveTargetGuid);
     if (obsPresence == VirtualDesktopPresence::onOtherDesktop) {
         prog.requireDestinationGuidProof = true;
         if (prog.hasMoveTargetGuid) {
@@ -390,6 +402,17 @@ struct RevealProgress {
             prog.probeSucceeded = false;
             prog.probeMoveExhausted = false;
         }
+    } else if (confirmedTargetMismatch && !prog.reprobedAfterMove) {
+        prog.requireDestinationGuidProof = true;
+        if (prog.moveSource == RevealMoveSource::probe) {
+            prog.reprobedAfterMove = true;
+        }
+        prog.hasMoveTargetGuid = false;
+        prog.moveTargetGuid = {};
+        prog.moveSource = RevealMoveSource::none;
+        prog.probeFinished = false;
+        prog.probeSucceeded = false;
+        prog.probeMoveExhausted = false;
     }
     return prog;
 }

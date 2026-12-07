@@ -31,6 +31,13 @@ enum class HudPlacementSite {
     lockedTrayOpen
 };
 
+enum class DesktopGuidProofStatus {
+    notChecked,
+    valid,
+    missing,
+    mismatched
+};
+
 struct HudPlacementDiagnostic {
     HudPlacementOutcome outcome = HudPlacementOutcome::failed;
     HudPlacementSite site = HudPlacementSite::finishPostRender;
@@ -40,7 +47,9 @@ struct HudPlacementDiagnostic {
     DWORD cloakedValue = 0;
     VirtualDesktopPresence presence = VirtualDesktopPresence::notTrackedByShell;
     HRESULT vdmHr = S_OK;
+    bool vdmQuerySkipped = false;
     bool topmost = false;
+    DesktopGuidProofStatus guidProof = DesktopGuidProofStatus::notChecked;
     DWORD revealElapsedMs = 0;
     int recoveryAttempt = 0;
 };

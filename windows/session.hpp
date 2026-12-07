@@ -415,6 +415,51 @@ struct PreparingHudRecoveryTracker {
     }
 };
 
+enum class PendingCancelKind { none, hudSession, closeAll };
+
+struct PendingCancelDelivery {
+    PendingCancelKind kind = PendingCancelKind::none;
+    std::uint32_t sessionId = 0;
+    std::uint32_t closeSeq = 0;
+    Issue issue = Issue::none;
+    RenderFailureStage stage = RenderFailureStage::none;
+    std::uint32_t closeToken = 0;
+
+    [[nodiscard]] constexpr bool active() const noexcept {
+        return kind != PendingCancelKind::none;
+    }
+    [[nodiscard]] constexpr bool matchesHudSession(std::uint32_t sid, std::uint32_t cSeq) const noexcept {
+        return kind == PendingCancelKind::hudSession && sid != 0 && sessionId == sid && closeSeq == cSeq;
+    }
+    constexpr void armHudSession(std::uint32_t sid, std::uint32_t cSeq, RenderFailureStage s) noexcept {
+        if (sid == 0 || kind == PendingCancelKind::closeAll) {
+            return;
+        }
+        kind = PendingCancelKind::hudSession;
+        sessionId = sid;
+        closeSeq = cSeq;
+        issue = Issue::renderFailed;
+        stage = s;
+        closeToken = 0;
+    }
+    constexpr void armCloseAll(Issue iss, std::uint32_t token) noexcept {
+        kind = PendingCancelKind::closeAll;
+        sessionId = 0;
+        closeSeq = 0;
+        issue = iss;
+        stage = RenderFailureStage::none;
+        closeToken = token;
+    }
+    constexpr void clearHudSessionOnly() noexcept {
+        if (kind == PendingCancelKind::hudSession) {
+            *this = {};
+        }
+    }
+    constexpr void clear() noexcept {
+        *this = {};
+    }
+};
+
 class Timeline {
 public:
     Timeline(LockTargets targets, Shortcut shortcut, Clock::time_point now,

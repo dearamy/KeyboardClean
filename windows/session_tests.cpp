@@ -2782,6 +2782,50 @@ void testFinishResumeAndHudPlacementDiagnostics() {
                "Probe move after reprobedAfterMove=true with matching GUID must wait (bounded to 1 reprobe)");
         expect(evaluateRevealStep(noGuidObs, prog) == RevealStepAction::wait,
                "Probe move after reprobedAfterMove=true without GUID must wait (bounded to 1 reprobe)");
+
+        // Healthy current-desktop window with confirmed mismatched actual GUID (kDesktop1 != kDesktop2):
+        // waits strictly before bailout, triggers reprobeDesktop at bailout once, then waits once reprobedAfterMove==true.
+        prog.reprobedAfterMove = false;
+        RevealObservation mismatchedCurrentObs{};
+        mismatchedCurrentObs.visible = true;
+        mismatchedCurrentObs.iconic = false;
+        mismatchedCurrentObs.cloaked = false;
+        mismatchedCurrentObs.isTopmost = true;
+        mismatchedCurrentObs.presence = VirtualDesktopPresence::onCurrent;
+        mismatchedCurrentObs.hasActualDesktopGuid = true;
+        mismatchedCurrentObs.actualDesktopGuid = kDesktop1;
+        mismatchedCurrentObs.elapsedMs = kProbeMoveElapsedMs;
+        mismatchedCurrentObs.moveElapsedMs = kVirtualDesktopWrongGuidBailoutMs - kOneMs;
+
+        expect(evaluateRevealStep(mismatchedCurrentObs, prog) == RevealStepAction::wait,
+               "Probe move onCurrent with mismatched GUID before bailout threshold must wait");
+
+        mismatchedCurrentObs.moveElapsedMs = kVirtualDesktopWrongGuidBailoutMs;
+        expect(evaluateRevealStep(mismatchedCurrentObs, prog) == RevealStepAction::reprobeDesktop,
+               "Probe move onCurrent with confirmed mismatched GUID at bailout must trigger reprobeDesktop");
+
+        RevealObservation cloakedMismatchedCurrentObs = mismatchedCurrentObs;
+        cloakedMismatchedCurrentObs.cloaked = true;
+        expect(evaluateRevealStep(cloakedMismatchedCurrentObs, prog) == RevealStepAction::reprobeDesktop,
+               "Cloaked probe move onCurrent with confirmed mismatched GUID at bailout must trigger reprobeDesktop");
+
+        // Missing or null actual GUID onCurrent must NOT trigger reprobeDesktop (preserves target proof and waits)
+        RevealObservation missingCurrentGuidObs = mismatchedCurrentObs;
+        missingCurrentGuidObs.hasActualDesktopGuid = false;
+        missingCurrentGuidObs.actualDesktopGuid = kNullGuid;
+        expect(evaluateRevealStep(missingCurrentGuidObs, prog) == RevealStepAction::wait,
+               "Probe move onCurrent with missing actual GUID must wait instead of reprobing");
+
+        RevealObservation nullCurrentGuidObs = mismatchedCurrentObs;
+        nullCurrentGuidObs.hasActualDesktopGuid = true;
+        nullCurrentGuidObs.actualDesktopGuid = kNullGuid;
+        expect(evaluateRevealStep(nullCurrentGuidObs, prog) == RevealStepAction::wait,
+               "Probe move onCurrent with null actual GUID must wait instead of reprobing");
+
+        // Bounded to 1 reprobe onCurrent as well
+        prog.reprobedAfterMove = true;
+        expect(evaluateRevealStep(mismatchedCurrentObs, prog) == RevealStepAction::wait,
+               "Probe move onCurrent with mismatched GUID after reprobedAfterMove=true must wait (bounded to 1 reprobe)");
     }
 
     // 3. canResumeRevealFromFinish & prepareProgressForFinishResume
@@ -2894,25 +2938,108 @@ void testFinishResumeAndHudPlacementDiagnostics() {
                    "hasConsistentDesktopProvenance must return true for identical non-null GUIDs");
         }
 
-        // missingOrChangedProvenance == true on onCurrent: enables requireDestinationGuidProof while preserving moveTarget/probe state
+        // missingOrChangedProvenance == true with missing/null GUID on onCurrent:
+        // enables requireDestinationGuidProof while preserving moveTarget/probe state (even when !reprobedAfterMove)
         {
-            const RevealProgress resumed =
-                prepareProgressForFinishResume(baseProg, VirtualDesktopPresence::onCurrent, true);
-            expect(resumed.requireDestinationGuidProof,
-                   "onCurrent finish resume with missingOrChangedProvenance must enable requireDestinationGuidProof");
-            expect(resumed.hasMoveTargetGuid == baseProg.hasMoveTargetGuid
-                   && guidsEqual(resumed.moveTargetGuid, baseProg.moveTargetGuid)
-                   && resumed.moveSource == baseProg.moveSource
-                   && resumed.probeFinished == baseProg.probeFinished
-                   && resumed.probeSucceeded == baseProg.probeSucceeded
-                   && resumed.probeMoveExhausted == baseProg.probeMoveExhausted
-                   && resumed.requireTopmost == baseProg.requireTopmost
-                   && resumed.triedNonTopmostBootstrap == baseProg.triedNonTopmostBootstrap
-                   && resumed.registryMoveExhausted == baseProg.registryMoveExhausted
-                   && resumed.registryMoveAttempts == baseProg.registryMoveAttempts
-                   && resumed.probeMoveAttempts == baseProg.probeMoveAttempts
-                   && resumed.reprobedAfterMove == baseProg.reprobedAfterMove,
-                   "onCurrent finish resume with missingOrChangedProvenance must preserve move target and probe state");
+            RevealProgress freshProbeProg = baseProg;
+            freshProbeProg.reprobedAfterMove = false;
+
+            const RevealProgress resumedMissing = prepareProgressForFinishResume(
+                freshProbeProg, VirtualDesktopPresence::onCurrent, true, false, kNullGuid);
+            expect(resumedMissing.requireDestinationGuidProof,
+                   "onCurrent finish resume with missing GUID must enable requireDestinationGuidProof");
+            expect(resumedMissing.hasMoveTargetGuid == freshProbeProg.hasMoveTargetGuid
+                   && guidsEqual(resumedMissing.moveTargetGuid, freshProbeProg.moveTargetGuid)
+                   && resumedMissing.moveSource == freshProbeProg.moveSource
+                   && resumedMissing.probeFinished == freshProbeProg.probeFinished
+                   && resumedMissing.probeSucceeded == freshProbeProg.probeSucceeded
+                   && resumedMissing.probeMoveExhausted == freshProbeProg.probeMoveExhausted
+                   && resumedMissing.requireTopmost == freshProbeProg.requireTopmost
+                   && resumedMissing.triedNonTopmostBootstrap == freshProbeProg.triedNonTopmostBootstrap
+                   && resumedMissing.registryMoveExhausted == freshProbeProg.registryMoveExhausted
+                   && resumedMissing.registryMoveAttempts == freshProbeProg.registryMoveAttempts
+                   && resumedMissing.probeMoveAttempts == freshProbeProg.probeMoveAttempts
+                   && !resumedMissing.reprobedAfterMove,
+                   "onCurrent finish resume with missing GUID must preserve move target, probe state, and reprobedAfterMove");
+
+            const RevealProgress resumedNull = prepareProgressForFinishResume(
+                freshProbeProg, VirtualDesktopPresence::onCurrent, true, true, kNullGuid);
+            expect(resumedNull.requireDestinationGuidProof
+                   && resumedNull.hasMoveTargetGuid
+                   && guidsEqual(resumedNull.moveTargetGuid, kDesktop2)
+                   && resumedNull.moveSource == RevealMoveSource::probe
+                   && resumedNull.probeFinished
+                   && resumedNull.probeSucceeded
+                   && resumedNull.probeMoveExhausted
+                   && !resumedNull.reprobedAfterMove,
+                   "onCurrent finish resume with null actual GUID must treat GUID as missing and preserve target/probe state");
+
+            const RevealProgress resumedMatching = prepareProgressForFinishResume(
+                freshProbeProg, VirtualDesktopPresence::onCurrent, false, true, kDesktop2);
+            expect(!resumedMatching.requireDestinationGuidProof
+                   && resumedMatching.hasMoveTargetGuid
+                   && guidsEqual(resumedMatching.moveTargetGuid, kDesktop2)
+                   && resumedMatching.moveSource == RevealMoveSource::probe
+                   && resumedMatching.probeFinished
+                   && resumedMatching.probeSucceeded
+                   && resumedMatching.probeMoveExhausted
+                   && !resumedMatching.reprobedAfterMove,
+                   "onCurrent finish resume with matching target GUID must preserve target/probe state");
+        }
+
+        // Confirmed mismatch on onCurrent (actualDesktopGuid == kDesktop1 != moveTargetGuid == kDesktop2):
+        // when !reprobedAfterMove, clears target/probe state, enables GUID proof, and sets reprobedAfterMove for probe source.
+        {
+            RevealProgress freshProbeProg = baseProg;
+            freshProbeProg.reprobedAfterMove = false;
+
+            const RevealProgress resumedMismatch = prepareProgressForFinishResume(
+                freshProbeProg, VirtualDesktopPresence::onCurrent, false, true, kDesktop1);
+            expect(resumedMismatch.requireDestinationGuidProof,
+                   "onCurrent confirmed mismatch must enable requireDestinationGuidProof");
+            expect(resumedMismatch.reprobedAfterMove,
+                   "onCurrent confirmed mismatch for probe move must set reprobedAfterMove=true");
+            expect(!resumedMismatch.hasMoveTargetGuid
+                   && isNullGuid(resumedMismatch.moveTargetGuid)
+                   && resumedMismatch.moveSource == RevealMoveSource::none
+                   && !resumedMismatch.probeFinished
+                   && !resumedMismatch.probeSucceeded
+                   && !resumedMismatch.probeMoveExhausted,
+                   "onCurrent confirmed mismatch when !reprobedAfterMove must clear move target and probe state");
+            expect(resumedMismatch.requireTopmost == freshProbeProg.requireTopmost
+                   && resumedMismatch.triedNonTopmostBootstrap == freshProbeProg.triedNonTopmostBootstrap
+                   && resumedMismatch.registryMoveExhausted == freshProbeProg.registryMoveExhausted
+                   && resumedMismatch.registryMoveAttempts == freshProbeProg.registryMoveAttempts
+                   && resumedMismatch.probeMoveAttempts == freshProbeProg.probeMoveAttempts,
+                   "onCurrent confirmed mismatch must preserve bootstrap and attempt counters");
+
+            // Registry-sourced confirmed mismatch clears target/probe state without consuming probe's reprobedAfterMove budget
+            RevealProgress freshRegistryProg = freshProbeProg;
+            freshRegistryProg.moveSource = RevealMoveSource::registry;
+            const RevealProgress resumedRegMismatch = prepareProgressForFinishResume(
+                freshRegistryProg, VirtualDesktopPresence::onCurrent, false, true, kDesktop1);
+            expect(resumedRegMismatch.requireDestinationGuidProof
+                   && !resumedRegMismatch.reprobedAfterMove
+                   && !resumedRegMismatch.hasMoveTargetGuid
+                   && isNullGuid(resumedRegMismatch.moveTargetGuid)
+                   && resumedRegMismatch.moveSource == RevealMoveSource::none
+                   && !resumedRegMismatch.probeFinished
+                   && !resumedRegMismatch.probeSucceeded
+                   && !resumedRegMismatch.probeMoveExhausted,
+                   "onCurrent confirmed mismatch for registry move must clear target/probe state without setting reprobedAfterMove");
+
+            // Bounded to 1 reprobe: once reprobedAfterMove == true already, confirmed mismatch must NOT clear target/probe again
+            const RevealProgress resumedAlreadyReprobed = prepareProgressForFinishResume(
+                baseProg, VirtualDesktopPresence::onCurrent, true, true, kDesktop1);
+            expect(resumedAlreadyReprobed.requireDestinationGuidProof
+                   && resumedAlreadyReprobed.reprobedAfterMove
+                   && resumedAlreadyReprobed.hasMoveTargetGuid
+                   && guidsEqual(resumedAlreadyReprobed.moveTargetGuid, kDesktop2)
+                   && resumedAlreadyReprobed.moveSource == RevealMoveSource::probe
+                   && resumedAlreadyReprobed.probeFinished
+                   && resumedAlreadyReprobed.probeSucceeded
+                   && resumedAlreadyReprobed.probeMoveExhausted,
+                   "onCurrent confirmed mismatch when reprobedAfterMove==true must NOT clear target/probe state again");
         }
 
         // onOtherDesktop with hasMoveTargetGuid == false: enables GUID proof and preserves probe flags
@@ -3071,7 +3198,8 @@ void testFinishResumeAndHudPlacementDiagnostics() {
                 "\"event\":\"hud_placement_diagnostic\",\"outcome\":\"retry_reveal\","
                 "\"site\":\"finish_post_render\",\"visible\":true,\"iconic\":false,\"cloaked\":true,"
                 "\"cloaked_value\":4294967295,\"presence\":\"not_tracked\",\"vdm_hr\":\"0x8002802b\","
-                "\"topmost\":false,\"reveal_elapsed_ms\":46,\"recovery_attempt\":1}\n";
+                "\"vdm_query_skipped\":false,\"topmost\":false,\"guid_proof\":\"not_checked\","
+                "\"reveal_elapsed_ms\":46,\"recovery_attempt\":1}\n";
             const std::string actual = formatHudPlacementDiagnosticJson(
                 kSessionId, kElapsedNoRelMs, std::nullopt, Phase::preparing, diag);
             expect(actual == expected && actual.find(kRelativeToLockField) == std::string::npos,
@@ -3105,7 +3233,8 @@ void testFinishResumeAndHudPlacementDiagnostics() {
                 "\"phase\":\"preparing\",\"event\":\"hud_placement_diagnostic\",\"outcome\":\"failed\","
                 "\"site\":\"veil_settle_hud_lost\",\"visible\":false,\"iconic\":true,\"cloaked\":false,"
                 "\"cloaked_value\":0,\"presence\":\"on_other\",\"vdm_hr\":\"0x00000000\","
-                "\"topmost\":true,\"reveal_elapsed_ms\":700,\"recovery_attempt\":6}\n";
+                "\"vdm_query_skipped\":false,\"topmost\":true,\"guid_proof\":\"not_checked\","
+                "\"reveal_elapsed_ms\":700,\"recovery_attempt\":6}\n";
             const std::string actualNeg = formatHudPlacementDiagnosticJson(
                 kSessionId, kElapsedNegRelMs, kNegativeRelativeMs, Phase::preparing, diag);
             expect(actualNeg == expectedNeg,
@@ -3116,7 +3245,8 @@ void testFinishResumeAndHudPlacementDiagnostics() {
                 "\"phase\":\"locked\",\"event\":\"hud_placement_diagnostic\",\"outcome\":\"failed\","
                 "\"site\":\"veil_settle_hud_lost\",\"visible\":false,\"iconic\":true,\"cloaked\":false,"
                 "\"cloaked_value\":0,\"presence\":\"on_other\",\"vdm_hr\":\"0x00000000\","
-                "\"topmost\":true,\"reveal_elapsed_ms\":700,\"recovery_attempt\":6}\n";
+                "\"vdm_query_skipped\":false,\"topmost\":true,\"guid_proof\":\"not_checked\","
+                "\"reveal_elapsed_ms\":700,\"recovery_attempt\":6}\n";
             const std::string actualPos = formatHudPlacementDiagnosticJson(
                 kSessionId, kElapsedPosRelMs, kPositiveRelativeMs, Phase::locked, diag);
             expect(actualPos == expectedPos,
@@ -3146,7 +3276,8 @@ void testFinishResumeAndHudPlacementDiagnostics() {
                 "\"event\":\"hud_placement_diagnostic\",\"outcome\":\"recovered\","
                 "\"site\":\"finish_pre_render\",\"visible\":true,\"iconic\":false,\"cloaked\":false,"
                 "\"cloaked_value\":0,\"presence\":\"on_current\",\"vdm_hr\":\"0x00000000\","
-                "\"topmost\":true,\"reveal_elapsed_ms\":12,\"recovery_attempt\":2}\n";
+                "\"vdm_query_skipped\":false,\"topmost\":true,\"guid_proof\":\"not_checked\","
+                "\"reveal_elapsed_ms\":12,\"recovery_attempt\":2}\n";
             const std::string actual = formatHudPlacementDiagnosticJson(
                 kEscapedSessionId, kEscapedElapsedMs, std::nullopt, Phase::preparing, diag);
             expect(actual == expected,
@@ -3177,7 +3308,8 @@ void testFinishResumeAndHudPlacementDiagnostics() {
                     + oc.expectedName
                     + "\",\"site\":\"finish_post_render\",\"visible\":false,\"iconic\":false,\"cloaked\":false,"
                       "\"cloaked_value\":0,\"presence\":\"on_current\",\"vdm_hr\":\"0x00000000\","
-                      "\"topmost\":false,\"reveal_elapsed_ms\":0,\"recovery_attempt\":0}\n";
+                      "\"vdm_query_skipped\":false,\"topmost\":false,\"guid_proof\":\"not_checked\","
+                      "\"reveal_elapsed_ms\":0,\"recovery_attempt\":0}\n";
                 const std::string actual = formatHudPlacementDiagnosticJson(
                     kSessionId, kEnumCheckElapsedMs, std::nullopt, Phase::preparing, diag);
                 expect(actual == expected, "formatHudPlacementDiagnosticJson HudPlacementOutcome name mismatch");
@@ -3211,7 +3343,8 @@ void testFinishResumeAndHudPlacementDiagnostics() {
                     + sc.expectedName
                     + "\",\"visible\":false,\"iconic\":false,\"cloaked\":false,"
                       "\"cloaked_value\":0,\"presence\":\"on_current\",\"vdm_hr\":\"0x00000000\","
-                      "\"topmost\":false,\"reveal_elapsed_ms\":0,\"recovery_attempt\":0}\n";
+                      "\"vdm_query_skipped\":false,\"topmost\":false,\"guid_proof\":\"not_checked\","
+                      "\"reveal_elapsed_ms\":0,\"recovery_attempt\":0}\n";
                 const std::string actual = formatHudPlacementDiagnosticJson(
                     kSessionId, kEnumCheckElapsedMs, std::nullopt, Phase::preparing, diag);
                 expect(actual == expected, "formatHudPlacementDiagnosticJson HudPlacementSite name mismatch");
@@ -3238,12 +3371,269 @@ void testFinishResumeAndHudPlacementDiagnostics() {
                                 "\"site\":\"finish_post_render\",\"visible\":false,\"iconic\":false,\"cloaked\":false,"
                                 "\"cloaked_value\":0,\"presence\":\"")
                     + pc.expectedName
-                    + "\",\"vdm_hr\":\"0x00000000\",\"topmost\":false,\"reveal_elapsed_ms\":0,\"recovery_attempt\":0}\n";
+                    + "\",\"vdm_hr\":\"0x00000000\",\"vdm_query_skipped\":false,\"topmost\":false,"
+                      "\"guid_proof\":\"not_checked\",\"reveal_elapsed_ms\":0,\"recovery_attempt\":0}\n";
                 const std::string actual = formatHudPlacementDiagnosticJson(
                     kSessionId, kEnumCheckElapsedMs, std::nullopt, Phase::preparing, diag);
                 expect(actual == expected, "formatHudPlacementDiagnosticJson VirtualDesktopPresence name mismatch");
             }
+
+            struct GuidProofCase {
+                DesktopGuidProofStatus status;
+                const char* expectedName;
+            };
+            constexpr GuidProofCase kGuidProofCases[] = {
+                {DesktopGuidProofStatus::notChecked, "not_checked"},
+                {DesktopGuidProofStatus::valid, "valid"},
+                {DesktopGuidProofStatus::missing, "missing"},
+                {DesktopGuidProofStatus::mismatched, "mismatched"}
+            };
+            for (const auto& gc : kGuidProofCases) {
+                HudPlacementDiagnostic diag{};
+                diag.outcome = HudPlacementOutcome::failed;
+                diag.site = HudPlacementSite::finishPostRender;
+                diag.presence = VirtualDesktopPresence::onCurrent;
+                diag.guidProof = gc.status;
+                const std::string expected =
+                    std::string("{\"session\":\"133700000000000000-4242-2\",\"elapsed_ms\":10,\"phase\":\"preparing\","
+                                "\"event\":\"hud_placement_diagnostic\",\"outcome\":\"failed\","
+                                "\"site\":\"finish_post_render\",\"visible\":false,\"iconic\":false,\"cloaked\":false,"
+                                "\"cloaked_value\":0,\"presence\":\"on_current\",\"vdm_hr\":\"0x00000000\","
+                                "\"vdm_query_skipped\":false,\"topmost\":false,\"guid_proof\":\"")
+                    + gc.expectedName
+                    + "\",\"reveal_elapsed_ms\":0,\"recovery_attempt\":0}\n";
+                const std::string actual = formatHudPlacementDiagnosticJson(
+                    kSessionId, kEnumCheckElapsedMs, std::nullopt, Phase::preparing, diag);
+                expect(actual == expected, "formatHudPlacementDiagnosticJson DesktopGuidProofStatus name mismatch");
+            }
+
+            // Skipped desktop query emits "vdm_query_skipped":true and "guid_proof":"not_checked"
+            {
+                HudPlacementDiagnostic diag{};
+                diag.outcome = HudPlacementOutcome::failed;
+                diag.site = HudPlacementSite::renderVerify;
+                diag.visible = false;
+                diag.presence = VirtualDesktopPresence::notTrackedByShell;
+                diag.vdmHr = S_OK;
+                diag.vdmQuerySkipped = true;
+                diag.topmost = false;
+                diag.guidProof = DesktopGuidProofStatus::notChecked;
+
+                const std::string expected =
+                    "{\"session\":\"133700000000000000-4242-2\",\"elapsed_ms\":10,\"phase\":\"preparing\","
+                    "\"event\":\"hud_placement_diagnostic\",\"outcome\":\"failed\","
+                    "\"site\":\"render_verify\",\"visible\":false,\"iconic\":false,\"cloaked\":false,"
+                    "\"cloaked_value\":0,\"presence\":\"not_tracked\",\"vdm_hr\":\"0x00000000\","
+                    "\"vdm_query_skipped\":true,\"topmost\":false,\"guid_proof\":\"not_checked\","
+                    "\"reveal_elapsed_ms\":0,\"recovery_attempt\":0}\n";
+                const std::string actual = formatHudPlacementDiagnosticJson(
+                    kSessionId, kEnumCheckElapsedMs, std::nullopt, Phase::preparing, diag);
+                expect(actual == expected,
+                       "formatHudPlacementDiagnosticJson vdmQuerySkipped=true exact serialization mismatch");
+            }
         }
+    }
+
+    // 6. PendingCancelDelivery state machine & injected post-failure retry flow
+    {
+        constexpr std::uint32_t kZeroSessionId = 0u;
+        constexpr std::uint32_t kSessionA = 21u;
+        constexpr std::uint32_t kSessionB = 22u;
+        constexpr std::uint32_t kCloseSeq0 = 0u;
+        constexpr std::uint32_t kCloseSeq1 = 1u;
+        constexpr std::uint32_t kCloseToken1 = 1u;
+        constexpr std::uint32_t kCloseToken2 = 2u;
+
+        // Compile-time constexpr verification of PendingCancelDelivery basics
+        constexpr auto kDefaultPending = PendingCancelDelivery{};
+        static_assert(!kDefaultPending.active());
+        static_assert(kDefaultPending.kind == PendingCancelKind::none);
+        static_assert(!kDefaultPending.matchesHudSession(kZeroSessionId, kCloseSeq0));
+        static_assert(!kDefaultPending.matchesHudSession(kSessionA, kCloseSeq0));
+
+        PendingCancelDelivery basic{};
+        basic.armHudSession(kZeroSessionId, kCloseSeq0, RenderFailureStage::hudDesktopPlacement);
+        expect(!basic.active() && basic.kind == PendingCancelKind::none,
+               "armHudSession must ignore zero sessionId");
+        basic.armHudSession(kSessionA, kCloseSeq0, RenderFailureStage::hudDesktopPlacement);
+        expect(basic.active()
+               && basic.kind == PendingCancelKind::hudSession
+               && basic.matchesHudSession(kSessionA, kCloseSeq0)
+               && !basic.matchesHudSession(kZeroSessionId, kCloseSeq0)
+               && !basic.matchesHudSession(kSessionB, kCloseSeq0)
+               && !basic.matchesHudSession(kSessionA, kCloseSeq1)
+               && basic.issue == Issue::renderFailed
+               && basic.stage == RenderFailureStage::hudDesktopPlacement
+               && basic.closeToken == 0u,
+               "armHudSession must arm hudSession with Issue::renderFailed and exact stage");
+        basic.clearHudSessionOnly();
+        expect(!basic.active() && basic.kind == PendingCancelKind::none,
+               "clearHudSessionOnly must clear an armed hudSession");
+
+        // Injected failing-post simulation harness
+        struct DeliveredCancel {
+            PendingCancelKind kind = PendingCancelKind::none;
+            std::uint32_t sessionId = 0;
+            Issue issue = Issue::none;
+            RenderFailureStage stage = RenderFailureStage::none;
+            std::uint32_t closeToken = 0;
+        };
+
+        bool workerQueueAccepts = false;
+        int failedPostAttempts = 0;
+        std::vector<DeliveredCancel> delivered;
+
+        const auto postCancelSession = [&](std::uint32_t sid, Issue issue, RenderFailureStage stage) -> bool {
+            if (!workerQueueAccepts) {
+                ++failedPostAttempts;
+                return false;
+            }
+            delivered.push_back({PendingCancelKind::hudSession, sid, issue, stage, 0u});
+            return true;
+        };
+        const auto postCancelAll = [&](Issue issue, std::uint32_t token) -> bool {
+            if (!workerQueueAccepts) {
+                ++failedPostAttempts;
+                return false;
+            }
+            delivered.push_back({PendingCancelKind::closeAll, 0u, issue, RenderFailureStage::none, token});
+            return true;
+        };
+
+        PendingCancelDelivery pending{};
+        CloseGate closeGate{};
+
+        const auto requestHudSessionCancel = [&](std::uint32_t sid, std::uint32_t closeSeq, RenderFailureStage stage) {
+            if (!postCancelSession(sid, Issue::renderFailed, stage)) {
+                pending.armHudSession(sid, closeSeq, stage);
+            } else {
+                pending.clearHudSessionOnly();
+            }
+        };
+        const auto hideToTray = [&]() -> std::uint32_t {
+            const std::uint32_t token = closeGate.beginClose();
+            if (!postCancelAll(Issue::cancelled, token)) {
+                pending.armCloseAll(Issue::cancelled, token);
+            } else {
+                pending.clear();
+            }
+            return token;
+        };
+        const auto retryPendingCancel = [&]() -> bool {
+            if (pending.kind == PendingCancelKind::hudSession) {
+                if (postCancelSession(pending.sessionId, pending.issue, pending.stage)) {
+                    pending.clear();
+                    return true;
+                }
+                return false;
+            }
+            if (pending.kind == PendingCancelKind::closeAll) {
+                if (postCancelAll(pending.issue, pending.closeToken)) {
+                    pending.clear();
+                    return true;
+                }
+                return false;
+            }
+            return false;
+        };
+
+        // Step 1: cancelSession post fails -> arms PendingCancelKind::hudSession
+        workerQueueAccepts = false;
+        requestHudSessionCancel(kSessionA, kCloseSeq0, RenderFailureStage::hudDesktopPlacement);
+        expect(pending.active()
+               && pending.kind == PendingCancelKind::hudSession
+               && pending.matchesHudSession(kSessionA, kCloseSeq0)
+               && pending.issue == Issue::renderFailed
+               && pending.stage == RenderFailureStage::hudDesktopPlacement
+               && delivered.empty()
+               && failedPostAttempts == 1,
+               "Failed cancelSession post must arm PendingCancelKind::hudSession");
+
+        // Step 2: hideToTray() runs while worker queue still rejects cancel(Issue::cancelled, token)
+        // -> upgrades/transfers retry to PendingCancelKind::closeAll (preserving token, NOT dropping unlock!)
+        const std::uint32_t closeToken = hideToTray();
+        expect(closeToken == kCloseToken1
+               && pending.active()
+               && pending.kind == PendingCancelKind::closeAll
+               && pending.issue == Issue::cancelled
+               && pending.closeToken == kCloseToken1
+               && pending.sessionId == 0u
+               && pending.closeSeq == 0u
+               && pending.stage == RenderFailureStage::none
+               && !pending.matchesHudSession(kSessionA, kCloseSeq0)
+               && delivered.empty()
+               && failedPostAttempts == 2,
+               "Failed hideToTray cancel post must upgrade pending hudSession to closeAll preserving closeToken");
+
+        // Step 3: Another armHudSession attempt does NOT downgrade closeAll
+        requestHudSessionCancel(kSessionA, kCloseSeq0, RenderFailureStage::hudVerify);
+        pending.armHudSession(kSessionB, kCloseSeq1, RenderFailureStage::veilPlacement);
+        expect(pending.active()
+               && pending.kind == PendingCancelKind::closeAll
+               && pending.issue == Issue::cancelled
+               && pending.closeToken == kCloseToken1
+               && pending.sessionId == 0u
+               && pending.stage == RenderFailureStage::none,
+               "armHudSession must NEVER downgrade an armed closeAll");
+
+        // Step 4: clearHudSessionOnly() preserves closeAll
+        pending.clearHudSessionOnly();
+        expect(pending.active()
+               && pending.kind == PendingCancelKind::closeAll
+               && pending.issue == Issue::cancelled
+               && pending.closeToken == kCloseToken1,
+               "clearHudSessionOnly must preserve an armed closeAll");
+
+        // Step 5a: Retry while worker queue still rejects preserves closeAll
+        expect(!retryPendingCancel()
+               && pending.active()
+               && pending.kind == PendingCancelKind::closeAll
+               && pending.closeToken == kCloseToken1
+               && delivered.empty(),
+               "Failed retryPendingCancel must keep closeAll armed");
+
+        // Step 5b: Subsequent retry posts cancel(Issue::cancelled, token) and succeeds -> clears cleanly
+        workerQueueAccepts = true;
+        expect(retryPendingCancel()
+               && !pending.active()
+               && pending.kind == PendingCancelKind::none
+               && pending.closeToken == 0u
+               && delivered.size() == 1
+               && delivered.back().kind == PendingCancelKind::closeAll
+               && delivered.back().issue == Issue::cancelled
+               && delivered.back().closeToken == kCloseToken1,
+               "Successful retryPendingCancel must deliver closeAll(Issue::cancelled, token) and clear state");
+
+        // Additional check: hudSession retry succeeds cleanly when no hideToTray intervenes
+        workerQueueAccepts = false;
+        requestHudSessionCancel(kSessionB, kCloseSeq1, RenderFailureStage::hudVerify);
+        expect(pending.matchesHudSession(kSessionB, kCloseSeq1),
+               "Second failed cancelSession must arm hudSession for kSessionB");
+        workerQueueAccepts = true;
+        expect(retryPendingCancel()
+               && !pending.active()
+               && delivered.size() == 2
+               && delivered.back().kind == PendingCancelKind::hudSession
+               && delivered.back().sessionId == kSessionB
+               && delivered.back().issue == Issue::renderFailed
+               && delivered.back().stage == RenderFailureStage::hudVerify,
+               "Successful hudSession retry must deliver cancelSession and clear state");
+
+        // Additional check: immediate hideToTray success supersedes and clears an armed hudSession
+        workerQueueAccepts = false;
+        requestHudSessionCancel(kSessionB, kCloseSeq1, RenderFailureStage::hudDesktopPlacement);
+        expect(pending.matchesHudSession(kSessionB, kCloseSeq1),
+               "Setup armed hudSession before immediate hideToTray success");
+        workerQueueAccepts = true;
+        const std::uint32_t secondCloseToken = hideToTray();
+        expect(secondCloseToken == kCloseToken2
+               && !pending.active()
+               && pending.kind == PendingCancelKind::none
+               && delivered.size() == 3
+               && delivered.back().kind == PendingCancelKind::closeAll
+               && delivered.back().issue == Issue::cancelled
+               && delivered.back().closeToken == kCloseToken2,
+               "Immediate hideToTray success must clear any superseded pending hudSession");
     }
 }
 

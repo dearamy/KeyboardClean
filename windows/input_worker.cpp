@@ -294,11 +294,10 @@ void InputWorker::resetShortcutToDefault() {
     if (threadId_) PostThreadMessageW(threadId_, resetShortcutMessage, 0, 0);
 }
 
-void InputWorker::cancel(Issue issue, std::uint32_t closeToken) {
-    if (threadId_) {
-        PostThreadMessageW(threadId_, cancelMessage,
-                           static_cast<WPARAM>(issue), static_cast<LPARAM>(closeToken));
-    }
+bool InputWorker::cancel(Issue issue, std::uint32_t closeToken) {
+    if (!threadId_) return false;
+    return PostThreadMessageW(threadId_, cancelMessage,
+                              static_cast<WPARAM>(issue), static_cast<LPARAM>(closeToken)) != FALSE;
 }
 
 bool InputWorker::cancelSession(std::uint32_t sessionId, Issue issue, RenderFailureStage stage) {

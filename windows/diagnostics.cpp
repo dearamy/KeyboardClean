@@ -106,6 +106,16 @@ const char* virtualDesktopPresenceName(VirtualDesktopPresence presence) noexcept
     }
 }
 
+const char* desktopGuidProofStatusName(DesktopGuidProofStatus status) noexcept {
+    switch (status) {
+    case DesktopGuidProofStatus::valid: return "valid";
+    case DesktopGuidProofStatus::missing: return "missing";
+    case DesktopGuidProofStatus::mismatched: return "mismatched";
+    case DesktopGuidProofStatus::notChecked:
+    default: return "not_checked";
+    }
+}
+
 std::string formatHresultHex(HRESULT hr) {
     const auto bits = static_cast<std::uint32_t>(hr);
     std::string out = "0x";
@@ -313,7 +323,9 @@ std::string formatHudPlacementDiagnosticJson(std::wstring_view sessionId,
         << ",\"cloaked_value\":" << static_cast<std::uint32_t>(diag.cloakedValue)
         << ",\"presence\":\"" << virtualDesktopPresenceName(diag.presence) << '"'
         << ",\"vdm_hr\":\"" << formatHresultHex(diag.vdmHr) << '"'
+        << ",\"vdm_query_skipped\":" << jsonBool(diag.vdmQuerySkipped)
         << ",\"topmost\":" << jsonBool(diag.topmost)
+        << ",\"guid_proof\":\"" << desktopGuidProofStatusName(diag.guidProof) << '"'
         << ",\"reveal_elapsed_ms\":" << static_cast<std::uint32_t>(diag.revealElapsedMs)
         << ",\"recovery_attempt\":" << diag.recoveryAttempt
         << "}\n";
