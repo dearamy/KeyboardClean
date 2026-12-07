@@ -75,6 +75,54 @@ inline double contrastRatio(ColorRgba a, ColorRgba b) {
     return (hi + 0.05) / (lo + 0.05);
 }
 
+// Bounded polling budget for pending WinRT HostBackdropBrush readiness rechecks
+// (shared by GlassRenderer, app timer scheduling, and unit tests).
+inline constexpr ULONGLONG kMaxPendingHostBackdropRecheckMs = 2000;
+
+struct PendingBackdropPollBudget {
+    bool active = false;
+    bool expired = false;
+    ULONGLONG startTick = 0;
+
+    void reset() noexcept {
+        active = false;
+        expired = false;
+        startTick = 0;
+    }
+
+    [[nodiscard]] bool isArmed() const noexcept {
+        return active || expired;
+    }
+
+    [[nodiscard]] bool shouldPoll(
+        bool hasPendingEffect,
+        ULONGLONG nowTick,
+        ULONGLONG maxDurationMs = kMaxPendingHostBackdropRecheckMs) noexcept {
+        if (!hasPendingEffect) {
+            reset();
+            return false;
+        }
+        if (expired) {
+            return false;
+        }
+        if (!active) {
+            active = true;
+            startTick = nowTick;
+            if (maxDurationMs == 0) {
+                expired = true;
+                return false;
+            }
+            return true;
+        }
+        const ULONGLONG elapsed = (nowTick >= startTick) ? (nowTick - startTick) : 0;
+        if (elapsed >= maxDurationMs) {
+            expired = true;
+            return false;
+        }
+        return true;
+    }
+};
+
 // Optical frosted-glass material constants shared across WinRT HostBackdropBrush,
 // HLSL LiquidGlassPS, D2D/GDI fallback, and contrast verification tests.
 inline constexpr float kRec709LumaR = 0.2126f;
@@ -126,7 +174,7 @@ inline constexpr float kLightCardFallbackPressedAlpha = 0.18f;
 inline constexpr float kLightCardFallbackIdleAlpha = 0.20f;
 inline constexpr float kLightCardFallbackAccentAlpha = 0.22f;
 inline constexpr float kLightCardFallbackHoverAlpha = 0.34f;
-inline constexpr float kLightKeycapFillAlpha = 0.24f;
+inline constexpr float kLightKeycapFillAlpha = 0.56f;
 inline constexpr float kLightOrbGuardedCavityAlpha = 0.16f;
 inline constexpr float kLightOrbFallbackCavityAlpha = 0.18f;
 inline constexpr float kLightVeilAlpha = 0.06f;

@@ -1029,7 +1029,6 @@ void testLayoutAndContrast() {
     const auto darkOpaque = GlassPalette::make(true, false, false, false);
     const auto lightOpaque = GlassPalette::make(false, false, false, false);
     const ColorRgba white{1.0f, 1.0f, 1.0f, 1.0f};
-    const ColorRgba black{0.0f, 0.0f, 0.0f, 1.0f};
 
     expect(darkGuarded.luminosityGuarded && lightGuarded.luminosityGuarded,
            "Guarded translucent palettes must set luminosityGuarded == true");
@@ -1089,98 +1088,124 @@ void testLayoutAndContrast() {
         {false, true,  true}   // accent pressed
     };
 
-    // Exhaustive 376-unique-color sweep on guarded translucent palettes over applyFrostedBackdropTransfer
+    // Independent literal assertions on transparent Settings keycap fill tokens
+    // (must NOT reference kLightKeycapFillAlpha / kDarkKeycapFillAlpha).
+    constexpr float kExpectedLightKeycapR = 1.0f;
+    constexpr float kExpectedLightKeycapG = 1.0f;
+    constexpr float kExpectedLightKeycapB = 1.0f;
+    constexpr float kExpectedLightKeycapAlpha = 0.56f;
+    constexpr float kExpectedDarkKeycapR = 16.0f / 255.0f;
+    constexpr float kExpectedDarkKeycapG = 21.0f / 255.0f;
+    constexpr float kExpectedDarkKeycapB = 32.0f / 255.0f;
+    constexpr float kExpectedDarkKeycapAlpha = 0.30f;
+    constexpr float kKeycapAlphaTolerance = 1e-4f;
+    constexpr float kLightKeycapRgbTolerance = 1e-4f;
+    constexpr float kDarkKeycapRgbTolerance = 1e-3f;
+
+    for (const auto* pal : {&lightGuarded, &lightFallback}) {
+        expect(std::fabs(pal->keycapFill.r - kExpectedLightKeycapR) < kLightKeycapRgbTolerance
+               && std::fabs(pal->keycapFill.g - kExpectedLightKeycapG) < kLightKeycapRgbTolerance
+               && std::fabs(pal->keycapFill.b - kExpectedLightKeycapB) < kLightKeycapRgbTolerance
+               && std::fabs(pal->keycapFill.a - kExpectedLightKeycapAlpha) < kKeycapAlphaTolerance,
+               "Light transparent Settings keycapFill must be #FFFFFF at alpha 0.56");
+    }
+    for (const auto* pal : {&darkGuarded, &darkFallback}) {
+        expect(std::fabs(pal->keycapFill.r - kExpectedDarkKeycapR) < kDarkKeycapRgbTolerance
+               && std::fabs(pal->keycapFill.g - kExpectedDarkKeycapG) < kDarkKeycapRgbTolerance
+               && std::fabs(pal->keycapFill.b - kExpectedDarkKeycapB) < kDarkKeycapRgbTolerance
+               && std::fabs(pal->keycapFill.a - kExpectedDarkKeycapAlpha) < kKeycapAlphaTolerance,
+               "Dark transparent Settings keycapFill must be #101520 at alpha 0.30");
+    }
+
+    // Exhaustive 376-unique-color sweep for BOTH guarded (over applyFrostedBackdropTransfer)
+    // and fail-closed unguarded (over raw backdrop) palettes without any textBackplate.
     const ColorSweepResult sweep = buildExhaustiveColorSweep();
-    for (bool isDark : {true, false}) {
-        const auto& p = isDark ? darkGuarded : lightGuarded;
+    const auto verifyFullPaletteSweep = [&](const GlassPalette& p, bool isDark, bool guarded) {
         const double minPrimary = isDark ? kMinDarkPrimaryContrast : kMinLightPrimaryContrast;
+        const ColorRgba hoverCard = cardFillForState(p, true, false, true);
+        const ColorRgba idlePill = cardFillForState(p, false, false, false);
+        const ColorRgba idleCard = cardFillForState(p, false, false, false);
+        const ColorRgba hoverWell = cardFillForState(p, true, false, false);
 
         for (const auto& sample : sweep.uniqueColors) {
-            const ColorRgba transferredBg = applyFrostedBackdropTransfer(sample.toColorRgba(), isDark);
-            const ColorRgba slab = compositeOver(p.slabWashMid, transferredBg);
+            const ColorRgba rawBg = sample.toColorRgba();
+            const ColorRgba effectiveBg = guarded ? applyFrostedBackdropTransfer(rawBg, isDark) : rawBg;
+            const ColorRgba slab = compositeOver(p.slabWashMid, effectiveBg);
 
             expect(contrastRatio(p.textPrimary, slab) >= minPrimary,
-                   isDark ? "Guarded Dark slab direct primary contrast fell below 5.0:1 in 376-color sweep"
-                          : "Guarded Light slab direct primary contrast fell below 7.0:1 in 376-color sweep");
+                   guarded
+                       ? (isDark ? "Guarded Dark slab direct primary contrast fell below 5.0:1 in 376-color sweep"
+                                 : "Guarded Light slab direct primary contrast fell below 7.0:1 in 376-color sweep")
+                       : (isDark ? "Fail-closed Dark slab direct primary contrast fell below 5.0:1 in 376-color sweep"
+                                 : "Fail-closed Light slab direct primary contrast fell below 7.0:1 in 376-color sweep"));
             expect(contrastRatio(p.textSecondary, slab) >= kMinSecondaryContrast,
-                   isDark ? "Guarded Dark slab direct secondary contrast fell below 4.5:1 in 376-color sweep"
-                          : "Guarded Light slab direct secondary contrast fell below 4.5:1 in 376-color sweep");
+                   guarded
+                       ? (isDark ? "Guarded Dark slab direct secondary contrast fell below 4.5:1 in 376-color sweep"
+                                 : "Guarded Light slab direct secondary contrast fell below 4.5:1 in 376-color sweep")
+                       : (isDark ? "Fail-closed Dark slab direct secondary contrast fell below 4.5:1 in 376-color sweep"
+                                 : "Fail-closed Light slab direct secondary contrast fell below 4.5:1 in 376-color sweep"));
 
             for (const auto& cs : kCardStates) {
                 const ColorRgba cardBg = compositeOver(cardFillForState(p, cs.hovered, cs.pressed, cs.accent), slab);
                 expect(contrastRatio(p.textPrimary, cardBg) >= minPrimary,
-                       isDark ? "Guarded Dark card direct primary contrast fell below 5.0:1 in 376-color sweep"
-                              : "Guarded Light card direct primary contrast fell below 7.0:1 in 376-color sweep");
+                       guarded
+                           ? (isDark ? "Guarded Dark card direct primary contrast fell below 5.0:1 in 376-color sweep"
+                                     : "Guarded Light card direct primary contrast fell below 7.0:1 in 376-color sweep")
+                           : (isDark ? "Fail-closed Dark card direct primary contrast fell below 5.0:1 in 376-color sweep"
+                                     : "Fail-closed Light card direct primary contrast fell below 7.0:1 in 376-color sweep"));
                 expect(contrastRatio(p.textSecondary, cardBg) >= kMinSecondaryContrast,
-                       isDark ? "Guarded Dark card direct secondary contrast fell below 4.5:1 in 376-color sweep"
-                              : "Guarded Light card direct secondary contrast fell below 4.5:1 in 376-color sweep");
+                       guarded
+                           ? (isDark ? "Guarded Dark card direct secondary contrast fell below 4.5:1 in 376-color sweep"
+                                     : "Guarded Light card direct secondary contrast fell below 4.5:1 in 376-color sweep")
+                           : (isDark ? "Fail-closed Dark card direct secondary contrast fell below 4.5:1 in 376-color sweep"
+                                     : "Fail-closed Light card direct secondary contrast fell below 4.5:1 in 376-color sweep"));
             }
 
             // Stacked Hovered Summary Card + Nested Idle Duration Pill
-            const ColorRgba hoverCard = cardFillForState(p, true, false, true);
-            const ColorRgba idlePill = cardFillForState(p, false, false, false);
             const ColorRgba stackedSummaryPillBg = compositeOver(idlePill, compositeOver(hoverCard, slab));
             expect(contrastRatio(p.textPrimary, stackedSummaryPillBg) >= minPrimary,
-                   isDark ? "Guarded Dark hovered summary + idle duration pill primary contrast fell below 5.0:1"
-                          : "Guarded Light hovered summary + idle duration pill primary contrast fell below 7.0:1");
+                   guarded
+                       ? (isDark ? "Guarded Dark hovered summary + idle duration pill primary contrast fell below 5.0:1"
+                                 : "Guarded Light hovered summary + idle duration pill primary contrast fell below 7.0:1")
+                       : (isDark ? "Fail-closed Dark hovered summary + idle duration pill primary contrast fell below 5.0:1"
+                                 : "Fail-closed Light hovered summary + idle duration pill primary contrast fell below 7.0:1"));
             expect(contrastRatio(p.textSecondary, stackedSummaryPillBg) >= kMinSecondaryContrast,
-                   isDark ? "Guarded Dark hovered summary + idle duration pill secondary contrast fell below 4.5:1"
-                          : "Guarded Light hovered summary + idle duration pill secondary contrast fell below 4.5:1");
+                   guarded
+                       ? (isDark ? "Guarded Dark hovered summary + idle duration pill secondary contrast fell below 4.5:1"
+                                 : "Guarded Light hovered summary + idle duration pill secondary contrast fell below 4.5:1")
+                       : (isDark ? "Fail-closed Dark hovered summary + idle duration pill secondary contrast fell below 4.5:1"
+                                 : "Fail-closed Light hovered summary + idle duration pill secondary contrast fell below 4.5:1"));
 
             // 3-Layer Settings Shortcut Stack: idle card -> hovered shortcut well -> D2D keycap
-            const ColorRgba idleCard = cardFillForState(p, false, false, false);
-            const ColorRgba hoverWell = cardFillForState(p, true, false, false);
             const ColorRgba settingsKeycapBg =
                 compositeOver(p.keycapFill, compositeOver(hoverWell, compositeOver(idleCard, slab)));
             expect(contrastRatio(p.textPrimary, settingsKeycapBg) >= minPrimary,
-                   isDark ? "Guarded Dark 3-layer Settings shortcut keycap contrast fell below 5.0:1"
-                          : "Guarded Light 3-layer Settings shortcut keycap contrast fell below 7.0:1");
+                   guarded
+                       ? (isDark ? "Guarded Dark 3-layer Settings shortcut keycap contrast fell below 5.0:1"
+                                 : "Guarded Light 3-layer Settings shortcut keycap contrast fell below 7.0:1")
+                       : (isDark ? "Fail-closed Dark 3-layer Settings shortcut keycap contrast fell below 5.0:1"
+                                 : "Fail-closed Light 3-layer Settings shortcut keycap contrast fell below 7.0:1"));
 
             // Orb direct contrast without textBackplate
             const ColorRgba cavity = compositeOver(p.sphereCavity, slab);
             expect(contrastRatio(p.textPrimary, cavity) >= kMinOrbCountdownContrast,
-                   isDark ? "Guarded Dark direct orb countdown contrast fell below 6.0:1"
-                          : "Guarded Light direct orb countdown contrast fell below 6.0:1");
+                   guarded
+                       ? (isDark ? "Guarded Dark direct orb countdown contrast fell below 6.0:1"
+                                 : "Guarded Light direct orb countdown contrast fell below 6.0:1")
+                       : (isDark ? "Fail-closed Dark direct orb countdown contrast fell below 6.0:1"
+                                 : "Fail-closed Light direct orb countdown contrast fell below 6.0:1"));
             expect(contrastRatio(p.textSecondary, cavity) >= kMinOrbSubtitleContrast,
-                   isDark ? "Guarded Dark direct orb subtitle contrast fell below 4.5:1"
-                          : "Guarded Light direct orb subtitle contrast fell below 4.5:1");
+                   guarded
+                       ? (isDark ? "Guarded Dark direct orb subtitle contrast fell below 4.5:1"
+                                 : "Guarded Light direct orb subtitle contrast fell below 4.5:1")
+                       : (isDark ? "Fail-closed Dark direct orb subtitle contrast fell below 4.5:1"
+                                 : "Fail-closed Light direct orb subtitle contrast fell below 4.5:1"));
         }
-    }
+    };
 
-    // Fail-closed unguarded palettes over raw black & white without textBackplate
-    const ColorRgba rawExtremes[] = {black, white};
     for (bool isDark : {true, false}) {
-        const auto& p = isDark ? darkFallback : lightFallback;
-        const double minPrimary = isDark ? kMinDarkPrimaryContrast : kMinLightPrimaryContrast;
-        for (const auto& bg : rawExtremes) {
-            const ColorRgba slab = compositeOver(p.slabWashMid, bg);
-            expect(contrastRatio(p.textPrimary, slab) >= minPrimary,
-                   isDark ? "Fail-closed Dark slab direct primary contrast fell below 5.0:1"
-                          : "Fail-closed Light slab direct primary contrast fell below 7.0:1");
-
-            for (const auto& cs : kCardStates) {
-                const ColorRgba cardBg = compositeOver(cardFillForState(p, cs.hovered, cs.pressed, cs.accent), slab);
-                expect(contrastRatio(p.textPrimary, cardBg) >= minPrimary,
-                       isDark ? "Fail-closed Dark card direct primary contrast fell below 5.0:1"
-                              : "Fail-closed Light card direct primary contrast fell below 7.0:1");
-            }
-
-            const ColorRgba idleCard = cardFillForState(p, false, false, false);
-            const ColorRgba hoverWell = cardFillForState(p, true, false, false);
-            const ColorRgba settingsKeycapBg =
-                compositeOver(p.keycapFill, compositeOver(hoverWell, compositeOver(idleCard, slab)));
-            expect(contrastRatio(p.textPrimary, settingsKeycapBg) >= minPrimary,
-                   isDark ? "Fail-closed Dark 3-layer Settings keycap contrast fell below 5.0:1"
-                          : "Fail-closed Light 3-layer Settings keycap contrast fell below 7.0:1");
-
-            const ColorRgba cavity = compositeOver(p.sphereCavity, slab);
-            expect(contrastRatio(p.textPrimary, cavity) >= kMinOrbCountdownContrast,
-                   isDark ? "Fail-closed Dark direct orb countdown contrast fell below 6.0:1"
-                          : "Fail-closed Light direct orb countdown contrast fell below 6.0:1");
-            expect(contrastRatio(p.textSecondary, cavity) >= kMinOrbSubtitleContrast,
-                   isDark ? "Fail-closed Dark direct orb subtitle contrast fell below 4.5:1"
-                          : "Fail-closed Light direct orb subtitle contrast fell below 4.5:1");
-        }
+        verifyFullPaletteSweep(isDark ? darkGuarded : lightGuarded, isDark, true);
+        verifyFullPaletteSweep(isDark ? darkFallback : lightFallback, isDark, false);
     }
 }
 
@@ -2360,8 +2385,16 @@ void testRenderedShaderFrostedTranslucencyAndParity() {
             renderPatch(cbGuarded, false, fullFrameRect, guardedFrame);
             renderPatch(cbFailClosed, false, fullFrameRect, failClosedFrame);
 
-            // Check output alpha bounds and fail-closed direct contrast across entire slab interior
+            // Check output alpha bounds and fail-closed direct contrast across entire slab interior.
+            // Note: Live production WinRT effect graph (OpticsFxNode) parity vs WARP is verified
+            // in GlassRendererGdiRetirement (gdi_retirement_tests.cpp).
             std::size_t interiorPixelCount = 0;
+            bool hasWorstFailClosedPixel = false;
+            double worstPrimaryContrast = 0.0;
+            float worstFailR = 0.0f;
+            float worstFailG = 0.0f;
+            float worstFailB = 0.0f;
+            float worstFailA = 0.0f;
             for (int y = 0; y < kTestHeight; ++y) {
                 const float py = static_cast<float>(y) + kPixelCenterOffset;
                 for (int x = 0; x < kTestWidth; ++x) {
@@ -2380,21 +2413,53 @@ void testRenderedShaderFrostedTranslucencyAndParity() {
                     const float failClosedA = static_cast<float>(failClosedFrame[off + 3]) / kChannelMax;
                     expect(failClosedA >= kMinFailClosedSlabOutputAlpha,
                            "WinRT fail-closed unguarded slab output alpha fell below 0.60");
+                    const float failR = static_cast<float>(failClosedFrame[off + 2]) / kChannelMax;
+                    const float failG = static_cast<float>(failClosedFrame[off + 1]) / kChannelMax;
+                    const float failB = static_cast<float>(failClosedFrame[off + 0]) / kChannelMax;
                     const float invFailA = 1.0f - failClosedA;
                     for (const ColorRgba& rawBg : rawExtremes) {
                         const ColorRgba composited{
-                            std::clamp(static_cast<float>(failClosedFrame[off + 2]) / kChannelMax + invFailA * rawBg.r, 0.0f, 1.0f),
-                            std::clamp(static_cast<float>(failClosedFrame[off + 1]) / kChannelMax + invFailA * rawBg.g, 0.0f, 1.0f),
-                            std::clamp(static_cast<float>(failClosedFrame[off + 0]) / kChannelMax + invFailA * rawBg.b, 0.0f, 1.0f),
+                            std::clamp(failR + invFailA * rawBg.r, 0.0f, 1.0f),
+                            std::clamp(failG + invFailA * rawBg.g, 0.0f, 1.0f),
+                            std::clamp(failB + invFailA * rawBg.b, 0.0f, 1.0f),
                             1.0f
                         };
-                        expect(contrastRatio(fallbackPal.textPrimary, composited) >= minPrimary,
+                        const double primaryRatio = contrastRatio(fallbackPal.textPrimary, composited);
+                        expect(primaryRatio >= minPrimary,
                                isDark ? "Fail-closed WARP Dark slab contrast over raw white/black fell below 5.0:1"
                                       : "Fail-closed WARP Light slab contrast over raw white/black fell below 7.0:1");
+                        if (!hasWorstFailClosedPixel || primaryRatio < worstPrimaryContrast) {
+                            hasWorstFailClosedPixel = true;
+                            worstPrimaryContrast = primaryRatio;
+                            worstFailR = failR;
+                            worstFailG = failG;
+                            worstFailB = failB;
+                            worstFailA = failClosedA;
+                        }
                     }
                 }
             }
-            expect(interiorPixelCount > 0u, "Slab interior pixel scan found zero pixels");
+            expect(interiorPixelCount > 0u && hasWorstFailClosedPixel,
+                   "Slab interior pixel scan found zero pixels");
+
+            // Full 376-unique-color sweep against the worst-case fail-closed slab interior pixel
+            // (verifying both primary and secondary contrast without textBackplate).
+            const float invWorstFailA = 1.0f - worstFailA;
+            for (const Rgb8& sample : sweep.uniqueColors) {
+                const ColorRgba rawBg = sample.toColorRgba();
+                const ColorRgba composited{
+                    std::clamp(worstFailR + invWorstFailA * rawBg.r, 0.0f, 1.0f),
+                    std::clamp(worstFailG + invWorstFailA * rawBg.g, 0.0f, 1.0f),
+                    std::clamp(worstFailB + invWorstFailA * rawBg.b, 0.0f, 1.0f),
+                    1.0f
+                };
+                expect(contrastRatio(fallbackPal.textPrimary, composited) >= minPrimary,
+                       isDark ? "Fail-closed WARP Dark worst-case slab primary contrast fell below 5.0:1 in 376-color sweep"
+                              : "Fail-closed WARP Light worst-case slab primary contrast fell below 7.0:1 in 376-color sweep");
+                expect(contrastRatio(fallbackPal.textSecondary, composited) >= kMinSecondaryContrast,
+                       isDark ? "Fail-closed WARP Dark worst-case slab secondary contrast fell below 4.5:1 in 376-color sweep"
+                              : "Fail-closed WARP Light worst-case slab secondary contrast fell below 4.5:1 in 376-color sweep");
+            }
 
             // Pixel-for-pixel WinRT <-> Capture parity across entire slab interior
             for (std::uint32_t hex : kParityHexes) {
@@ -4961,6 +5026,96 @@ void testProductionTextFitAndHighContrast() {
     }
     cleanup();
 }
+
+void testPendingBackdropPollBudget() {
+    constexpr ULONGLONG kExpectedBudgetMs = 2000;
+    constexpr ULONGLONG kTickZero = 0;
+    constexpr ULONGLONG kTickOneFrame = 33;
+    constexpr ULONGLONG kTickBeforeExpiry = 1999;
+    constexpr ULONGLONG kTickAtExpiry = 2000;
+    constexpr ULONGLONG kTickAfterExpiry1 = 2033;
+    constexpr ULONGLONG kTickAfterExpiry2 = 5000;
+    constexpr ULONGLONG kTickCleared = 5100;
+    constexpr ULONGLONG kTickRestart = 6000;
+    constexpr ULONGLONG kTickRestartBeforeExpiry = 7999;
+    constexpr ULONGLONG kTickRestartAtExpiry = 8000;
+    constexpr ULONGLONG kTickResetStart = 9000;
+    constexpr ULONGLONG kTickResetRegressed = 8999;
+    constexpr ULONGLONG kTickResetBeforeExpiry = 10999;
+    constexpr ULONGLONG kTickResetAtExpiry = 11000;
+    constexpr ULONGLONG kTickZeroDuration = 12000;
+    constexpr ULONGLONG kZeroDurationMs = 0;
+
+    static_assert(kMaxPendingHostBackdropRecheckMs == kExpectedBudgetMs,
+                  "kMaxPendingHostBackdropRecheckMs must equal 2000ms");
+
+    PendingBackdropPollBudget budget{};
+    expect(!budget.isArmed() && !budget.active && !budget.expired,
+           "PendingBackdropPollBudget must start unarmed");
+    expect(!budget.shouldPoll(false, kTickZero) && !budget.isArmed() && !budget.active && !budget.expired,
+           "Non-pending poll must return false and remain unarmed");
+
+    // First pending tick (including nowTick == 0) must arm budget and return true
+    expect(budget.shouldPoll(true, kTickZero),
+           "First pending tick at t=0 must arm budget and return true");
+    expect(budget.isArmed() && budget.active && !budget.expired && budget.startTick == kTickZero,
+           "Budget state mismatch after arming at t=0");
+
+    // Polls strictly before the 2000ms limit must return true
+    expect(budget.shouldPoll(true, kTickZero) && !budget.expired,
+           "Poll at t=0 must return true");
+    expect(budget.shouldPoll(true, kTickOneFrame) && !budget.expired,
+           "Poll at t=33ms must return true");
+    expect(budget.shouldPoll(true, kTickBeforeExpiry) && !budget.expired,
+           "Poll at t=1999ms must return true");
+
+    // Reaching 2000ms expires the budget and returns false
+    expect(!budget.shouldPoll(true, kTickAtExpiry),
+           "Poll at t=2000ms must expire and return false");
+    expect(budget.isArmed() && budget.expired,
+           "Expired budget must remain armed with expired == true");
+
+    // Repeated calls after expiry must continue returning false without restarting
+    expect(!budget.shouldPoll(true, kTickAfterExpiry1) && budget.expired && budget.startTick == kTickZero,
+           "Poll at t=2033ms after expiry must remain false without restarting");
+    expect(!budget.shouldPoll(true, kTickAfterExpiry2) && budget.expired && budget.startTick == kTickZero,
+           "Poll at t=5000ms after expiry must remain false without restarting");
+
+    // Clearing pending state via shouldPoll(false, ...) resets expiry for a fresh 2000ms window
+    expect(!budget.shouldPoll(false, kTickCleared),
+           "shouldPoll(false, ...) must return false");
+    expect(!budget.isArmed() && !budget.active && !budget.expired && budget.startTick == kTickZero,
+           "shouldPoll(false, ...) must clear active, expired, and startTick");
+
+    expect(budget.shouldPoll(true, kTickRestart) && budget.isArmed() && !budget.expired,
+           "Fresh pending window after shouldPoll(false) must arm and return true");
+    expect(budget.shouldPoll(true, kTickRestartBeforeExpiry) && !budget.expired,
+           "Fresh pending window must continue polling at elapsed 1999ms");
+    expect(!budget.shouldPoll(true, kTickRestartAtExpiry) && budget.expired,
+           "Fresh pending window must expire at elapsed 2000ms");
+
+    // Explicit reset() also clears expiry for a fresh 2000ms window
+    budget.reset();
+    expect(!budget.isArmed() && !budget.active && !budget.expired && budget.startTick == kTickZero,
+           "reset() must clear active, expired, and startTick");
+    expect(budget.shouldPoll(true, kTickResetStart) && !budget.expired,
+           "Fresh pending window after reset() must arm and return true");
+    expect(budget.shouldPoll(true, kTickResetRegressed) && !budget.expired,
+           "Clock tick earlier than startTick must not underflow or prematurely expire");
+    expect(budget.shouldPoll(true, kTickResetBeforeExpiry) && !budget.expired,
+           "Fresh pending window after reset() must continue polling at elapsed 1999ms");
+    expect(!budget.shouldPoll(true, kTickResetAtExpiry) && budget.expired,
+           "Fresh pending window after reset() must expire at elapsed 2000ms");
+
+    // maxDurationMs == 0 expires immediately and returns false
+    PendingBackdropPollBudget zeroBudget{};
+    expect(!zeroBudget.shouldPoll(true, kTickZeroDuration, kZeroDurationMs),
+           "Zero-duration budget must expire immediately and return false");
+    expect(zeroBudget.isArmed() && zeroBudget.expired && zeroBudget.startTick == kTickZeroDuration,
+           "Zero-duration budget must record expired == true and startTick");
+    expect(!zeroBudget.shouldPoll(true, kTickZeroDuration, kZeroDurationMs),
+           "Repeated calls on zero-duration expired budget must remain false");
+}
 }
 
 int main() {
@@ -4971,6 +5126,7 @@ int main() {
         testCloseGate();
         testSessionEndWindowActionsAndTracker();
         testAutoStart();
+        testPendingBackdropPollBudget();
         testLayoutAndContrast();
         testRenderedShaderCtaContrast();
         testRenderedShaderOrbAndFrostedBlur();
@@ -4979,7 +5135,7 @@ int main() {
         testVirtualDesktopRevealVeilAndCancelPayload();
         testFinishResumeAndHudPlacementDiagnostics();
         testProductionTextFitAndHighContrast();
-        std::cout << "All KeyboardClean unit checks passed (session, settings, close-gate, autostart, layout, contrast, rendered-shader, frosted-orb, frosted-translucency-parity, placement, reveal-veil-cancel, finish-resume-diag, text-fit-hc)\n";
+        std::cout << "All KeyboardClean unit checks passed (session, settings, close-gate, autostart, pending-backdrop-poll-budget, layout, contrast, rendered-shader, frosted-orb, frosted-translucency-parity, placement, reveal-veil-cancel, finish-resume-diag, text-fit-hc)\n";
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';
         return 1;

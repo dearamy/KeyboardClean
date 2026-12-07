@@ -14,6 +14,7 @@
 #include <dwmapi.h>
 #include <roapi.h>
 #include <wincodec.h>
+#include <windows.foundation.h>
 #include <winstring.h>
 #include <windows.graphics.effects.h>
 #include <windows.graphics.effects.interop.h>
@@ -23,6 +24,7 @@
 #include <cmath>
 #include <cstring>
 #include <cwchar>
+#include <limits>
 #include <new>
 #include <type_traits>
 #include <vector>
@@ -63,12 +65,23 @@ constexpr DWORD kDwmWindowCornerDoNotRound = 1; // DWMWCP_DONOTROUND
 constexpr DWORD kWinRtCommitTimeoutMs = 500;
 constexpr DWORD kWinRtCommitPollMs = 5;
 constexpr float kDpiBase = 96.0f;
+constexpr int kMinDpi = 96;
 constexpr float kHostBackdropMinBlurPx = 0.05f;
 constexpr UINT32 kColorMatrixElementCount = 20u;
 constexpr float kGammaIdentityAmplitude = 1.0f;
 constexpr float kGammaIdentityExponent = 1.0f;
 constexpr float kGammaIdentityOffset = 0.0f;
-constexpr float kBlurDipEpsilon = 0.001f;
+constexpr int kMaxDwmOptOutRetries = 3;
+constexpr int kMaxBrushBindRetries = 2;
+constexpr int kDegradeRankNone = 0;
+constexpr int kDegradeRankBlurOnly = 1;
+constexpr int kDegradeRankRawHostBackdrop = 2;
+constexpr int kBrushBindTierCount = 3;
+constexpr int kNeverResolvePendingPolls = -1;
+constexpr int kTestSolidBackdropTexSize = 16;
+constexpr UINT kBgraPixelStride = 4u;
+constexpr int kMaxEffectGraphDepth = 16;
+constexpr wchar_t kBackdropEffectSourceName[] = L"Source";
 constexpr float kMiniKeycapRadiusDip = 7.5f;
 constexpr float kMiniKeycapDarkRimAlpha = 0.14f;
 constexpr float kMiniKeycapLightRimAlpha = 0.10f;
@@ -416,36 +429,33 @@ struct FrostedBackdropEffectResult {
     int remainingTestPolls = 0;
 };
 
-// Creates a live WinRT Composition effect brush over HostBackdropBrush with GaussianBlur, optional Rec.709
-// saturation + clamped ColorMatrix, and optional GammaTransfer luminosity guard, validating factory
-// LoadStatus & ExtendedError cleanly.
-FrostedBackdropEffectResult createFrostedHostBackdropEffect(
-    WUC::ICompositor* comp,
-    WUC::ICompositionBrush* hostBase,
+// Single production builder for the WinRT Composition HostBackdropBrush frosted blur & luminosity-guard
+// Direct2D effect graph, shared directly by live CreateEffectFactory and the D2D1 parity evaluator.
+ComPtr<WGE::IGraphicsEffect> buildFrostedHostBackdropEffectGraph(
     float blurSigmaPx,
     bool includeSatColorMatrix,
     bool includeGammaTransfer,
     bool isDark,
-    int simulatedPendingPolls) {
-    FrostedBackdropEffectResult out{};
+    ComPtr<WUC::ICompositionEffectSourceParameter>* outSourceParam = nullptr) {
+    ComPtr<WGE::IGraphicsEffect> rootEffect;
     const bool includeBlur = (blurSigmaPx > kHostBackdropMinBlurPx);
-    if (!comp || !hostBase || (!includeBlur && !includeSatColorMatrix && !includeGammaTransfer)) {
-        return out;
+    if (!includeBlur && !includeSatColorMatrix && !includeGammaTransfer) {
+        return rootEffect;
     }
 
     ComPtr<WUC::ICompositionEffectSourceParameterFactory> spFac;
     HStringRef spCls(RuntimeClass_Windows_UI_Composition_CompositionEffectSourceParameter);
-    if (FAILED(RoGetActivationFactory(spCls.get(), IID_PPV_ARGS(spFac.put()))) || !spFac) return out;
+    if (FAILED(RoGetActivationFactory(spCls.get(), IID_PPV_ARGS(spFac.put()))) || !spFac) return rootEffect;
     ComPtr<WUC::ICompositionEffectSourceParameter> sp;
-    HStringRef srcName(L"Source");
-    if (FAILED(spFac->Create(srcName.get(), sp.put())) || !sp) return out;
+    HStringRef srcName(kBackdropEffectSourceName);
+    if (FAILED(spFac->Create(srcName.get(), sp.put())) || !sp) return rootEffect;
     ComPtr<WGE::IGraphicsEffectSource> currentSource;
-    if (FAILED(sp->QueryInterface(IID_PPV_ARGS(currentSource.put()))) || !currentSource) return out;
+    if (FAILED(sp->QueryInterface(IID_PPV_ARGS(currentSource.put()))) || !currentSource) return rootEffect;
 
     ComPtr<OpticsFxNode> blurNode;
     ComPtr<OpticsFxNode> satNode;
     ComPtr<OpticsFxNode> gammaNode;
-    WGE::IGraphicsEffect* rootEffect = nullptr;
+    OpticsFxNode* rootNode = nullptr;
 
     if (includeBlur) {
         blurNode.reset(new (std::nothrow) OpticsFxNode(
@@ -457,10 +467,10 @@ FrostedBackdropEffectResult createFrostedHostBackdropEffect(
                 OpticsProp::makeUint32(static_cast<UINT32>(D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED)),
                 OpticsProp::makeUint32(static_cast<UINT32>(D2D1_BORDER_MODE_HARD))
             }));
-        if (!blurNode) return out;
+        if (!blurNode) return rootEffect;
         currentSource.reset();
-        if (FAILED(blurNode->QueryInterface(IID_PPV_ARGS(currentSource.put()))) || !currentSource) return out;
-        rootEffect = static_cast<WGE::IGraphicsEffect*>(blurNode.get());
+        if (FAILED(blurNode->QueryInterface(IID_PPV_ARGS(currentSource.put()))) || !currentSource) return rootEffect;
+        rootNode = blurNode.get();
     }
 
     if (includeSatColorMatrix) {
@@ -476,10 +486,10 @@ FrostedBackdropEffectResult createFrostedHostBackdropEffect(
                 OpticsProp::makeUint32(static_cast<UINT32>(D2D1_COLORMATRIX_ALPHA_MODE_PREMULTIPLIED)),
                 OpticsProp::makeBool(true)
             }));
-        if (!satNode) return out;
+        if (!satNode) return rootEffect;
         currentSource.reset();
-        if (FAILED(satNode->QueryInterface(IID_PPV_ARGS(currentSource.put()))) || !currentSource) return out;
-        rootEffect = static_cast<WGE::IGraphicsEffect*>(satNode.get());
+        if (FAILED(satNode->QueryInterface(IID_PPV_ARGS(currentSource.put()))) || !currentSource) return rootEffect;
+        rootNode = satNode.get();
     }
 
     if (includeGammaTransfer) {
@@ -509,14 +519,173 @@ FrostedBackdropEffectResult createFrostedHostBackdropEffect(
                 OpticsProp::makeBool(true),
                 OpticsProp::makeBool(true)
             }));
-        if (!gammaNode) return out;
-        rootEffect = static_cast<WGE::IGraphicsEffect*>(gammaNode.get());
+        if (!gammaNode) return rootEffect;
+        rootNode = gammaNode.get();
     }
 
+    if (!rootNode || FAILED(rootNode->QueryInterface(IID_PPV_ARGS(rootEffect.put()))) || !rootEffect) {
+        rootEffect.reset();
+        return rootEffect;
+    }
+    if (outSourceParam) {
+        *outSourceParam = std::move(sp);
+    }
+    return rootEffect;
+}
+
+bool buildD2dEffectFromInterop(
+    ID2D1DeviceContext* d2dCtx,
+    ID2D1Bitmap1* srcBitmap,
+    WGE::IGraphicsEffectD2D1Interop* interop,
+    int depth,
+    ComPtr<ID2D1Effect>& outEffect) {
+    outEffect.reset();
+    if (!d2dCtx || !srcBitmap || !interop || depth > kMaxEffectGraphDepth) {
+        return false;
+    }
+
+    CLSID clsid{};
+    if (FAILED(interop->GetEffectId(&clsid))) {
+        return false;
+    }
+
+    ComPtr<ID2D1Effect> d2dEffect;
+    if (FAILED(d2dCtx->CreateEffect(clsid, d2dEffect.put())) || !d2dEffect) {
+        return false;
+    }
+
+    UINT propCount = 0;
+    if (FAILED(interop->GetPropertyCount(&propCount))) {
+        return false;
+    }
+    for (UINT i = 0; i < propCount; ++i) {
+        ComPtr<IPropertyValue> pv;
+        if (FAILED(interop->GetProperty(i, pv.put())) || !pv) {
+            return false;
+        }
+        ABI::Windows::Foundation::PropertyType propType = ABI::Windows::Foundation::PropertyType_Empty;
+        if (FAILED(pv->get_Type(&propType))) {
+            return false;
+        }
+        switch (propType) {
+        case ABI::Windows::Foundation::PropertyType_Single: {
+            FLOAT v = 0.0f;
+            if (FAILED(pv->GetSingle(&v)) || FAILED(d2dEffect->SetValue(i, v))) {
+                return false;
+            }
+            break;
+        }
+        case ABI::Windows::Foundation::PropertyType_UInt32: {
+            UINT32 v = 0;
+            if (FAILED(pv->GetUInt32(&v)) || FAILED(d2dEffect->SetValue(i, v))) {
+                return false;
+            }
+            break;
+        }
+        case ABI::Windows::Foundation::PropertyType_Boolean: {
+            ::boolean v = FALSE;
+            if (FAILED(pv->GetBoolean(&v))
+                || FAILED(d2dEffect->SetValue(i, static_cast<BOOL>(v != 0 ? TRUE : FALSE)))) {
+                return false;
+            }
+            break;
+        }
+        case ABI::Windows::Foundation::PropertyType_SingleArray: {
+            UINT32 len = 0;
+            FLOAT* arr = nullptr;
+            if (FAILED(pv->GetSingleArray(&len, &arr)) || !arr) {
+                if (arr) CoTaskMemFree(arr);
+                return false;
+            }
+            struct ScopedCoTaskMem {
+                void* ptr = nullptr;
+                ~ScopedCoTaskMem() noexcept {
+                    if (ptr) CoTaskMemFree(ptr);
+                }
+            } arrGuard{arr};
+            if (len != kColorMatrixElementCount) {
+                return false;
+            }
+            D2D1_MATRIX_5X4_F mat{};
+            static_assert(sizeof(D2D1_MATRIX_5X4_F) == sizeof(FLOAT) * kColorMatrixElementCount);
+            std::memcpy(&mat, arr, sizeof(mat));
+            if (FAILED(d2dEffect->SetValue(i, mat))) {
+                return false;
+            }
+            break;
+        }
+        default:
+            return false;
+        }
+    }
+
+    UINT srcCount = 0;
+    if (FAILED(interop->GetSourceCount(&srcCount)) || srcCount != d2dEffect->GetInputCount()) {
+        return false;
+    }
+    for (UINT s = 0; s < srcCount; ++s) {
+        ComPtr<WGE::IGraphicsEffectSource> src;
+        if (FAILED(interop->GetSource(s, src.put())) || !src) {
+            return false;
+        }
+        ComPtr<WGE::IGraphicsEffectD2D1Interop> childInterop;
+        if (SUCCEEDED(src->QueryInterface(IID_PPV_ARGS(childInterop.put()))) && childInterop) {
+            ComPtr<ID2D1Effect> childEffect;
+            if (!buildD2dEffectFromInterop(d2dCtx, srcBitmap, childInterop.get(), depth + 1, childEffect)
+                || !childEffect) {
+                return false;
+            }
+            d2dEffect->SetInputEffect(s, childEffect.get());
+        } else {
+            ComPtr<WUC::ICompositionEffectSourceParameter> srcParam;
+            if (FAILED(src->QueryInterface(IID_PPV_ARGS(srcParam.put()))) || !srcParam) {
+                return false;
+            }
+            HSTRING rawName = nullptr;
+            if (FAILED(srcParam->get_Name(&rawName)) || !rawName) {
+                return false;
+            }
+            struct ScopedHString {
+                HSTRING str = nullptr;
+                ~ScopedHString() noexcept {
+                    if (str) WindowsDeleteString(str);
+                }
+            } nameGuard{rawName};
+            UINT32 nameLen = 0;
+            const wchar_t* nameBuf = WindowsGetStringRawBuffer(rawName, &nameLen);
+            if (!nameBuf || std::wstring_view(nameBuf, nameLen) != kBackdropEffectSourceName) {
+                return false;
+            }
+            d2dEffect->SetInput(s, srcBitmap);
+        }
+    }
+
+    outEffect = std::move(d2dEffect);
+    return true;
+}
+
+// Creates a live WinRT Composition effect brush over HostBackdropBrush with GaussianBlur, optional Rec.709
+// saturation + clamped ColorMatrix, and optional GammaTransfer luminosity guard, validating factory
+// LoadStatus & ExtendedError cleanly.
+FrostedBackdropEffectResult createFrostedHostBackdropEffect(
+    WUC::ICompositor* comp,
+    WUC::ICompositionBrush* hostBase,
+    float blurSigmaPx,
+    bool includeSatColorMatrix,
+    bool includeGammaTransfer,
+    bool isDark,
+    int simulatedPendingPolls) {
+    FrostedBackdropEffectResult out{};
+    if (!comp || !hostBase) {
+        return out;
+    }
+
+    ComPtr<WGE::IGraphicsEffect> rootEffect = buildFrostedHostBackdropEffectGraph(
+        blurSigmaPx, includeSatColorMatrix, includeGammaTransfer, isDark);
     if (!rootEffect) return out;
 
     ComPtr<WUC::ICompositionEffectFactory> fac;
-    if (FAILED(comp->CreateEffectFactory(rootEffect, fac.put())) || !fac) return out;
+    if (FAILED(comp->CreateEffectFactory(rootEffect.get(), fac.put())) || !fac) return out;
 
     WUC::CompositionEffectFactoryLoadStatus loadStatus = WUC::CompositionEffectFactoryLoadStatus_Other;
     HRESULT extErr = E_FAIL;
@@ -528,6 +697,7 @@ FrostedBackdropEffectResult createFrostedHostBackdropEffect(
         return out;
     }
 
+    HStringRef srcName(kBackdropEffectSourceName);
     ComPtr<WUC::ICompositionEffectBrush> effBrush;
     ComPtr<WUC::ICompositionBrush> baseBrush;
     if (FAILED(fac->CreateBrush(effBrush.put())) || !effBrush
@@ -540,10 +710,14 @@ FrostedBackdropEffectResult createFrostedHostBackdropEffect(
     out.brush = std::move(baseBrush);
     if (loadStatus == WUC::CompositionEffectFactoryLoadStatus_Pending) {
         out.status = FrostedBackdropEffectStatus::pending;
-        out.remainingTestPolls = std::max(0, simulatedPendingPolls);
-    } else if (simulatedPendingPolls > 0) {
+        out.remainingTestPolls = (simulatedPendingPolls < 0)
+            ? kNeverResolvePendingPolls
+            : std::max(0, simulatedPendingPolls);
+    } else if (simulatedPendingPolls != 0) {
         out.status = FrostedBackdropEffectStatus::pending;
-        out.remainingTestPolls = simulatedPendingPolls;
+        out.remainingTestPolls = (simulatedPendingPolls < 0)
+            ? kNeverResolvePendingPolls
+            : simulatedPendingPolls;
     } else {
         out.status = FrostedBackdropEffectStatus::ready;
         out.remainingTestPolls = 0;
@@ -674,7 +848,6 @@ bool GlassRenderer::initialize(HWND hwnd, int widthPx, int heightPx, int dpi) {
     presentedFrameClearCount_ = 0;
     cachedOpticsDpi_ = 0;
     cachedOpticsDark_ = false;
-    cachedOpticsBlurDip_ = -1.0f;
     cachedOpticsDegradeMode_ = HostBackdropEffectDegradeMode::none;
     frostedHostBackdropEffect_ = false;
     frostedBackdropLuminosityGuarded_ = false;
@@ -682,6 +855,20 @@ bool GlassRenderer::initialize(HWND hwnd, int widthPx, int heightPx, int dpi) {
     appliedHostBackdropDwmEnabled_ = false;
     needsBackdropFollowupRepaint_ = false;
     lastHostBackdropTransitionOrder_ = HostBackdropTransitionOrder::none;
+    lastRenderedFrameLuminosityGuarded_ = false;
+    lastHostBackdropBindFailed_ = false;
+    lastRenderOps_.clear();
+    dwmOptOutFailureCount_ = 0;
+    deferredGdiHostBackdropDisable_ = false;
+    timedOutPendingValid_ = false;
+    timedOutPendingDpi_ = 0;
+    timedOutPendingDark_ = false;
+    timedOutPendingDegradeMode_ = HostBackdropEffectDegradeMode::none;
+    failedBrushBindValid_ = false;
+    failedBrushBindDpi_ = 0;
+    failedBrushBindDark_ = false;
+    failedBrushBindRequestedMode_ = HostBackdropEffectDegradeMode::none;
+    failedBrushBindAttempts_ = 0;
     hostBackdropBindCount_ = 0;
     hostBackdropTransitionFlushCount_ = 0;
     clearPendingHostBackdropEffect();
@@ -735,16 +922,33 @@ void GlassRenderer::shutdown() {
     appliedHostBackdropDwmEnabled_ = false;
     needsBackdropFollowupRepaint_ = false;
     lastHostBackdropTransitionOrder_ = HostBackdropTransitionOrder::none;
+    lastRenderedFrameLuminosityGuarded_ = false;
+    lastHostBackdropBindFailed_ = false;
+    lastRenderOps_.clear();
+    dwmOptOutFailureCount_ = 0;
+    deferredGdiHostBackdropDisable_ = false;
+    timedOutPendingValid_ = false;
+    timedOutPendingDpi_ = 0;
+    timedOutPendingDark_ = false;
+    timedOutPendingDegradeMode_ = HostBackdropEffectDegradeMode::none;
+    failedBrushBindValid_ = false;
+    failedBrushBindDpi_ = 0;
+    failedBrushBindDark_ = false;
+    failedBrushBindRequestedMode_ = HostBackdropEffectDegradeMode::none;
+    failedBrushBindAttempts_ = 0;
     hostBackdropBindCount_ = 0;
     hostBackdropTransitionFlushCount_ = 0;
     backdropCaptureDisabledForTest_ = false;
     hostBackdropDegradeMode_ = HostBackdropEffectDegradeMode::none;
     hostBackdropPendingPollsForTest_ = 0;
+    pendingHostBackdropTimeoutMs_ = kMaxPendingHostBackdropRecheckMs;
     simulateHostBackdropPutBrushFailureForTest_ = false;
     simulatePresentFailureForTest_ = false;
     simulateFlushFailureForTest_ = false;
     simulateCommitFailureForTest_ = false;
-    hostBackdropBlurDipOverrideForTest_ = -1.0f;
+    simulateLiquidCbMapFailureForTest_ = false;
+    simulateHostBackdropDwmOptInFailureForTest_ = false;
+    simulateHostBackdropDwmOptOutFailureForTest_ = false;
 }
 
 bool GlassRenderer::createFactories() {
@@ -817,12 +1021,13 @@ void GlassRenderer::clearPendingHostBackdropEffect() {
     pendingBackdropBrush_.reset();
     pendingBackdropDpi_ = 0;
     pendingBackdropDark_ = false;
-    pendingBackdropBlurDip_ = -1.0f;
     pendingBackdropDegradeMode_ = HostBackdropEffectDegradeMode::none;
     pendingBackdropHasBlur_ = false;
     pendingBackdropHasGuard_ = false;
     pendingBackdropIncludedSatMatrix_ = false;
     pendingBackdropTestPollsRemaining_ = 0;
+    pendingBackdropStartTick_ = 0;
+    pendingBackdropHasStartTick_ = false;
 }
 
 void GlassRenderer::resetWinRtCompTree() {
@@ -858,12 +1063,21 @@ void GlassRenderer::resetWinRtCompTree() {
     compositor_.reset();
     cachedOpticsDpi_ = 0;
     cachedOpticsDark_ = false;
-    cachedOpticsBlurDip_ = -1.0f;
     cachedOpticsDegradeMode_ = HostBackdropEffectDegradeMode::none;
     frostedHostBackdropEffect_ = false;
     frostedBackdropLuminosityGuarded_ = false;
     winRtBackdropVisible_ = false;
     needsBackdropFollowupRepaint_ = false;
+    timedOutPendingValid_ = false;
+    timedOutPendingDpi_ = 0;
+    timedOutPendingDark_ = false;
+    timedOutPendingDegradeMode_ = HostBackdropEffectDegradeMode::none;
+    failedBrushBindValid_ = false;
+    failedBrushBindDpi_ = 0;
+    failedBrushBindDark_ = false;
+    failedBrushBindRequestedMode_ = HostBackdropEffectDegradeMode::none;
+    failedBrushBindAttempts_ = 0;
+    lastHostBackdropBindFailed_ = false;
     useWinRtComp_ = false;
     surfaceVisualHidden_ = false;
 }
@@ -1042,19 +1256,21 @@ void GlassRenderer::teardownGpuResources() {
 bool GlassRenderer::createWinRtBackdropTree(IDXGIDevice* /*dxgiDevice*/) {
     if (!hwnd_ || !swapChain_ || !dispatcherQueue_ || !isWin11HostBackdropSupported()) return false;
 
+    const bool wasDwmEnabledBefore = appliedHostBackdropDwmEnabled_;
     bool committed = false;
     struct WinRtCleanupGuard {
         GlassRenderer* self = nullptr;
         bool* committedFlag = nullptr;
+        bool wasDwmEnabled = false;
         ~WinRtCleanupGuard() {
             if (self && committedFlag && !*committedFlag) {
                 self->resetWinRtCompTree();
-                if (self->appliedHostBackdropDwmEnabled_) {
+                if (!wasDwmEnabled && self->appliedHostBackdropDwmEnabled_) {
                     (void)self->applyHostBackdropDwmAttribute(false);
                 }
             }
         }
-    } cleanupGuard{this, &committed};
+    } cleanupGuard{this, &committed, wasDwmEnabledBefore};
 
     // Windows 11 22000+ requirement: opt top-level Win32 HWND into live HostBackdropBrush.
     if (!applyHostBackdropDwmAttribute(true)) {
@@ -1141,7 +1357,8 @@ bool GlassRenderer::createWinRtBackdropTree(IDXGIDevice* /*dxgiDevice*/) {
     if (FAILED(surfaceVisual_->put_Brush(baseSurfBrush.get()))
         || FAILED(surfaceBaseVis->put_Size({static_cast<float>(widthPx_), static_cast<float>(heightPx_)}))
         || FAILED(bgGroupBaseVis->put_Size({static_cast<float>(widthPx_), static_cast<float>(heightPx_)}))
-        || FAILED(bgGroupBaseVis->put_Opacity(0.0f))) {
+        || FAILED(bgGroupBaseVis->put_Opacity(0.0f))
+        || FAILED(surfaceBaseVis->put_Opacity(0.0f))) {
         return false;
     }
 
@@ -1164,14 +1381,23 @@ bool GlassRenderer::createWinRtBackdropTree(IDXGIDevice* /*dxgiDevice*/) {
     clearPendingHostBackdropEffect();
     cachedOpticsDpi_ = 0;
     cachedOpticsDark_ = false;
-    cachedOpticsBlurDip_ = -1.0f;
     cachedOpticsDegradeMode_ = HostBackdropEffectDegradeMode::none;
     frostedHostBackdropEffect_ = false;
     frostedBackdropLuminosityGuarded_ = false;
     winRtBackdropVisible_ = false;
     needsBackdropFollowupRepaint_ = false;
+    timedOutPendingValid_ = false;
+    timedOutPendingDpi_ = 0;
+    timedOutPendingDark_ = false;
+    timedOutPendingDegradeMode_ = HostBackdropEffectDegradeMode::none;
+    failedBrushBindValid_ = false;
+    failedBrushBindDpi_ = 0;
+    failedBrushBindDark_ = false;
+    failedBrushBindRequestedMode_ = HostBackdropEffectDegradeMode::none;
+    failedBrushBindAttempts_ = 0;
+    lastHostBackdropBindFailed_ = false;
     useWinRtComp_ = true;
-    surfaceVisualHidden_ = false;
+    surfaceVisualHidden_ = true;
     committed = true;
     return true;
 }
@@ -1182,31 +1408,46 @@ GlassRenderer::StagedWinRtBackdropBrush GlassRenderer::prepareWinRtBackdropBrush
         return staged;
     }
 
-    const float effectiveBlurDip = (hostBackdropBlurDipOverrideForTest_ >= 0.0f)
-        ? hostBackdropBlurDipOverrideForTest_
-        : kHostBackdropBlurDip;
     const HostBackdropEffectDegradeMode requestedMode = hostBackdropDegradeMode_;
 
-    // Discard stale pending factory immediately if DPI, theme, blur, or degrade mode changed.
+    // If this exact optics request already timed out while pending, stay fail-closed with zero churn.
+    if (timedOutPendingValid_) {
+        const bool matchesTimedOut = (timedOutPendingDpi_ == dpi_)
+            && (timedOutPendingDark_ == isDark)
+            && (timedOutPendingDegradeMode_ == requestedMode);
+        if (matchesTimedOut) {
+            staged.needsBind = false;
+            staged.isPending = false;
+            staged.hasBlur = frostedHostBackdropEffect_;
+            staged.hasGuard = frostedBackdropLuminosityGuarded_;
+            return staged;
+        }
+        timedOutPendingValid_ = false;
+    }
+
+    // Discard stale pending factory immediately if DPI, theme, or degrade mode changed.
     if (pendingBackdropFactory_) {
         const bool matchesPending = (pendingBackdropDpi_ == dpi_)
             && (pendingBackdropDark_ == isDark)
-            && (std::fabs(pendingBackdropBlurDip_ - effectiveBlurDip) < kBlurDipEpsilon)
             && (pendingBackdropDegradeMode_ == requestedMode);
         if (!matchesPending) {
             clearPendingHostBackdropEffect();
         }
     }
 
-    // Fast path: bound brush already matches current optics parameters.
+    // Fast path: committed brush already matches current optics parameters.
     if (!pendingBackdropFactory_
         && cachedOpticsDpi_ == dpi_
         && cachedOpticsDark_ == isDark
-        && std::fabs(cachedOpticsBlurDip_ - effectiveBlurDip) < kBlurDipEpsilon
         && cachedOpticsDegradeMode_ == requestedMode) {
+        failedBrushBindValid_ = false;
+        failedBrushBindDpi_ = 0;
+        failedBrushBindDark_ = false;
+        failedBrushBindRequestedMode_ = HostBackdropEffectDegradeMode::none;
+        failedBrushBindAttempts_ = 0;
+        lastHostBackdropBindFailed_ = false;
         staged.dpi = cachedOpticsDpi_;
         staged.dark = cachedOpticsDark_;
-        staged.blurDip = cachedOpticsBlurDip_;
         staged.degradeMode = cachedOpticsDegradeMode_;
         staged.hasBlur = frostedHostBackdropEffect_;
         staged.hasGuard = frostedBackdropLuminosityGuarded_;
@@ -1215,7 +1456,21 @@ GlassRenderer::StagedWinRtBackdropBrush GlassRenderer::prepareWinRtBackdropBrush
         return staged;
     }
 
+    if (failedBrushBindValid_) {
+        const bool matchesFailed = (failedBrushBindDpi_ == dpi_)
+            && (failedBrushBindDark_ == isDark)
+            && (failedBrushBindRequestedMode_ == requestedMode);
+        if (!matchesFailed) {
+            failedBrushBindValid_ = false;
+            failedBrushBindDpi_ = 0;
+            failedBrushBindDark_ = false;
+            failedBrushBindRequestedMode_ = HostBackdropEffectDegradeMode::none;
+            failedBrushBindAttempts_ = 0;
+        }
+    }
+
     HostBackdropEffectDegradeMode startMode = requestedMode;
+    bool steppedFromPendingFailure = false;
     if (pendingBackdropFactory_) {
         WUC::CompositionEffectFactoryLoadStatus status = WUC::CompositionEffectFactoryLoadStatus_Other;
         HRESULT extErr = E_FAIL;
@@ -1223,14 +1478,31 @@ GlassRenderer::StagedWinRtBackdropBrush GlassRenderer::prepareWinRtBackdropBrush
             && SUCCEEDED(pendingBackdropFactory_->get_ExtendedError(&extErr))
             && SUCCEEDED(extErr);
         if (polledOk && status == WUC::CompositionEffectFactoryLoadStatus_Success) {
-            if (pendingBackdropTestPollsRemaining_ > 0) {
-                --pendingBackdropTestPollsRemaining_;
-            }
-            if (pendingBackdropTestPollsRemaining_ > 0) {
+            if (pendingBackdropTestPollsRemaining_ < 0) {
                 status = WUC::CompositionEffectFactoryLoadStatus_Pending;
+            } else {
+                if (pendingBackdropTestPollsRemaining_ > 0) {
+                    --pendingBackdropTestPollsRemaining_;
+                }
+                if (pendingBackdropTestPollsRemaining_ > 0) {
+                    status = WUC::CompositionEffectFactoryLoadStatus_Pending;
+                }
             }
         }
         if (polledOk && status == WUC::CompositionEffectFactoryLoadStatus_Pending) {
+            if (pendingBackdropHasStartTick_
+                && (GetTickCount64() - pendingBackdropStartTick_) >= pendingHostBackdropTimeoutMs_) {
+                clearPendingHostBackdropEffect();
+                timedOutPendingValid_ = true;
+                timedOutPendingDpi_ = dpi_;
+                timedOutPendingDark_ = isDark;
+                timedOutPendingDegradeMode_ = requestedMode;
+                staged.needsBind = false;
+                staged.isPending = false;
+                staged.hasBlur = frostedHostBackdropEffect_;
+                staged.hasGuard = frostedBackdropLuminosityGuarded_;
+                return staged;
+            }
             staged.needsBind = false;
             staged.isPending = true;
             staged.hasBlur = frostedHostBackdropEffect_;
@@ -1241,7 +1513,6 @@ GlassRenderer::StagedWinRtBackdropBrush GlassRenderer::prepareWinRtBackdropBrush
             staged.brush = std::move(pendingBackdropBrush_);
             staged.dpi = pendingBackdropDpi_;
             staged.dark = pendingBackdropDark_;
-            staged.blurDip = pendingBackdropBlurDip_;
             staged.degradeMode = pendingBackdropDegradeMode_;
             staged.hasBlur = pendingBackdropHasBlur_;
             staged.hasGuard = pendingBackdropHasGuard_;
@@ -1255,10 +1526,37 @@ GlassRenderer::StagedWinRtBackdropBrush GlassRenderer::prepareWinRtBackdropBrush
         startMode = failedWasBlurOnly
             ? HostBackdropEffectDegradeMode::rawHostBackdrop
             : HostBackdropEffectDegradeMode::blurOnly;
+        steppedFromPendingFailure = true;
+    }
+
+    if (!steppedFromPendingFailure && failedBrushBindValid_) {
+        const auto degradeRank = [](HostBackdropEffectDegradeMode mode) noexcept -> int {
+            switch (mode) {
+            case HostBackdropEffectDegradeMode::none: return kDegradeRankNone;
+            case HostBackdropEffectDegradeMode::blurOnly: return kDegradeRankBlurOnly;
+            case HostBackdropEffectDegradeMode::rawHostBackdrop: return kDegradeRankRawHostBackdrop;
+            }
+            return kDegradeRankRawHostBackdrop;
+        };
+        const auto modeFromRank = [](int rank) noexcept -> HostBackdropEffectDegradeMode {
+            if (rank <= kDegradeRankNone) return HostBackdropEffectDegradeMode::none;
+            if (rank == kDegradeRankBlurOnly) return HostBackdropEffectDegradeMode::blurOnly;
+            return HostBackdropEffectDegradeMode::rawHostBackdrop;
+        };
+        const int stepDowns = failedBrushBindAttempts_ / kMaxBrushBindRetries;
+        const int targetRank = degradeRank(requestedMode) + stepDowns;
+        if (targetRank >= kBrushBindTierCount) {
+            staged.needsBind = false;
+            staged.isPending = false;
+            staged.hasBlur = frostedHostBackdropEffect_;
+            staged.hasGuard = frostedBackdropLuminosityGuarded_;
+            return staged;
+        }
+        startMode = modeFromRank(targetRank);
     }
 
     const float scale = static_cast<float>(dpi_) / kDpiBase;
-    const float blurSigmaPx = effectiveBlurDip * scale;
+    const float blurSigmaPx = kHostBackdropBlurDip * scale;
     const bool blurActive = (blurSigmaPx > kHostBackdropMinBlurPx);
 
     const auto recordPendingAndReturn = [&](FrostedBackdropEffectResult& res,
@@ -1267,12 +1565,13 @@ GlassRenderer::StagedWinRtBackdropBrush GlassRenderer::prepareWinRtBackdropBrush
         pendingBackdropBrush_ = std::move(res.brush);
         pendingBackdropDpi_ = dpi_;
         pendingBackdropDark_ = isDark;
-        pendingBackdropBlurDip_ = effectiveBlurDip;
         pendingBackdropDegradeMode_ = requestedMode;
         pendingBackdropHasBlur_ = hasBlur;
         pendingBackdropHasGuard_ = hasGuard;
         pendingBackdropIncludedSatMatrix_ = includedSatMatrix;
         pendingBackdropTestPollsRemaining_ = res.remainingTestPolls;
+        pendingBackdropStartTick_ = GetTickCount64();
+        pendingBackdropHasStartTick_ = true;
 
         StagedWinRtBackdropBrush pendingOut{};
         pendingOut.needsBind = false;
@@ -1287,7 +1586,6 @@ GlassRenderer::StagedWinRtBackdropBrush GlassRenderer::prepareWinRtBackdropBrush
         readyOut.brush = std::move(brush);
         readyOut.dpi = dpi_;
         readyOut.dark = isDark;
-        readyOut.blurDip = effectiveBlurDip;
         readyOut.degradeMode = requestedMode;
         readyOut.hasBlur = hasBlur;
         readyOut.hasGuard = hasGuard;
@@ -1334,33 +1632,49 @@ GlassRenderer::StagedWinRtBackdropBrush GlassRenderer::prepareWinRtBackdropBrush
 bool GlassRenderer::applyStagedWinRtBackdropBrush(const StagedWinRtBackdropBrush& staged) {
     if (!staged.needsBind) return true;
     if (simulateHostBackdropPutBrushFailureForTest_ || !backdropVisual_ || !staged.brush) {
-        frostedHostBackdropEffect_ = false;
-        frostedBackdropLuminosityGuarded_ = false;
+        lastHostBackdropBindFailed_ = true;
         return false;
     }
     if (FAILED(backdropVisual_->put_Brush(staged.brush.get()))) {
-        frostedHostBackdropEffect_ = false;
-        frostedBackdropLuminosityGuarded_ = false;
+        lastHostBackdropBindFailed_ = true;
         return false;
     }
+    lastRenderOps_.push_back(HostBackdropOp::bindBrush);
     return true;
 }
 
 void GlassRenderer::finalizeStagedWinRtBackdropBrush(StagedWinRtBackdropBrush& staged, bool putSucceeded) {
     if (!staged.needsBind) return;
     if (!putSucceeded) {
-        frostedHostBackdropEffect_ = false;
-        frostedBackdropLuminosityGuarded_ = false;
+        lastHostBackdropBindFailed_ = true;
+        const bool sameFailedRequest = failedBrushBindValid_
+            && (failedBrushBindDpi_ == staged.dpi)
+            && (failedBrushBindDark_ == staged.dark)
+            && (failedBrushBindRequestedMode_ == staged.degradeMode);
+        if (sameFailedRequest) {
+            ++failedBrushBindAttempts_;
+        } else {
+            failedBrushBindValid_ = true;
+            failedBrushBindDpi_ = staged.dpi;
+            failedBrushBindDark_ = staged.dark;
+            failedBrushBindRequestedMode_ = staged.degradeMode;
+            failedBrushBindAttempts_ = 1;
+        }
         return;
     }
     blurBackdropBrush_ = std::move(staged.brush);
     cachedOpticsDpi_ = staged.dpi;
     cachedOpticsDark_ = staged.dark;
-    cachedOpticsBlurDip_ = staged.blurDip;
     cachedOpticsDegradeMode_ = staged.degradeMode;
     frostedHostBackdropEffect_ = staged.hasBlur;
     frostedBackdropLuminosityGuarded_ = staged.hasGuard;
     ++hostBackdropBindCount_;
+    lastHostBackdropBindFailed_ = false;
+    failedBrushBindValid_ = false;
+    failedBrushBindDpi_ = 0;
+    failedBrushBindDark_ = false;
+    failedBrushBindRequestedMode_ = HostBackdropEffectDegradeMode::none;
+    failedBrushBindAttempts_ = 0;
 }
 
 bool GlassRenderer::createLegacyDCompTree(IDXGIDevice* dxgiDevice) {
@@ -1431,6 +1745,7 @@ bool GlassRenderer::updateWinRtBackdropGeometry(const GlassViewModel& /*vm*/, co
         || FAILED(backdropGeom_->put_CornerRadius({rr * scale, rr * scale}))) {
         return false;
     }
+    lastRenderOps_.push_back(HostBackdropOp::updateGeometry);
     return true;
 }
 
@@ -1505,7 +1820,7 @@ bool GlassRenderer::createGpuPipeline() {
     createLiquidShaderPipeline();
     loadIconBitmaps();
     ++gpuDeviceGeneration_;
-    surfaceVisualHidden_ = false;
+    surfaceVisualHidden_ = useWinRtComp_;
     dcompContentAttached_ = !useWinRtComp_;
     hasPresentedFrame_ = false;
     pendingFirstFrameCommit_ = true;
@@ -1536,6 +1851,18 @@ void GlassRenderer::invalidateBackdropCapture(bool dropExisting) {
 
 void GlassRenderer::invalidateWindowBackdrop() {
     backdropApplied_ = false;
+    timedOutPendingValid_ = false;
+    timedOutPendingDpi_ = 0;
+    timedOutPendingDark_ = false;
+    timedOutPendingDegradeMode_ = HostBackdropEffectDegradeMode::none;
+    dwmOptOutFailureCount_ = 0;
+    deferredGdiHostBackdropDisable_ = false;
+    failedBrushBindValid_ = false;
+    failedBrushBindDpi_ = 0;
+    failedBrushBindDark_ = false;
+    failedBrushBindRequestedMode_ = HostBackdropEffectDegradeMode::none;
+    failedBrushBindAttempts_ = 0;
+    lastHostBackdropBindFailed_ = false;
 }
 
 bool GlassRenderer::clearPresentedFrame() {
@@ -1640,6 +1967,7 @@ bool GlassRenderer::clearPresentedFrame() {
         return false;
     }
     hasPresentedFrame_ = false;
+    lastRenderedFrameLuminosityGuarded_ = false;
     ++presentedFrameClearCount_;
     return true;
 }
@@ -1684,7 +2012,15 @@ void GlassRenderer::setHostBackdropEffectDegradeModeForTest(HostBackdropEffectDe
 }
 
 void GlassRenderer::setHostBackdropPendingPollsForTest(int pendingPolls) {
-    hostBackdropPendingPollsForTest_ = std::max(0, pendingPolls);
+    hostBackdropPendingPollsForTest_ = pendingPolls;
+    timedOutPendingValid_ = false;
+    timedOutPendingDpi_ = 0;
+    timedOutPendingDark_ = false;
+    timedOutPendingDegradeMode_ = HostBackdropEffectDegradeMode::none;
+}
+
+void GlassRenderer::setPendingHostBackdropTimeoutMsForTest(ULONGLONG timeoutMs) {
+    pendingHostBackdropTimeoutMs_ = timeoutMs;
 }
 
 void GlassRenderer::setSimulateHostBackdropPutBrushFailureForTest(bool fail) {
@@ -1703,8 +2039,195 @@ void GlassRenderer::setSimulateCommitFailureForTest(bool fail) {
     simulateCommitFailureForTest_ = fail;
 }
 
-void GlassRenderer::setHostBackdropBlurDipOverrideForTest(float dip) {
-    hostBackdropBlurDipOverrideForTest_ = dip;
+void GlassRenderer::setSimulateLiquidCbMapFailureForTest(bool fail) {
+    simulateLiquidCbMapFailureForTest_ = fail;
+}
+
+void GlassRenderer::setSimulateHostBackdropDwmOptInFailureForTest(bool fail) {
+    simulateHostBackdropDwmOptInFailureForTest_ = fail;
+}
+
+void GlassRenderer::setSimulateHostBackdropDwmOptOutFailureForTest(bool fail) {
+    simulateHostBackdropDwmOptOutFailureForTest_ = fail;
+}
+
+bool GlassRenderer::setSolidExternalBackdropForTest(std::uint8_t r, std::uint8_t g, std::uint8_t b) {
+    if (!d3dDevice_) return false;
+    std::vector<std::uint8_t> pixels(
+        static_cast<std::size_t>(kTestSolidBackdropTexSize)
+        * static_cast<std::size_t>(kTestSolidBackdropTexSize)
+        * kBgraPixelStride);
+    for (std::size_t i = 0; i < pixels.size(); i += kBgraPixelStride) {
+        pixels[i + 0] = b;
+        pixels[i + 1] = g;
+        pixels[i + 2] = r;
+        pixels[i + 3] = kOpaqueAlphaByte;
+    }
+
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = static_cast<UINT>(kTestSolidBackdropTexSize);
+    td.Height = static_cast<UINT>(kTestSolidBackdropTexSize);
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_IMMUTABLE;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+    D3D11_SUBRESOURCE_DATA init{};
+    init.pSysMem = pixels.data();
+    init.SysMemPitch = static_cast<UINT>(kTestSolidBackdropTexSize) * kBgraPixelStride;
+
+    ComPtr<ID3D11Texture2D> tex;
+    if (FAILED(d3dDevice_->CreateTexture2D(&td, &init, tex.put())) || !tex) {
+        return false;
+    }
+    return setExternalBackdropTexture(tex.get(), 0, 0, kTestSolidBackdropTexSize, kTestSolidBackdropTexSize);
+}
+
+bool GlassRenderer::evaluateProductionHostBackdropGraphForTest(bool isDark, int dpi,
+                                                               const std::uint8_t* inputBgra,
+                                                               int width, int height,
+                                                               std::vector<std::uint8_t>& outBgra) {
+    outBgra.clear();
+    if (!inputBgra || width <= 0 || height <= 0 || dpi < kMinDpi) {
+        return false;
+    }
+    if (static_cast<std::size_t>(width) > ((std::numeric_limits<UINT32>::max)() / kBgraPixelStride)) {
+        return false;
+    }
+
+    struct ScopedRoInit {
+        bool shouldUninit = false;
+        ScopedRoInit() noexcept {
+            HRESULT hr = RoInitialize(RO_INIT_SINGLETHREADED);
+            if (hr == RPC_E_CHANGED_MODE) {
+                hr = RoInitialize(RO_INIT_MULTITHREADED);
+            }
+            if (SUCCEEDED(hr)) {
+                shouldUninit = true;
+            }
+        }
+        ~ScopedRoInit() noexcept {
+            if (shouldUninit) {
+                RoUninitialize();
+            }
+        }
+        ScopedRoInit(const ScopedRoInit&) = delete;
+        ScopedRoInit& operator=(const ScopedRoInit&) = delete;
+    } roInit;
+
+    const float blurSigmaPx = kHostBackdropBlurDip * (static_cast<float>(dpi) / kDpiBase);
+    ComPtr<WGE::IGraphicsEffect> rootEffect = buildFrostedHostBackdropEffectGraph(
+        blurSigmaPx, /*includeSatColorMatrix=*/true, /*includeGammaTransfer=*/true, isDark);
+    if (!rootEffect) {
+        return false;
+    }
+    ComPtr<WGE::IGraphicsEffectD2D1Interop> rootInterop;
+    if (FAILED(rootEffect->QueryInterface(IID_PPV_ARGS(rootInterop.put()))) || !rootInterop) {
+        return false;
+    }
+
+    const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1};
+    ComPtr<ID3D11Device> d3dDev;
+    if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                                 levels, ARRAYSIZE(levels), D3D11_SDK_VERSION,
+                                 d3dDev.put(), nullptr, nullptr)) || !d3dDev) {
+        return false;
+    }
+    ComPtr<IDXGIDevice> dxgiDev;
+    if (FAILED(d3dDev->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void**>(dxgiDev.put())))
+        || !dxgiDev) {
+        return false;
+    }
+
+    D2D1_FACTORY_OPTIONS factoryOpts{};
+    ComPtr<ID2D1Factory1> d2dFactory;
+    if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory1),
+                                 &factoryOpts, reinterpret_cast<void**>(d2dFactory.put()))) || !d2dFactory) {
+        return false;
+    }
+    ComPtr<ID2D1Device> d2dDev;
+    ComPtr<ID2D1DeviceContext> d2dCtx;
+    if (FAILED(d2dFactory->CreateDevice(dxgiDev.get(), d2dDev.put())) || !d2dDev
+        || FAILED(d2dDev->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, d2dCtx.put())) || !d2dCtx) {
+        return false;
+    }
+    d2dCtx->SetDpi(kDpiBase, kDpiBase);
+    d2dCtx->SetUnitMode(D2D1_UNIT_MODE_PIXELS);
+
+    const UINT32 uW = static_cast<UINT32>(width);
+    const UINT32 uH = static_cast<UINT32>(height);
+    const UINT32 rowBytes = uW * kBgraPixelStride;
+    const D2D1_PIXEL_FORMAT pxFmt = D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED);
+
+    ComPtr<ID2D1Bitmap1> srcBitmap;
+    const D2D1_BITMAP_PROPERTIES1 srcProps = D2D1::BitmapProperties1(
+        D2D1_BITMAP_OPTIONS_NONE, pxFmt, kDpiBase, kDpiBase);
+    if (FAILED(d2dCtx->CreateBitmap(D2D1::SizeU(uW, uH), inputBgra, rowBytes, &srcProps, srcBitmap.put()))
+        || !srcBitmap) {
+        return false;
+    }
+
+    ComPtr<ID2D1Bitmap1> targetBitmap;
+    const D2D1_BITMAP_PROPERTIES1 targetProps = D2D1::BitmapProperties1(
+        D2D1_BITMAP_OPTIONS_TARGET, pxFmt, kDpiBase, kDpiBase);
+    if (FAILED(d2dCtx->CreateBitmap(D2D1::SizeU(uW, uH), nullptr, 0, &targetProps, targetBitmap.put()))
+        || !targetBitmap) {
+        return false;
+    }
+
+    ComPtr<ID2D1Bitmap1> stagingBitmap;
+    const D2D1_BITMAP_PROPERTIES1 stagingProps = D2D1::BitmapProperties1(
+        D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW, pxFmt, kDpiBase, kDpiBase);
+    if (FAILED(d2dCtx->CreateBitmap(D2D1::SizeU(uW, uH), nullptr, 0, &stagingProps, stagingBitmap.put()))
+        || !stagingBitmap) {
+        return false;
+    }
+
+    ComPtr<ID2D1Effect> rootD2dEffect;
+    if (!buildD2dEffectFromInterop(d2dCtx.get(), srcBitmap.get(), rootInterop.get(), 0, rootD2dEffect)
+        || !rootD2dEffect) {
+        return false;
+    }
+
+    d2dCtx->SetTarget(targetBitmap.get());
+    d2dCtx->BeginDraw();
+    d2dCtx->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+    d2dCtx->DrawImage(rootD2dEffect.get());
+    const HRESULT endHr = d2dCtx->EndDraw();
+    d2dCtx->SetTarget(nullptr);
+    if (FAILED(endHr)) {
+        return false;
+    }
+
+    const D2D1_POINT_2U dstPt = D2D1::Point2U(0, 0);
+    const D2D1_RECT_U srcRect = D2D1::RectU(0, 0, uW, uH);
+    if (FAILED(stagingBitmap->CopyFromBitmap(&dstPt, targetBitmap.get(), &srcRect))) {
+        return false;
+    }
+
+    D2D1_MAPPED_RECT mapped{};
+    if (FAILED(stagingBitmap->Map(D2D1_MAP_OPTIONS_READ, &mapped)) || !mapped.bits) {
+        return false;
+    }
+    struct ScopedBitmapUnmap {
+        ID2D1Bitmap1* bmp = nullptr;
+        ~ScopedBitmapUnmap() noexcept {
+            if (bmp) bmp->Unmap();
+        }
+    } unmapGuard{stagingBitmap.get()};
+
+    if (mapped.pitch < rowBytes) {
+        return false;
+    }
+    outBgra.resize(static_cast<std::size_t>(rowBytes) * static_cast<std::size_t>(uH));
+    for (UINT32 y = 0; y < uH; ++y) {
+        std::memcpy(outBgra.data() + static_cast<std::size_t>(y) * rowBytes,
+                    mapped.bits + static_cast<std::size_t>(y) * mapped.pitch,
+                    rowBytes);
+    }
+    return true;
 }
 
 void GlassRenderer::startCaptureWorkerIfNeeded() {
@@ -2599,6 +3122,7 @@ bool GlassRenderer::renderLiquidGlassPass(const GlassViewModel& vm, const GlassL
     }
 
     D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (simulateLiquidCbMapFailureForTest_) return false;
     if (FAILED(d3dContext_->Map(liquidCB_.get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return false;
     std::memcpy(mapped.pData, &cb, sizeof(cb));
     d3dContext_->Unmap(liquidCB_.get(), 0);
@@ -2731,7 +3255,7 @@ void GlassRenderer::restoreGdiLayeredStyleIfNeeded() {
     }
 }
 
-void GlassRenderer::enterGdiFallback() {
+void GlassRenderer::enterGdiFallback(bool deferHostBackdropDisable) {
     // Synchronously pause capture (waits until any in-flight capture finishes) so ZERO post-fallback
     // exclusion or BitBlt calls can ever start. If WDA_NONE failed during the final capture, keep the
     // worker running strictly in restore-only retry mode (250ms cadence) until Windows confirms WDA_NONE!
@@ -2747,21 +3271,51 @@ void GlassRenderer::enterGdiFallback() {
     } else {
         captureCv_.notify_all();
     }
+
+    const bool hadLiveDwm = appliedHostBackdropDwmEnabled_;
+    const bool hadVisibleSurface = hasPresentedFrame_ && !surfaceVisualHidden_;
+    bool retireConfirmed = false;
+    if (hadLiveDwm && hadVisibleSurface && !deferHostBackdropDisable && useWinRtComp_) {
+        const auto hideVisual = [](IUnknown* unk) -> bool {
+            if (!unk) return false;
+            ComPtr<WUC::IVisual> vis;
+            return SUCCEEDED(unk->QueryInterface(IID_PPV_ARGS(vis.put()))) && vis
+                && SUCCEEDED(vis->put_Opacity(0.0f));
+        };
+        const bool hidBackdrop = hideVisual(backdropGroup_.get());
+        const bool hidSurface = hideVisual(surfaceVisual_.get());
+        if (hidBackdrop && hidSurface && commitWinRtComposition()) {
+            retireConfirmed = true;
+        }
+    }
+
+    if (hadLiveDwm && (deferHostBackdropDisable || (hadVisibleSurface && !retireConfirmed))) {
+        deferredGdiHostBackdropDisable_ = true;
+    }
+
     teardownGpuResources();
+    lastRenderOps_.push_back(HostBackdropOp::teardownToGdi);
     useGdiFallback_ = true;
     backdropApplied_ = false;
     hasPresentedFrame_ = false;
     if (hwnd_) {
         const MARGINS zero{0, 0, 0, 0};
         DwmExtendFrameIntoClientArea(hwnd_, &zero);
-        if (isWin11HostBackdropSupported()) {
-            (void)applyHostBackdropDwmAttribute(false);
+        if (!deferredGdiHostBackdropDisable_) {
+            if (isWin11HostBackdropSupported()) {
+                if (applyHostBackdropDwmAttribute(false)) {
+                    dwmOptOutFailureCount_ = 0;
+                } else if (appliedHostBackdropDwmEnabled_) {
+                    ++dwmOptOutFailureCount_;
+                    needsBackdropFollowupRepaint_ = (dwmOptOutFailureCount_ < kMaxDwmOptOutRetries);
+                }
+            }
+            if (isWin11AcrylicSupported()) {
+                const DWORD none = kDwmSystemBackdropNone;
+                DwmSetWindowAttribute(hwnd_, DWMWA_SYSTEMBACKDROP_TYPE, &none, sizeof(none));
+            }
+            RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW | RDW_FRAME);
         }
-        if (isWin11AcrylicSupported()) {
-            const DWORD none = kDwmSystemBackdropNone;
-            DwmSetWindowAttribute(hwnd_, DWMWA_SYSTEMBACKDROP_TYPE, &none, sizeof(none));
-        }
-        RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW | RDW_FRAME);
     }
 }
 
@@ -2771,23 +3325,31 @@ bool GlassRenderer::applyHostBackdropDwmAttribute(bool enabled) {
         appliedHostBackdropDwmEnabled_ = false;
         return true;
     }
+    if (enabled && simulateHostBackdropDwmOptInFailureForTest_) {
+        return false;
+    }
+    if (!enabled && simulateHostBackdropDwmOptOutFailureForTest_) {
+        return false;
+    }
     const BOOL useHost = enabled ? TRUE : FALSE;
     if (FAILED(DwmSetWindowAttribute(hwnd_, DWMWA_USE_HOSTBACKDROPBRUSH, &useHost, sizeof(useHost)))) {
         return false;
     }
     appliedHostBackdropDwmEnabled_ = enabled;
+    lastRenderOps_.push_back(enabled ? HostBackdropOp::dwmOptIn : HostBackdropOp::dwmOptOut);
     return true;
-}
-
-void GlassRenderer::applyWindowBackdrop(bool active, bool dark, bool transparencyEnabled, bool highContrast) {
-    applyWindowBackdropInternal(active, dark, transparencyEnabled, highContrast, false);
 }
 
 void GlassRenderer::applyWindowBackdropInternal(
     bool /*active*/, bool dark, bool transparencyEnabled, bool highContrast, bool deferHostBackdropDisable) {
     if (!hwnd_) return;
     const bool wantHostBackdropDwm = !useGdiFallback_ && useWinRtComp_ && transparencyEnabled && !highContrast;
+    if (wantHostBackdropDwm) {
+        dwmOptOutFailureCount_ = 0;
+    }
     const bool deferDisableNow = deferHostBackdropDisable && appliedHostBackdropDwmEnabled_ && !wantHostBackdropDwm;
+    const bool deferGdiDisableNow = useGdiFallback_ && appliedHostBackdropDwmEnabled_
+        && (deferredGdiHostBackdropDisable_ || !hasPresentedFrame_);
 
     if (backdropApplied_
         && appliedGdiFallback_ == useGdiFallback_
@@ -2812,14 +3374,18 @@ void GlassRenderer::applyWindowBackdropInternal(
     if (useGdiFallback_) {
         const MARGINS zero{0, 0, 0, 0};
         recordDwmResult(DwmExtendFrameIntoClientArea(hwnd_, &zero));
-        if (isWin11HostBackdropSupported()) {
-            if (!applyHostBackdropDwmAttribute(false)) {
-                allSucceeded = false;
+        if (!deferGdiDisableNow) {
+            if (isWin11HostBackdropSupported()) {
+                if (applyHostBackdropDwmAttribute(false)) {
+                    dwmOptOutFailureCount_ = 0;
+                } else {
+                    allSucceeded = false;
+                }
             }
-        }
-        if (isWin11AcrylicSupported()) {
-            const DWORD none = kDwmSystemBackdropNone;
-            recordDwmResult(DwmSetWindowAttribute(hwnd_, DWMWA_SYSTEMBACKDROP_TYPE, &none, sizeof(none)));
+            if (isWin11AcrylicSupported()) {
+                const DWORD none = kDwmSystemBackdropNone;
+                recordDwmResult(DwmSetWindowAttribute(hwnd_, DWMWA_SYSTEMBACKDROP_TYPE, &none, sizeof(none)));
+            }
         }
     } else {
         const MARGINS margins{-1, -1, -1, -1};
@@ -2847,7 +3413,7 @@ void GlassRenderer::applyWindowBackdropInternal(
         }
     }
 
-    if (allSucceeded && !deferDisableNow) {
+    if (allSucceeded && !deferDisableNow && !deferGdiDisableNow) {
         appliedGdiFallback_ = useGdiFallback_;
         appliedWinRtComp_ = useWinRtComp_;
         appliedDark_ = dark;
@@ -2879,8 +3445,9 @@ bool GlassRenderer::resize(int widthPx, int heightPx, int dpi) {
 
     if (useGdiFallback_) return true;
     if (!swapChain_ || !d2dContext_) {
+        const bool hadLiveDwm = appliedHostBackdropDwmEnabled_;
         if (!createGpuPipeline()) {
-            enterGdiFallback();
+            enterGdiFallback(/*deferHostBackdropDisable=*/hadLiveDwm);
             return true;
         }
         return true;
@@ -2892,19 +3459,21 @@ bool GlassRenderer::resize(int widthPx, int heightPx, int dpi) {
     const HRESULT hr = swapChain_->ResizeBuffers(0, static_cast<UINT>(widthPx_), static_cast<UINT>(heightPx_),
                                                  DXGI_FORMAT_UNKNOWN, 0);
     if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET || FAILED(hr)) {
+        const bool hadLiveDwm = appliedHostBackdropDwmEnabled_;
         if (!forceGdiAfterLoss_ && createGpuPipeline()) {
             ++gpuRecoveryCount_;
             return true;
         }
-        enterGdiFallback();
+        enterGdiFallback(/*deferHostBackdropDisable=*/hadLiveDwm);
         return true;
     }
     if (!createSwapChainTarget()) {
+        const bool hadLiveDwm = appliedHostBackdropDwmEnabled_;
         if (!forceGdiAfterLoss_ && createGpuPipeline()) {
             ++gpuRecoveryCount_;
             return true;
         }
-        enterGdiFallback();
+        enterGdiFallback(/*deferHostBackdropDisable=*/hadLiveDwm);
         return true;
     }
     return true;
@@ -2914,9 +3483,14 @@ bool GlassRenderer::simulateDeviceLoss(bool forceFallbackToGdi) {
     if (clearingPresentedFrame_ || committingComposition_) return false;
     forceGdiAfterLoss_ = forceFallbackToGdi;
     if (useGdiFallback_) return true;
-    teardownGpuResources();
-    if (!forceGdiAfterLoss_ && createGpuPipeline()) {
-        ++gpuRecoveryCount_;
+    if (!forceGdiAfterLoss_) {
+        const bool hadLiveDwm = appliedHostBackdropDwmEnabled_;
+        teardownGpuResources();
+        if (createGpuPipeline()) {
+            ++gpuRecoveryCount_;
+            return true;
+        }
+        enterGdiFallback(/*deferHostBackdropDisable=*/hadLiveDwm);
         return true;
     }
     enterGdiFallback();
@@ -4125,10 +4699,11 @@ void GlassRenderer::drawMiniKeycapRow(float x, float y, float h, const std::vect
 
 bool GlassRenderer::render(const GlassViewModel& vm, const GlassLayout& layout) {
     if (!hwnd_ || quitObserved_ || clearingPresentedFrame_ || committingComposition_) return false;
+    lastRenderOps_.clear();
     if (pendingResize_) {
         resize(pendingWidthPx_, pendingHeightPx_, pendingDpi_);
     }
-    const bool deferHostBackdropDisable = !useGdiFallback_ && useWinRtComp_ && appliedHostBackdropDwmEnabled_;
+    const bool deferHostBackdropDisable = !useGdiFallback_ && appliedHostBackdropDwmEnabled_;
     applyWindowBackdropInternal(vm.isActive, vm.isDark, vm.transparencyEnabled, vm.highContrast,
                                 deferHostBackdropDisable);
 
@@ -4143,14 +4718,14 @@ bool GlassRenderer::render(const GlassViewModel& vm, const GlassLayout& layout) 
         }
         if (!forceGdiAfterLoss_ && createGpuPipeline()) {
             ++gpuRecoveryCount_;
-            const bool retryDeferDisable = !useGdiFallback_ && useWinRtComp_ && appliedHostBackdropDwmEnabled_;
+            const bool retryDeferDisable = !useGdiFallback_ && appliedHostBackdropDwmEnabled_;
             applyWindowBackdropInternal(vm.isActive, vm.isDark, vm.transparencyEnabled, vm.highContrast,
                                         retryDeferDisable);
             if (renderGpuFrame(vm, layout)) return true;
             if (!hwnd_ || quitObserved_) return false;
         }
         if (!hwnd_ || quitObserved_) return false;
-        enterGdiFallback();
+        enterGdiFallback(/*deferHostBackdropDisable=*/appliedHostBackdropDwmEnabled_);
     }
 
     if (pendingResize_) {
@@ -4179,6 +4754,9 @@ bool GlassRenderer::renderGpuFrame(const GlassViewModel& vm, const GlassLayout& 
 
     const bool effectiveTransparent = useWinRtComp_ && vm.transparencyEnabled && !vm.highContrast;
     const bool wantHostBackdropDwm = effectiveTransparent;
+    if (wantHostBackdropDwm) {
+        dwmOptOutFailureCount_ = 0;
+    }
 
     const bool isLocked = (vm.phase == Phase::locked);
     const bool isPreparing = (vm.phase == Phase::preparing);
@@ -4207,12 +4785,15 @@ bool GlassRenderer::renderGpuFrame(const GlassViewModel& vm, const GlassLayout& 
     }
 
     // Two-phase safe HostBackdrop transition planning:
-    // - Upgrading or showing WinRT backdrop commits BEFORE Present (prePresentBind).
+    // - Hidden surface (fresh tree or post-clearPresentedFrame) stages brush before Present and atomically
+    //   reveals backdropGroup_ + surfaceVisual_ in one post-Present commit (atomicHiddenReveal).
+    // - Visible upgrade / show commits BEFORE Present (prePresentBind).
     // - Disabling DWMWA_USE_HOSTBACKDROPBRUSH, hiding backdrop, downgrading brush, or swapping theme
     //   commits AFTER Present + DwmFlush (postPresentBind) so the screen never flashes raw wallpaper.
+    const bool winRtHostBackdropReady = useWinRtComp_ && appliedHostBackdropDwmEnabled_;
     const bool expectShaderLiveBg = effectiveTransparent && !layout.micro
         && isLiquidShaderReady() && (activeSrv != nullptr);
-    const bool wantWinRtBackdropInitial = effectiveTransparent && !expectShaderLiveBg;
+    const bool wantWinRtBackdropInitial = effectiveTransparent && !expectShaderLiveBg && winRtHostBackdropReady;
 
     StagedWinRtBackdropBrush staged{};
     if (useWinRtComp_) {
@@ -4237,18 +4818,24 @@ bool GlassRenderer::renderGpuFrame(const GlassViewModel& vm, const GlassLayout& 
     bool stagedBrushPutSucceeded = true;
     bool prePresentCommitted = false;
 
-    if (needPrePresentTransition) {
-        if (staged.needsBind) {
-            stagedBrushPutSucceeded = applyStagedWinRtBackdropBrush(staged);
-            stagedBrushApplied = true;
-        }
-        if (!surfaceVisualHidden_ && !pendingFirstFrameCommit_) {
+    if (useWinRtComp_) {
+        if (surfaceVisualHidden_) {
+            if (!needPostPresentTransition && wantWinRtBackdropInitial && staged.needsBind) {
+                stagedBrushPutSucceeded = applyStagedWinRtBackdropBrush(staged);
+                stagedBrushApplied = true;
+            }
+        } else if (needPrePresentTransition) {
+            if (staged.needsBind) {
+                stagedBrushPutSucceeded = applyStagedWinRtBackdropBrush(staged);
+                stagedBrushApplied = true;
+            }
             if (!updateWinRtBackdropGeometry(vm, layout, true)) {
                 return false;
             }
             if (!commitWinRtComposition()) {
                 return false;
             }
+            lastRenderOps_.push_back(HostBackdropOp::commitPrePresent);
             finalizeStagedWinRtBackdropBrush(staged, stagedBrushPutSucceeded);
             winRtBackdropVisible_ = true;
             lastHostBackdropTransitionOrder_ = HostBackdropTransitionOrder::prePresentBind;
@@ -4257,13 +4844,11 @@ bool GlassRenderer::renderGpuFrame(const GlassViewModel& vm, const GlassLayout& 
     }
 
     const bool boundGuardMatchesTheme = frostedBackdropLuminosityGuarded_
-        && (cachedOpticsDpi_ != 0) && (cachedOpticsDark_ == vm.isDark);
+        && (cachedOpticsDpi_ == dpi_) && (cachedOpticsDark_ == vm.isDark);
     bool activeWinRtGuard = false;
-    if (!wantWinRtBackdropInitial || needPostPresentTransition) {
+    if (!winRtHostBackdropReady || !wantWinRtBackdropInitial || needPostPresentTransition) {
         activeWinRtGuard = false;
-    } else if (prePresentCommitted) {
-        activeWinRtGuard = boundGuardMatchesTheme;
-    } else if (needPrePresentTransition && (surfaceVisualHidden_ || pendingFirstFrameCommit_)) {
+    } else if (surfaceVisualHidden_) {
         activeWinRtGuard = stagedBrushApplied
             ? (stagedBrushPutSucceeded && staged.hasGuard)
             : (boundGuardMatchesTheme && !staged.isPending);
@@ -4271,17 +4856,18 @@ bool GlassRenderer::renderGpuFrame(const GlassViewModel& vm, const GlassLayout& 
         activeWinRtGuard = boundGuardMatchesTheme;
     }
 
-    const auto p = GlassPalette::make(vm.isDark, effectiveTransparent, vm.highContrast,
-                                      activeWinRtGuard || expectShaderLiveBg);
-
     // Pass 1: Real-Time D3D11 HLSL Frosted Glass Shader
-    // Only hides WinRT HostBackdropBrush AFTER renderLiquidGlassPass actually succeeds with a valid live backdrop.
+    // Select guarded 0.26 palette ONLY AFTER Pass 1 confirms a live captured backdrop or
+    // an already-committed / atomically-revealed WinRT guarded brush with confirmed DWM opt-in.
     shaderBacked_ = false;
     bool shaderHasLiveBg = false;
     if (effectiveTransparent && !layout.micro && isLiquidShaderReady()) {
         shaderBacked_ = renderLiquidGlassPass(vm, layout, activeSrv, bgOx, bgOy, bgW, bgH, activeWinRtGuard);
         shaderHasLiveBg = shaderBacked_ && (activeSrv != nullptr);
     }
+    const bool frameLuminosityGuarded = shaderHasLiveBg || activeWinRtGuard;
+    const auto p = GlassPalette::make(vm.isDark, effectiveTransparent, vm.highContrast,
+                                      frameLuminosityGuarded);
 
     // Pass 2: Direct2D crisp typography, official 256x256 icon, vector glyphs & native numerals
     d2dContext_->SetTarget(d2dTarget_.get());
@@ -4546,9 +5132,10 @@ bool GlassRenderer::renderGpuFrame(const GlassViewModel& vm, const GlassLayout& 
     if (simulatePresentFailureForTest_) return false;
     const HRESULT presentHr = swapChain_->Present(1, 0);
     if (FAILED(presentHr)) return false;
+    lastRenderOps_.push_back(HostBackdropOp::present);
 
     if (useWinRtComp_) {
-        const bool wantWinRtBackdrop = effectiveTransparent && !shaderHasLiveBg;
+        const bool wantWinRtBackdrop = effectiveTransparent && !shaderHasLiveBg && winRtHostBackdropReady;
         if (wantWinRtBackdrop && !wantWinRtBackdropInitial) {
             staged = prepareWinRtBackdropBrush(vm.isDark);
         }
@@ -4560,6 +5147,7 @@ bool GlassRenderer::renderGpuFrame(const GlassViewModel& vm, const GlassLayout& 
             if (simulateFlushFailureForTest_ || FAILED(DwmFlush())) {
                 return false;
             }
+            lastRenderOps_.push_back(HostBackdropOp::dwmFlush);
             ++hostBackdropTransitionFlushCount_;
 
             if (staged.needsBind && wantWinRtBackdrop && !stagedBrushApplied) {
@@ -4580,18 +5168,29 @@ bool GlassRenderer::renderGpuFrame(const GlassViewModel& vm, const GlassLayout& 
             if (!commitWinRtComposition()) {
                 return false;
             }
+            lastRenderOps_.push_back(HostBackdropOp::commitPostPresent);
             if (stagedBrushApplied) {
                 finalizeStagedWinRtBackdropBrush(staged, stagedBrushPutSucceeded);
             }
+            bool dwmOptOutNeedsRetry = false;
             if (dwmOptOut) {
-                (void)applyHostBackdropDwmAttribute(false);
+                if (applyHostBackdropDwmAttribute(false)) {
+                    dwmOptOutFailureCount_ = 0;
+                } else {
+                    backdropApplied_ = false;
+                    ++dwmOptOutFailureCount_;
+                    dwmOptOutNeedsRetry = (dwmOptOutFailureCount_ < kMaxDwmOptOutRetries);
+                }
             }
             winRtBackdropVisible_ = wantWinRtBackdrop;
             surfaceVisualHidden_ = false;
             pendingFirstFrameCommit_ = false;
             lastHostBackdropTransitionOrder_ = HostBackdropTransitionOrder::postPresentBind;
-            needsBackdropFollowupRepaint_ = staged.isPending
-                || (brushDowngradeOrThemeSwap && wantWinRtBackdrop && frostedBackdropLuminosityGuarded_);
+            needsBackdropFollowupRepaint_ = dwmOptOutNeedsRetry
+                || (brushDowngradeOrThemeSwap && wantWinRtBackdrop && stagedBrushPutSucceeded
+                    && frostedBackdropLuminosityGuarded_
+                    && cachedOpticsDpi_ == dpi_
+                    && cachedOpticsDark_ == vm.isDark);
         } else {
             if (staged.needsBind && wantWinRtBackdrop && !stagedBrushApplied) {
                 stagedBrushPutSucceeded = applyStagedWinRtBackdropBrush(staged);
@@ -4606,7 +5205,8 @@ bool GlassRenderer::renderGpuFrame(const GlassViewModel& vm, const GlassLayout& 
                 || (wantWinRtBackdrop != winRtBackdropVisible_)
                 || (stagedBrushApplied && !prePresentCommitted);
             if (needPostCommit) {
-                if (surfaceVisualHidden_) {
+                const bool wasHiddenReveal = surfaceVisualHidden_;
+                if (wasHiddenReveal) {
                     ComPtr<WUC::IVisual> surfVis;
                     if (!surfaceVisual_
                         || FAILED(surfaceVisual_->QueryInterface(IID_PPV_ARGS(surfVis.put()))) || !surfVis
@@ -4617,20 +5217,24 @@ bool GlassRenderer::renderGpuFrame(const GlassViewModel& vm, const GlassLayout& 
                 if (!commitWinRtComposition()) {
                     return false;
                 }
+                lastRenderOps_.push_back(wasHiddenReveal
+                    ? HostBackdropOp::commitAtomicHiddenReveal
+                    : HostBackdropOp::commitPostPresent);
                 if (stagedBrushApplied && !prePresentCommitted) {
                     finalizeStagedWinRtBackdropBrush(staged, stagedBrushPutSucceeded);
                 }
                 winRtBackdropVisible_ = wantWinRtBackdrop;
                 surfaceVisualHidden_ = false;
                 pendingFirstFrameCommit_ = false;
-                if (needPrePresentTransition) {
-                    lastHostBackdropTransitionOrder_ = HostBackdropTransitionOrder::prePresentBind;
-                }
+                lastHostBackdropTransitionOrder_ = wasHiddenReveal
+                    ? HostBackdropTransitionOrder::atomicHiddenReveal
+                    : HostBackdropTransitionOrder::postPresentBind;
             }
-            needsBackdropFollowupRepaint_ = staged.isPending;
+            needsBackdropFollowupRepaint_ = false;
         }
     } else if (dcompDevice_) {
-        const bool needCommitWait = !dcompContentAttached_ || pendingFirstFrameCommit_;
+        const bool needCommitWait = !dcompContentAttached_ || pendingFirstFrameCommit_
+            || appliedHostBackdropDwmEnabled_;
         if (!dcompContentAttached_) {
             if (!dcompVisual_ || FAILED(dcompVisual_->SetContent(swapChain_.get()))) {
                 return false;
@@ -4646,8 +5250,19 @@ bool GlassRenderer::renderGpuFrame(const GlassViewModel& vm, const GlassLayout& 
             dcompContentAttached_ = true;
             pendingFirstFrameCommit_ = false;
         }
+        if (appliedHostBackdropDwmEnabled_) {
+            if (applyHostBackdropDwmAttribute(false)) {
+                dwmOptOutFailureCount_ = 0;
+                needsBackdropFollowupRepaint_ = false;
+            } else {
+                backdropApplied_ = false;
+                ++dwmOptOutFailureCount_;
+                needsBackdropFollowupRepaint_ = (dwmOptOutFailureCount_ < kMaxDwmOptOutRetries);
+            }
+        }
     }
 
+    lastRenderedFrameLuminosityGuarded_ = p.luminosityGuarded;
     ++gpuFrameCount_;
     lastPresentedGpuGeneration_ = gpuDeviceGeneration_;
     hasPresentedFrame_ = true;
@@ -5134,6 +5749,31 @@ bool GlassRenderer::paintFallbackGdi(HDC dc, const GlassViewModel& vm, const Gla
     DeleteObject(bmp);
     DeleteDC(mem);
 
+    const auto finishFullGdiFrame = [&]() -> bool {
+        hasPresentedFrame_ = true;
+        lastRenderedFrameLuminosityGuarded_ = false;
+        lastRenderOps_.push_back(HostBackdropOp::paintGdiFallback);
+        if (appliedHostBackdropDwmEnabled_) {
+            if (applyHostBackdropDwmAttribute(false)) {
+                deferredGdiHostBackdropDisable_ = false;
+                dwmOptOutFailureCount_ = 0;
+                needsBackdropFollowupRepaint_ = false;
+                if (hwnd_) {
+                    if (isWin11AcrylicSupported()) {
+                        const DWORD none = kDwmSystemBackdropNone;
+                        DwmSetWindowAttribute(hwnd_, DWMWA_SYSTEMBACKDROP_TYPE, &none, sizeof(none));
+                    }
+                    RedrawWindow(hwnd_, nullptr, nullptr, RDW_FRAME);
+                }
+            } else {
+                backdropApplied_ = false;
+                ++dwmOptOutFailureCount_;
+                needsBackdropFollowupRepaint_ = (dwmOptOutFailureCount_ < kMaxDwmOptOutRetries);
+            }
+        }
+        return true;
+    };
+
     if (gdiSurfaceHidden_) {
         if (fullCoverage) {
             if (blitted != FALSE
@@ -5141,8 +5781,7 @@ bool GlassRenderer::paintFallbackGdi(HDC dc, const GlassViewModel& vm, const Gla
                 && hwnd_ != nullptr
                 && SetLayeredWindowAttributes(hwnd_, 0, kGdiOpaqueAlpha, LWA_ALPHA) != FALSE) {
                 gdiSurfaceHidden_ = false;
-                hasPresentedFrame_ = true;
-                return true;
+                return finishFullGdiFrame();
             }
             hasPresentedFrame_ = false;
             return false;
@@ -5156,8 +5795,7 @@ bool GlassRenderer::paintFallbackGdi(HDC dc, const GlassViewModel& vm, const Gla
 
     if (fullSurfacePaint) {
         if (blitted != FALSE && flushed != FALSE && fullCoverage) {
-            hasPresentedFrame_ = true;
-            return true;
+            return finishFullGdiFrame();
         }
         hasPresentedFrame_ = false;
         return false;

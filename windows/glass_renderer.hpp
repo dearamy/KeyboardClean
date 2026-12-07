@@ -110,7 +110,22 @@ enum class HostBackdropEffectDegradeMode {
 enum class HostBackdropTransitionOrder {
     none = 0,
     prePresentBind = 1,
-    postPresentBind = 2
+    postPresentBind = 2,
+    atomicHiddenReveal = 3
+};
+
+enum class HostBackdropOp {
+    bindBrush = 0,
+    updateGeometry = 1,
+    commitPrePresent = 2,
+    commitAtomicHiddenReveal = 3,
+    present = 4,
+    dwmFlush = 5,
+    commitPostPresent = 6,
+    dwmOptIn = 7,
+    dwmOptOut = 8,
+    teardownToGdi = 9,
+    paintGdiFallback = 10
 };
 
 class GlassRenderer {
@@ -161,6 +176,15 @@ public:
     [[nodiscard]] HostBackdropTransitionOrder lastHostBackdropTransitionOrder() const noexcept {
         return lastHostBackdropTransitionOrder_;
     }
+    [[nodiscard]] bool lastRenderedFrameLuminosityGuarded() const noexcept {
+        return lastRenderedFrameLuminosityGuarded_;
+    }
+    [[nodiscard]] bool lastHostBackdropBindFailed() const noexcept {
+        return lastHostBackdropBindFailed_;
+    }
+    [[nodiscard]] const std::vector<HostBackdropOp>& lastRenderOpsForTest() const noexcept {
+        return lastRenderOps_;
+    }
     [[nodiscard]] std::uint32_t hostBackdropBindCount() const noexcept { return hostBackdropBindCount_; }
     [[nodiscard]] std::uint32_t hostBackdropTransitionFlushCount() const noexcept {
         return hostBackdropTransitionFlushCount_;
@@ -168,23 +192,28 @@ public:
     [[nodiscard]] static bool isWin11HostBackdropSupported();
     [[nodiscard]] static bool isWin11AcrylicSupported();
 
-    void applyWindowBackdrop(bool active, bool dark, bool transparencyEnabled, bool highContrast);
-
     void setBackdropCaptureDisabledForTest(bool disabled);
     void setHostBackdropEffectDegradeModeForTest(HostBackdropEffectDegradeMode mode);
     void setHostBackdropPendingPollsForTest(int pendingPolls);
+    void setPendingHostBackdropTimeoutMsForTest(ULONGLONG timeoutMs);
     void setSimulateHostBackdropPutBrushFailureForTest(bool fail);
     void setSimulatePresentFailureForTest(bool fail);
     void setSimulateFlushFailureForTest(bool fail);
     void setSimulateCommitFailureForTest(bool fail);
-    void setHostBackdropBlurDipOverrideForTest(float dip);
+    void setSimulateLiquidCbMapFailureForTest(bool fail);
+    void setSimulateHostBackdropDwmOptInFailureForTest(bool fail);
+    void setSimulateHostBackdropDwmOptOutFailureForTest(bool fail);
+    bool setSolidExternalBackdropForTest(std::uint8_t r, std::uint8_t g, std::uint8_t b);
+    static bool evaluateProductionHostBackdropGraphForTest(bool isDark, int dpi,
+                                                           const std::uint8_t* inputBgra,
+                                                           int width, int height,
+                                                           std::vector<std::uint8_t>& outBgra);
 
 private:
     struct StagedWinRtBackdropBrush {
         ComPtr<ABI::Windows::UI::Composition::ICompositionBrush> brush;
         int dpi = 0;
         bool dark = false;
-        float blurDip = 0.0f;
         HostBackdropEffectDegradeMode degradeMode = HostBackdropEffectDegradeMode::none;
         bool hasBlur = false;
         bool hasGuard = false;
@@ -220,7 +249,7 @@ private:
                                bool winRtLuminosityGuarded);
     void loadIconBitmaps();
     void teardownGpuResources();
-    void enterGdiFallback();
+    void enterGdiFallback(bool deferHostBackdropDisable = false);
     void restoreGdiLayeredStyleIfNeeded();
     bool ensureCountdownFormat(const GlassLayout& layout);
     ID2D1BitmapBrush* ensureFrostedGrainBrush(bool isDark);
@@ -392,7 +421,6 @@ private:
     ComPtr<ABI::Windows::UI::Composition::ICompositionRoundedRectangleGeometry> backdropGeom_;
     int cachedOpticsDpi_ = 0;
     bool cachedOpticsDark_ = false;
-    float cachedOpticsBlurDip_ = -1.0f;
     HostBackdropEffectDegradeMode cachedOpticsDegradeMode_ = HostBackdropEffectDegradeMode::none;
     bool frostedHostBackdropEffect_ = false;
     bool frostedBackdropLuminosityGuarded_ = false;
@@ -400,6 +428,11 @@ private:
     bool appliedHostBackdropDwmEnabled_ = false;
     bool needsBackdropFollowupRepaint_ = false;
     HostBackdropTransitionOrder lastHostBackdropTransitionOrder_ = HostBackdropTransitionOrder::none;
+    bool lastRenderedFrameLuminosityGuarded_ = false;
+    bool lastHostBackdropBindFailed_ = false;
+    std::vector<HostBackdropOp> lastRenderOps_;
+    int dwmOptOutFailureCount_ = 0;
+    bool deferredGdiHostBackdropDisable_ = false;
     std::uint32_t hostBackdropBindCount_ = 0;
     std::uint32_t hostBackdropTransitionFlushCount_ = 0;
 
@@ -407,12 +440,25 @@ private:
     ComPtr<ABI::Windows::UI::Composition::ICompositionBrush> pendingBackdropBrush_;
     int pendingBackdropDpi_ = 0;
     bool pendingBackdropDark_ = false;
-    float pendingBackdropBlurDip_ = -1.0f;
     HostBackdropEffectDegradeMode pendingBackdropDegradeMode_ = HostBackdropEffectDegradeMode::none;
     bool pendingBackdropHasBlur_ = false;
     bool pendingBackdropHasGuard_ = false;
     bool pendingBackdropIncludedSatMatrix_ = false;
     int pendingBackdropTestPollsRemaining_ = 0;
+    ULONGLONG pendingHostBackdropTimeoutMs_ = kMaxPendingHostBackdropRecheckMs;
+    ULONGLONG pendingBackdropStartTick_ = 0;
+    bool pendingBackdropHasStartTick_ = false;
+
+    bool timedOutPendingValid_ = false;
+    int timedOutPendingDpi_ = 0;
+    bool timedOutPendingDark_ = false;
+    HostBackdropEffectDegradeMode timedOutPendingDegradeMode_ = HostBackdropEffectDegradeMode::none;
+
+    bool failedBrushBindValid_ = false;
+    int failedBrushBindDpi_ = 0;
+    bool failedBrushBindDark_ = false;
+    HostBackdropEffectDegradeMode failedBrushBindRequestedMode_ = HostBackdropEffectDegradeMode::none;
+    int failedBrushBindAttempts_ = 0;
 
     bool backdropCaptureDisabledForTest_ = false;
     HostBackdropEffectDegradeMode hostBackdropDegradeMode_ = HostBackdropEffectDegradeMode::none;
@@ -421,7 +467,9 @@ private:
     bool simulatePresentFailureForTest_ = false;
     bool simulateFlushFailureForTest_ = false;
     bool simulateCommitFailureForTest_ = false;
-    float hostBackdropBlurDipOverrideForTest_ = -1.0f;
+    bool simulateLiquidCbMapFailureForTest_ = false;
+    bool simulateHostBackdropDwmOptInFailureForTest_ = false;
+    bool simulateHostBackdropDwmOptOutFailureForTest_ = false;
 
     ComPtr<ABI::Windows::UI::Composition::ISpriteVisual> surfaceVisual_;
     ComPtr<ABI::Windows::UI::Composition::ICompositionSurfaceBrush> surfaceBrush_;
