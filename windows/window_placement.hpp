@@ -379,6 +379,21 @@ struct RevealProgress {
         && finishRecoveryAttempts < kMaxFinishRevealRecoveries;
 }
 
+[[nodiscard]] constexpr RevealProgress resetRevealProgressForReprobe(
+    RevealProgress prog, bool markReprobed) noexcept {
+    if (markReprobed) {
+        prog.reprobedAfterMove = true;
+    }
+    prog.requireDestinationGuidProof = true;
+    prog.hasMoveTargetGuid = false;
+    prog.moveTargetGuid = {};
+    prog.moveSource = RevealMoveSource::none;
+    prog.probeFinished = false;
+    prog.probeSucceeded = false;
+    prog.probeMoveExhausted = false;
+    return prog;
+}
+
 [[nodiscard]] constexpr RevealProgress prepareProgressForFinishResume(
     RevealProgress prog,
     VirtualDesktopPresence obsPresence,
@@ -395,24 +410,10 @@ struct RevealProgress {
     if (obsPresence == VirtualDesktopPresence::onOtherDesktop) {
         prog.requireDestinationGuidProof = true;
         if (prog.hasMoveTargetGuid) {
-            prog.hasMoveTargetGuid = false;
-            prog.moveTargetGuid = {};
-            prog.moveSource = RevealMoveSource::none;
-            prog.probeFinished = false;
-            prog.probeSucceeded = false;
-            prog.probeMoveExhausted = false;
+            prog = resetRevealProgressForReprobe(prog, false);
         }
     } else if (confirmedTargetMismatch && !prog.reprobedAfterMove) {
-        prog.requireDestinationGuidProof = true;
-        if (prog.moveSource == RevealMoveSource::probe) {
-            prog.reprobedAfterMove = true;
-        }
-        prog.hasMoveTargetGuid = false;
-        prog.moveTargetGuid = {};
-        prog.moveSource = RevealMoveSource::none;
-        prog.probeFinished = false;
-        prog.probeSucceeded = false;
-        prog.probeMoveExhausted = false;
+        prog = resetRevealProgressForReprobe(prog, prog.moveSource == RevealMoveSource::probe);
     }
     return prog;
 }

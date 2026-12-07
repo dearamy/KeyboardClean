@@ -2828,7 +2828,7 @@ void testFinishResumeAndHudPlacementDiagnostics() {
                "Probe move onCurrent with mismatched GUID after reprobedAfterMove=true must wait (bounded to 1 reprobe)");
     }
 
-    // 3. canResumeRevealFromFinish & prepareProgressForFinishResume
+    // 3. canResumeRevealFromFinish, resetRevealProgressForReprobe & prepareProgressForFinishResume
     {
         constexpr DWORD kWithinDeadlineElapsedMs = 100u;
         constexpr int kZeroRecoveries = 0;
@@ -2865,6 +2865,67 @@ void testFinishResumeAndHudPlacementDiagnostics() {
         baseProg.moveSource = RevealMoveSource::probe;
         baseProg.requireDestinationGuidProof = false;
         baseProg.reprobedAfterMove = true;
+
+        // Direct unit tests for shared helper resetRevealProgressForReprobe(prog, markReprobed)
+        {
+            RevealProgress freshProg = baseProg;
+            freshProg.reprobedAfterMove = false;
+
+            const RevealProgress marked = resetRevealProgressForReprobe(freshProg, true);
+            expect(marked.requireDestinationGuidProof,
+                   "resetRevealProgressForReprobe(prog, true) must enable requireDestinationGuidProof");
+            expect(marked.reprobedAfterMove,
+                   "resetRevealProgressForReprobe(prog, true) must set reprobedAfterMove=true");
+            expect(!marked.hasMoveTargetGuid
+                   && isNullGuid(marked.moveTargetGuid)
+                   && marked.moveSource == RevealMoveSource::none
+                   && !marked.probeFinished
+                   && !marked.probeSucceeded
+                   && !marked.probeMoveExhausted,
+                   "resetRevealProgressForReprobe(prog, true) must clear move target and probe state");
+            expect(marked.requireTopmost == freshProg.requireTopmost
+                   && marked.triedNonTopmostBootstrap == freshProg.triedNonTopmostBootstrap
+                   && marked.registryMoveExhausted == freshProg.registryMoveExhausted
+                   && marked.registryMoveAttempts == freshProg.registryMoveAttempts
+                   && marked.probeMoveAttempts == freshProg.probeMoveAttempts,
+                   "resetRevealProgressForReprobe(prog, true) must preserve topmost, bootstrap, and attempt counters");
+
+            const RevealProgress unmarked = resetRevealProgressForReprobe(freshProg, false);
+            expect(unmarked.requireDestinationGuidProof,
+                   "resetRevealProgressForReprobe(prog, false) must enable requireDestinationGuidProof");
+            expect(!unmarked.reprobedAfterMove,
+                   "resetRevealProgressForReprobe(prog, false) must keep reprobedAfterMove=false when initially false");
+            expect(!unmarked.hasMoveTargetGuid
+                   && isNullGuid(unmarked.moveTargetGuid)
+                   && unmarked.moveSource == RevealMoveSource::none
+                   && !unmarked.probeFinished
+                   && !unmarked.probeSucceeded
+                   && !unmarked.probeMoveExhausted,
+                   "resetRevealProgressForReprobe(prog, false) must clear move target and probe state");
+            expect(unmarked.requireTopmost == freshProg.requireTopmost
+                   && unmarked.triedNonTopmostBootstrap == freshProg.triedNonTopmostBootstrap
+                   && unmarked.registryMoveExhausted == freshProg.registryMoveExhausted
+                   && unmarked.registryMoveAttempts == freshProg.registryMoveAttempts
+                   && unmarked.probeMoveAttempts == freshProg.probeMoveAttempts,
+                   "resetRevealProgressForReprobe(prog, false) must preserve topmost, bootstrap, and attempt counters");
+
+            // Calling with markReprobed=false when reprobedAfterMove is already true must preserve true
+            const RevealProgress preservedReprobed = resetRevealProgressForReprobe(baseProg, false);
+            expect(preservedReprobed.requireDestinationGuidProof
+                   && preservedReprobed.reprobedAfterMove
+                   && !preservedReprobed.hasMoveTargetGuid
+                   && isNullGuid(preservedReprobed.moveTargetGuid)
+                   && preservedReprobed.moveSource == RevealMoveSource::none
+                   && !preservedReprobed.probeFinished
+                   && !preservedReprobed.probeSucceeded
+                   && !preservedReprobed.probeMoveExhausted
+                   && preservedReprobed.requireTopmost == baseProg.requireTopmost
+                   && preservedReprobed.triedNonTopmostBootstrap == baseProg.triedNonTopmostBootstrap
+                   && preservedReprobed.registryMoveExhausted == baseProg.registryMoveExhausted
+                   && preservedReprobed.registryMoveAttempts == baseProg.registryMoveAttempts
+                   && preservedReprobed.probeMoveAttempts == baseProg.probeMoveAttempts,
+                   "resetRevealProgressForReprobe(prog, false) must preserve an already-true reprobedAfterMove");
+        }
 
         // Transient states preserve all progress fields unchanged
         for (const VirtualDesktopPresence transientPresence : {VirtualDesktopPresence::onCurrent,

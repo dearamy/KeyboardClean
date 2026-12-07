@@ -102,13 +102,16 @@ void pump() {
     }
 }
 
+constexpr auto kDefaultPollInterval = 20ms;
+constexpr auto kFastStatePollInterval = 5ms;
+
 template<class F, class D>
-bool until(F predicate, D duration) {
+bool until(F predicate, D duration, std::chrono::milliseconds pollInterval = kDefaultPollInterval) {
     const auto end = Clock::now() + duration;
     do {
         pump();
         if (predicate()) return true;
-        std::this_thread::sleep_for(20ms);
+        std::this_thread::sleep_for(pollInterval);
     } while (Clock::now() < end);
     pump();
     return predicate();
@@ -223,12 +226,23 @@ static_assert(kDeadlineExpireResumedDelayMs < clean::kVirtualDesktopRevealDeadli
               "Resumed delay must stay below a single deadline so a buggy deadline reset would recover and lock");
 static_assert(kDeadlineExpireInitialDelayMs + kDeadlineExpireResumedDelayMs > clean::kVirtualDesktopRevealDeadlineMs,
               "Combined initial + resumed delay must exceed the original reveal deadline");
-constexpr wchar_t kCloakPostRenderDeadlineExpireArgs[] =
-    L"--background --test-hooks --test-delay-reveal-ms 200 --test-cloak-post-render-once --test-delay-resumed-reveal-ms 580";
+constexpr LONG kPlacementPreserveOffsetPx = 48;
+std::wstring makeCloakPostRenderDeadlineExpireArgs() {
+    return L"--background --test-hooks --test-delay-reveal-ms "
+        + std::to_wstring(kDeadlineExpireInitialDelayMs)
+        + L" --test-cloak-post-render-once --test-delay-resumed-reveal-ms "
+        + std::to_wstring(kDeadlineExpireResumedDelayMs);
+}
 constexpr wchar_t kLoseHudOnFirstLockArgs[] =
     L"--background --test-hooks --test-lose-hud-on-first-lock";
-constexpr wchar_t kFailCancelPostOnCloseArgs[] =
-    L"--background --test-hooks --test-lose-hud-on-first-lock --test-fail-cancel-post-count 8";
+constexpr int kFailHudCancelPostCount = 4;
+constexpr int kFailCloseCancelPostCount = 2;
+std::wstring makeFailCancelPostOnCloseArgs() {
+    return L"--background --test-hooks --test-lose-hud-on-first-lock --test-fail-hud-cancel-post-count "
+        + std::to_wstring(kFailHudCancelPostCount)
+        + L" --test-fail-close-cancel-post-count "
+        + std::to_wstring(kFailCloseCancelPostCount);
+}
 constexpr wchar_t kDiagnosticsSubdirApp[] = L"KeyboardClean";
 constexpr wchar_t kDiagnosticsSubdirLogs[] = L"Logs";
 constexpr std::wstring_view kDiagnosticsFilePrefix = L"cleaning-";
@@ -2988,10 +3002,11 @@ void testRevealAndVeilSettleLifecycle(const wchar_t* exe, HWND probe) {
     //     initial reveal takes >= 200ms before post-render cloak fires, so resumed hold lasts until >= 780ms.
     //     Under the original 700ms deadline it must expire at ~700ms with reveal_deadline and never enter locked;
     //     under a buggy reset deadline (>= 900ms) it would uncloak at ~780ms and enter locked, failing this test.
+    //     Also verifies showNoticeWindow preserves the visible HUD's placement through frame retirement.
     focus(probe);
     {
         const ULONGLONG launchUtc = currentUtcFileTime();
-        PrimaryProcess app(exe, kCloakPostRenderDeadlineExpireArgs);
+        PrimaryProcess app(exe, makeCloakPostRenderDeadlineExpireArgs());
         const DWORD childPid = app.pid;
         require(childPid != 0, "Could not obtain child PID for late-failure deadline expiry test");
         pause(kBackgroundSettlePause);
@@ -3002,6 +3017,40 @@ void testRevealAndVeilSettleLifecycle(const wchar_t* exe, HWND probe) {
 
         shortcut(true);
         shortcut(false);
+        require(until([&] {
+            return queryState(app.window, clean::queryFinishRevealRecoveryCount) == 1
+                && queryState(app.window, clean::queryPendingRevealActive) == 1
+                && IsWindowVisible(app.window) != FALSE;
+        }, kPreparingAppearTimeout, kFastStatePollInterval),
+                "Late-failure deadline expiry did not observe visible HUD during resumed reveal");
+        RECT hudRectBeforeExpiry{};
+        require(GetWindowRect(app.window, &hudRectBeforeExpiry) != FALSE,
+                "Could not query visible HUD rect during resumed reveal before deadline expiry");
+        const HMONITOR hudMon = MonitorFromWindow(app.window, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO hudMi{sizeof(hudMi)};
+        if (hudMon && GetMonitorInfoW(hudMon, &hudMi)) {
+            const LONG winW = hudRectBeforeExpiry.right - hudRectBeforeExpiry.left;
+            const LONG winH = hudRectBeforeExpiry.bottom - hudRectBeforeExpiry.top;
+            const LONG minX = hudMi.rcWork.left;
+            const LONG maxX = std::max<LONG>(minX, hudMi.rcWork.right - winW);
+            const LONG minY = hudMi.rcWork.top;
+            const LONG maxY = std::max<LONG>(minY, hudMi.rcWork.bottom - winH);
+            LONG movedX = std::clamp<LONG>(hudRectBeforeExpiry.left + kPlacementPreserveOffsetPx, minX, maxX);
+            if (movedX == hudRectBeforeExpiry.left) {
+                movedX = std::clamp<LONG>(hudRectBeforeExpiry.left - kPlacementPreserveOffsetPx, minX, maxX);
+            }
+            LONG movedY = std::clamp<LONG>(hudRectBeforeExpiry.top + kPlacementPreserveOffsetPx, minY, maxY);
+            if (movedY == hudRectBeforeExpiry.top) {
+                movedY = std::clamp<LONG>(hudRectBeforeExpiry.top - kPlacementPreserveOffsetPx, minY, maxY);
+            }
+            if (movedX != hudRectBeforeExpiry.left || movedY != hudRectBeforeExpiry.top) {
+                require(SetWindowPos(app.window, nullptr, movedX, movedY, 0, 0,
+                                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) != FALSE,
+                        "Could not reposition visible HUD within monitor work area before deadline expiry");
+                require(GetWindowRect(app.window, &hudRectBeforeExpiry) != FALSE,
+                        "Could not re-query repositioned HUD rect before deadline expiry");
+            }
+        }
         std::string logText;
         require(until([&] {
             return readCompletedChildSessionLog(childPid, logText, launchUtc)
@@ -3013,10 +3062,17 @@ void testRevealAndVeilSettleLifecycle(const wchar_t* exe, HWND probe) {
                 "Late-failure deadline expiry log missing session_ended row with reason=render_failed and failure_stage=hud_desktop_placement");
         require(until([&] {
             return ready(app.window)
+                && IsWindowVisible(app.window) != FALSE
                 && queryState(app.window, clean::queryPendingRevealActive) == 0
                 && queryState(app.window, clean::queryVeilVisible) == 0;
         }, kUnlockHideTimeout),
-                "Late-failure deadline expiry did not abort to ready with no pending reveal and veil hidden");
+                "Late-failure deadline expiry did not abort to visible ready notice with no pending reveal and veil hidden");
+        RECT noticeRectAfterExpiry{};
+        require(GetWindowRect(app.window, &noticeRectAfterExpiry) != FALSE,
+                "Could not query notice window rect after late-failure deadline expiry");
+        require(std::abs(noticeRectAfterExpiry.left - hudRectBeforeExpiry.left) <= kMonitorRectTolerancePx
+                && std::abs(noticeRectAfterExpiry.top - hudRectBeforeExpiry.top) <= kMonitorRectTolerancePx,
+                "Late-failure deadline expiry notice window did not preserve visible HUD placement");
         require(queryState(app.window, clean::queryFinishRevealRecoveryCount) == 1,
                 "Late-failure deadline expiry did not record exactly one finish-reveal recovery");
         require(queryState(app.window, clean::queryLastResumedRevealDeadlineDeltaMs) == 0,
@@ -3073,12 +3129,12 @@ void testRevealAndVeilSettleLifecycle(const wchar_t* exe, HWND probe) {
 
     // 5e. Injected cancel-post failures across hudSession -> WM_CLOSE (closeAll) transfer:
     //     first-lock HUD loss fails cancelSession post and arms hudSession retry; WM_CLOSE then
-    //     calls hideToTray() whose initial cancel() post also fails, transferring retry to closeAll
-    //     until cancelRetryTimerId posts cancel() cleanly, acks the close token, hides HUD/veil,
-    //     and restores cursor & keyboard/mouse input without stranding the lock.
+    //     calls hideToTray() whose initial cancel() post also fails via an independent close-post
+    //     budget, transferring retry to closeAll until cancelRetryTimerId posts cancel() cleanly,
+    //     acks the close token, hides HUD/veil, and restores cursor & keyboard/mouse input.
     focus(probe);
     {
-        PrimaryProcess app(exe, kFailCancelPostOnCloseArgs);
+        PrimaryProcess app(exe, makeFailCancelPostOnCloseArgs());
         pause(kBackgroundSettlePause);
         require(!IsWindowVisible(app.window) && GetForegroundWindow() == probe,
                 "Cancel-post failure background launch unexpectedly showed window or stole focus");
@@ -3087,8 +3143,11 @@ void testRevealAndVeilSettleLifecycle(const wchar_t* exe, HWND probe) {
 
         shortcut(true);
         shortcut(false);
-        require(until([&] { return locked(app.window) && IsWindowVisible(app.window); }, kLockEnterTimeout),
-                "Cancel-post failure run did not enter visible locked state before WM_CLOSE");
+        require(until([&] {
+            return queryState(app.window, clean::queryLockedPlacementSampleCount) == 1
+                && locked(app.window);
+        }, kLockEnterTimeout, kFastStatePollInterval),
+                "Cancel-post failure run did not observe failed HUD cancel post while still locked");
 
         PostMessageW(app.window, WM_CLOSE, 0, 0);
         require(until([&] {
@@ -3098,8 +3157,13 @@ void testRevealAndVeilSettleLifecycle(const wchar_t* exe, HWND probe) {
                 && queryState(app.window, clean::queryPendingCancelToken) == 0;
         }, kUnlockHideTimeout),
                 "WM_CLOSE with injected cancel-post failures did not retry closeAll cancel to hidden ready state");
-        require(queryState(app.window, clean::queryCancelTokenSeq) >= 1,
-                "WM_CLOSE with injected cancel-post failures did not advance cancel token sequence");
+        require(queryState(app.window, clean::queryCloseCancelRetryArmedCount) >= 1,
+                "WM_CLOSE with injected close cancel-post failures did not arm closeAll retry");
+        const LRESULT armedCloseToken = queryState(app.window, clean::queryCloseCancelRetryToken);
+        require(armedCloseToken > 0,
+                "WM_CLOSE with injected close cancel-post failures did not record armed close retry token");
+        require(queryState(app.window, clean::queryLastAckedCancelToken) >= armedCloseToken,
+                "Worker did not acknowledge the armed closeAll cancel retry token");
         verifyProbeInputRestored(
             "WM_CLOSE with injected cancel-post failures left cursor bounds confined",
             "WM_CLOSE with injected cancel-post failures changed foreground away from probe",

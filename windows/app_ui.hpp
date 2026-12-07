@@ -63,6 +63,9 @@ enum TestStateQuery : WPARAM {
     queryHudRevealArmCount = 31,
     queryHudRevealArmCountAtFirstLock = 32,
     queryLockedPlacementSampleCount = 33,
-    queryLastResumedRevealDeadlineDeltaMs = 34
+    queryLastResumedRevealDeadlineDeltaMs = 34,
+    queryCloseCancelRetryArmedCount = 35,
+    queryCloseCancelRetryToken = 36,
+    queryLastAckedCancelToken = 37
 };
 }

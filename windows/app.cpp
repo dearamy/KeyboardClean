@@ -110,7 +110,8 @@ struct LaunchOptions {
     bool testLoseHudOnFirstLock = false;
     DWORD testDelayRevealMs = 0;
     DWORD testDelayResumedRevealMs = 0;
-    int testFailCancelPostCount = 0;
+    int testFailHudCancelPostsRemaining = 0;
+    int testFailCloseCancelPostsRemaining = 0;
     std::optional<std::chrono::milliseconds> testLockDuration;
     std::wstring settingsKey;
     std::optional<GUID> testOverrideDesktopId;
@@ -155,10 +156,15 @@ LaunchOptions parseOptions(const wchar_t* cmdLine) {
             if (const auto clamped = parseClampedLongLong(argv[++i], kMinTestDelayRevealMs, maxDelay)) {
                 opts.testDelayResumedRevealMs = static_cast<DWORD>(*clamped);
             }
-        } else if (arg == L"--test-fail-cancel-post-count" && i + 1 < argc) {
+        } else if (arg == L"--test-fail-hud-cancel-post-count" && i + 1 < argc) {
             if (const auto clamped = parseClampedLongLong(
                     argv[++i], kMinTestFailCancelPostCount, kMaxTestFailCancelPostCount)) {
-                opts.testFailCancelPostCount = static_cast<int>(*clamped);
+                opts.testFailHudCancelPostsRemaining = static_cast<int>(*clamped);
+            }
+        } else if (arg == L"--test-fail-close-cancel-post-count" && i + 1 < argc) {
+            if (const auto clamped = parseClampedLongLong(
+                    argv[++i], kMinTestFailCancelPostCount, kMaxTestFailCancelPostCount)) {
+                opts.testFailCloseCancelPostsRemaining = static_cast<int>(*clamped);
             }
         } else if (arg == L"--test-lock-duration-ms" && i + 1 < argc) {
             if (const auto clamped = parseClampedLongLong(
@@ -355,7 +361,8 @@ public:
           options_(std::move(opts)),
           settingsStore_(options_.settingsKey),
           autoStart_({}, makeAutoStartPaths(options_.settingsKey)),
-          testFailCancelPostsRemaining_(options_.testFailCancelPostCount) {
+          testFailHudCancelPostsRemaining_(options_.testFailHudCancelPostsRemaining),
+          testFailCloseCancelPostsRemaining_(options_.testFailCloseCancelPostsRemaining) {
         settings_ = settingsStore_.load();
         activeTargets_ = settings_.targets;
         activeShortcut_ = settings_.lockShortcut;
@@ -493,6 +500,8 @@ private:
         int finishRecoveryAttempts = 0;
         DWORD resumedAtElapsedMs = 0;
         bool retireBeforeFinishRender = false;
+        bool hasLastObservation = false;
+        HudPlacementSnapshot lastObservation{};
         RevealProgress progress{};
         ProbeStage probeStage = ProbeStage::inactive;
         HWND probeHwnd = nullptr;
@@ -747,7 +756,10 @@ private:
     std::uint32_t hudRevealArmCountAtFirstLock_ = 0;
     std::uint32_t lockedPlacementSampleCount_ = 0;
     std::int64_t lastResumedRevealDeadlineDeltaMs_ = 0;
-    int testFailCancelPostsRemaining_ = 0;
+    std::uint32_t closeCancelRetryArmedCount_ = 0;
+    std::uint32_t lastArmedCloseCancelRetryToken_ = 0;
+    int testFailHudCancelPostsRemaining_ = 0;
+    int testFailCloseCancelPostsRemaining_ = 0;
     bool testInjectedLockBeforeRestoreOnce_ = false;
     bool testInjectedLockDuringOpenOnce_ = false;
     bool testInjectedTrayOpenDuringRenderOnce_ = false;
@@ -1930,16 +1942,16 @@ bool App::isSessionCancelPendingOrDelivered(std::uint32_t sid, std::uint32_t clo
 }
 
 bool App::postWorkerCancelSession(std::uint32_t sid, Issue issue, RenderFailureStage stage) {
-    if (options_.testHooks && testFailCancelPostsRemaining_ > 0) {
-        --testFailCancelPostsRemaining_;
+    if (options_.testHooks && testFailHudCancelPostsRemaining_ > 0) {
+        --testFailHudCancelPostsRemaining_;
         return false;
     }
     return worker_.cancelSession(sid, issue, stage);
 }
 
 bool App::postWorkerCancel(Issue issue, std::uint32_t closeToken) {
-    if (options_.testHooks && testFailCancelPostsRemaining_ > 0) {
-        --testFailCancelPostsRemaining_;
+    if (options_.testHooks && testFailCloseCancelPostsRemaining_ > 0) {
+        --testFailCloseCancelPostsRemaining_;
         return false;
     }
     return worker_.cancel(issue, closeToken);
@@ -2354,12 +2366,19 @@ void App::show(WindowRevealMode revealMode, MonitorFollow follow, HMONITOR prefe
         ScopedRenderSuppress suppress(suppressingRender_);
 
         const bool initialWasVisible = IsWindowVisible(window_) != FALSE;
+        const bool initialWasIconic = IsIconic(window_) != FALSE;
+        const bool initialWasZoomed = IsZoomed(window_) != FALSE;
         const bool initialWasCloaked = initialWasVisible ? isHwndCloaked(window_) : false;
         const VirtualDesktopPresence initialPresence = initialWasVisible
             ? queryVirtualDesktopPresence(window_)
             : VirtualDesktopPresence::notTrackedByShell;
         const bool currentlyOnActiveDesktop = isMainWindowActiveOnDesktop(
-            initialWasVisible, IsIconic(window_) != FALSE, initialWasCloaked, initialPresence);
+            initialWasVisible, initialWasIconic, initialWasCloaked, initialPresence);
+        const bool preserveVisiblePlacement = initialWasVisible
+            && currentlyOnActiveDesktop
+            && (follow == MonitorFollow::none)
+            && !initialWasIconic
+            && !initialWasZoomed;
 
         bool retireBeforeShow = false;
         if (initialWasVisible) {
@@ -2438,7 +2457,7 @@ void App::show(WindowRevealMode revealMode, MonitorFollow follow, HMONITOR prefe
             }
         }
         HMONITOR targetMon = nullptr;
-        if (!wasVisible || shouldFollow) {
+        if ((!wasVisible && !preserveVisiblePlacement) || shouldFollow) {
             targetMon = preferredMonitor ? preferredMonitor : preferredActiveMonitor(!isInteractive);
         }
 
@@ -2484,7 +2503,13 @@ void App::show(WindowRevealMode revealMode, MonitorFollow follow, HMONITOR prefe
             break;
         }
 
-        if (!wasVisible) {
+        if (preserveVisiblePlacement) {
+            if (!wasVisible && isRendererReady()) {
+                renderer_.invalidateWindowBackdrop();
+            }
+            HMONITOR mon = MonitorFromWindow(window_, MONITOR_DEFAULTTONEAREST);
+            clampWindowToMonitor(mon, nullptr, false);
+        } else if (!wasVisible) {
             if (isRendererReady()) renderer_.invalidateWindowBackdrop();
             clampWindowToMonitor(targetMon, nullptr, true);
             if (wasIconic || wasZoomed) {
@@ -2533,16 +2558,13 @@ void App::show(WindowRevealMode revealMode, MonitorFollow follow, HMONITOR prefe
             break;
         }
         if (GetTickCount64() >= req.deadlineTick) {
-            step0Snap = captureHudPlacementSnapshot(window_, /*includeDesktopGuid=*/false);
-            if (!stillOwnsAndValid()) {
-                outcome = PreFinishOutcome::aborted;
-                break;
-            }
             outcome = PreFinishOutcome::failDeadline;
             break;
         }
 
         const RevealObservation step0Obs = sampleRevealObservation(req, &step0Snap);
+        req.hasLastObservation = true;
+        req.lastObservation = step0Snap;
         const RevealStepAction step0 = evaluateRevealStep(step0Obs, req.progress);
         if (!stillOwnsAndValid()) {
             outcome = PreFinishOutcome::aborted;
@@ -2589,7 +2611,7 @@ void App::show(WindowRevealMode revealMode, MonitorFollow follow, HMONITOR prefe
         }
         return;
     case PreFinishOutcome::failDeadline:
-        failExpiredReveal(req, &step0Snap);
+        failExpiredReveal(req, req.hasLastObservation ? &req.lastObservation : nullptr);
         return;
     case PreFinishOutcome::needsPending:
         break;
@@ -2675,6 +2697,8 @@ void App::executeRevealAction(std::uint64_t gen, std::uint64_t armId) {
         if (!stillOwnsValidBeforeDeadline(&obsSnap)) {
             return;
         }
+        pendingReveal_.hasLastObservation = true;
+        pendingReveal_.lastObservation = obsSnap;
         const RevealStepAction action = evaluateRevealStep(obs, pendingReveal_.progress);
         switch (action) {
         case RevealStepAction::failDeadline:
@@ -2712,6 +2736,8 @@ void App::executeRevealAction(std::uint64_t gen, std::uint64_t armId) {
                 HudPlacementSnapshot postObsSnap{};
                 const RevealObservation postObs = sampleRevealObservation(postReqCopy, &postObsSnap);
                 if (!stillOwnsValidBeforeDeadline(&postObsSnap)) return;
+                pendingReveal_.hasLastObservation = true;
+                pendingReveal_.lastObservation = postObsSnap;
                 const RevealStepAction postPromote = evaluateRevealStep(postObs, pendingReveal_.progress);
                 if (postPromote == RevealStepAction::failDeadline) {
                     failRevealDeadline(&postObsSnap);
@@ -2928,14 +2954,7 @@ void App::executeRevealAction(std::uint64_t gen, std::uint64_t armId) {
             pendingReveal_.probeStage = ProbeStage::inactive;
             pendingReveal_.probePassAttempts = 0;
             pendingReveal_.probedDesktopGuid = {};
-            pendingReveal_.progress.reprobedAfterMove = true;
-            pendingReveal_.progress.requireDestinationGuidProof = true;
-            pendingReveal_.progress.hasMoveTargetGuid = false;
-            pendingReveal_.progress.moveTargetGuid = {};
-            pendingReveal_.progress.moveSource = RevealMoveSource::none;
-            pendingReveal_.progress.probeFinished = false;
-            pendingReveal_.progress.probeSucceeded = false;
-            pendingReveal_.progress.probeMoveExhausted = false;
+            pendingReveal_.progress = resetRevealProgressForReprobe(pendingReveal_.progress, true);
             pendingReveal_.retireBeforeFinishRender = true;
             return;
         }
@@ -2982,6 +3001,8 @@ App::ResumeRevealOutcome App::resumePendingRevealFromFinish(const PendingReveal&
     resumed.probedDesktopGuid = {};
     resumed.finishRecoveryAttempts = req.finishRecoveryAttempts + 1;
     resumed.resumedAtElapsedMs = elapsedMs;
+    resumed.hasLastObservation = true;
+    resumed.lastObservation = snap;
     resumed.progress = prepareProgressForFinishResume(
         req.progress, snap.presence, missingOrChangedProvenance,
         snap.hasActualDesktopGuid, snap.actualDesktopGuid);
@@ -3005,8 +3026,11 @@ App::ResumeRevealOutcome App::resumePendingRevealFromFinish(const PendingReveal&
     const ULONGLONG baselineDeadline = (req.initialDeadlineTick > 0)
         ? req.initialDeadlineTick
         : req.deadlineTick;
-    lastResumedRevealDeadlineDeltaMs_ =
-        static_cast<std::int64_t>(resumed.deadlineTick) - static_cast<std::int64_t>(baselineDeadline);
+    const std::int64_t deadlineDelta =
+        static_cast<std::int64_t>(pendingReveal_.deadlineTick) - static_cast<std::int64_t>(baselineDeadline);
+    const std::int64_t startDelta =
+        static_cast<std::int64_t>(pendingReveal_.startTick) - static_cast<std::int64_t>(req.startTick);
+    lastResumedRevealDeadlineDeltaMs_ = (deadlineDelta != 0) ? deadlineDelta : startDelta;
     ++finishRevealRecoveryCount_;
     logHudPlacementDiagnostic(req.expectedSessionId, phase_, HudPlacementOutcome::retryReveal,
                               site, snap, elapsedMs, resumed.finishRecoveryAttempts, guidProof);
@@ -3080,6 +3104,9 @@ void App::finishReveal(const PendingReveal& req) {
         if (!isSameLiveHudSession(&liveSnap)) {
             return;
         }
+        if (abortIfExpired(&preSnap)) {
+            return;
+        }
         const bool preHudHealthy = preSnap.isHudActiveAndTopmost();
         const bool preDestOk = isRevealDestinationSatisfied(
             req.progress, preSnap.hasActualDesktopGuid, preSnap.actualDesktopGuid);
@@ -3108,9 +3135,6 @@ void App::finishReveal(const PendingReveal& req) {
                                       req.finishRecoveryAttempts, preGuidProof);
             postTerminalHudCancel(req.expectedSessionId, req.entryCloseSeq,
                                   RenderFailureStage::hudDesktopPlacement);
-            return;
-        }
-        if (abortIfExpired(&preSnap)) {
             return;
         }
 
@@ -3182,9 +3206,15 @@ void App::finishReveal(const PendingReveal& req) {
                                   RenderFailureStage::frameRender);
             return;
         }
+        if (abortIfExpired(&preSnap)) {
+            return;
+        }
 
         const HudPlacementSnapshot postSnap = sampleHudPlacementSnapshot(window_, true, false);
         if (!isSameLiveHudSession(&liveSnap)) {
+            return;
+        }
+        if (abortIfExpired(&postSnap)) {
             return;
         }
         const bool postHudHealthy = postSnap.isHudActiveAndTopmost();
@@ -3223,9 +3253,6 @@ void App::finishReveal(const PendingReveal& req) {
                                       req.finishRecoveryAttempts, postGuidProof);
             postTerminalHudCancel(req.expectedSessionId, req.entryCloseSeq,
                                   RenderFailureStage::hudDesktopPlacement);
-            return;
-        }
-        if (abortIfExpired(&postSnap)) {
             return;
         }
 
@@ -3325,25 +3352,23 @@ void App::finishReveal(const PendingReveal& req) {
             parkDeferredFinishReveal();
             return;
         }
-        if (renderRes == RenderFrameResult::rendered
-            && hasVisiblePresentedFrame()
-            && req.generation == activeRevealGeneration_
-            && !pendingReveal_.active
-            && stillValidToReveal(req)
-            && isUnexpired()) {
-            GUID postDesktop{};
-            const bool havePostDesktop = queryHwndVirtualDesktopId(window_, postDesktop);
+        if (renderRes == RenderFrameResult::rendered && hasVisiblePresentedFrame()) {
+            lastPresentedDesktopId_ = {};
+            hasLastPresentedDesktopId_ = false;
             if (req.generation == activeRevealGeneration_
                 && !pendingReveal_.active
                 && stillValidToReveal(req)
                 && isUnexpired()) {
-                if (hasConsistentDesktopProvenance(havePresentedDesktop, presentedDesktop,
-                                                   havePostDesktop, postDesktop)) {
+                GUID postDesktop{};
+                const bool havePostDesktop = queryHwndVirtualDesktopId(window_, postDesktop);
+                if (req.generation == activeRevealGeneration_
+                    && !pendingReveal_.active
+                    && stillValidToReveal(req)
+                    && isUnexpired()
+                    && hasConsistentDesktopProvenance(havePresentedDesktop, presentedDesktop,
+                                                      havePostDesktop, postDesktop)) {
                     lastPresentedDesktopId_ = postDesktop;
                     hasLastPresentedDesktopId_ = true;
-                } else {
-                    lastPresentedDesktopId_ = {};
-                    hasLastPresentedDesktopId_ = false;
                 }
             }
         }
@@ -3365,11 +3390,14 @@ void App::failExpiredReveal(const PendingReveal& req, const HudPlacementSnapshot
     if (destroying_ || req.generation != activeRevealGeneration_) {
         return;
     }
-    const HudPlacementSnapshot deadlineSnap = knownSnap
-        ? *knownSnap
-        : captureHudPlacementSnapshot(window_, /*includeDesktopGuid=*/false);
-    if (destroying_ || req.generation != activeRevealGeneration_) {
-        return;
+    HudPlacementSnapshot deadlineSnap{};
+    if (knownSnap != nullptr) {
+        deadlineSnap = *knownSnap;
+    } else if (req.hasLastObservation) {
+        deadlineSnap = req.lastObservation;
+    } else {
+        (void)captureWin32HudPlacementFields(window_, deadlineSnap);
+        deadlineSnap.vdmQuerySkipped = true;
     }
     if (pendingReveal_.active && pendingReveal_.generation == req.generation
         && (req.armId == 0 || pendingReveal_.armId == req.armId)) {
@@ -3647,6 +3675,8 @@ void App::hideToTray() {
         clearPendingCancelRetry();
     } else {
         pendingCancelRetry_.armCloseAll(Issue::cancelled, token);
+        ++closeCancelRetryArmedCount_;
+        lastArmedCloseCancelRetryToken_ = token;
         if (window_ && !destroying_) {
             SetTimer(window_, cancelRetryTimerId, kVirtualDesktopRevealPollIntervalMs, nullptr);
         }
@@ -5686,6 +5716,9 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
         case queryHudRevealArmCountAtFirstLock: return static_cast<LRESULT>(hudRevealArmCountAtFirstLock_);
         case queryLockedPlacementSampleCount: return static_cast<LRESULT>(lockedPlacementSampleCount_);
         case queryLastResumedRevealDeadlineDeltaMs: return static_cast<LRESULT>(lastResumedRevealDeadlineDeltaMs_);
+        case queryCloseCancelRetryArmedCount: return static_cast<LRESULT>(closeCancelRetryArmedCount_);
+        case queryCloseCancelRetryToken: return static_cast<LRESULT>(lastArmedCloseCancelRetryToken_);
+        case queryLastAckedCancelToken: return static_cast<LRESULT>(lastAckedCancelToken_);
         default: return 0;
         }
 
