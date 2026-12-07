@@ -58,6 +58,9 @@ enum TestStateQuery : WPARAM {
     queryPendingRevealActive = 26,
     queryPendingVeilSettleActive = 27,
     queryStashedVerifyActive = 28,
-    queryDeferredShowReplayCount = 29
+    queryDeferredShowReplayCount = 29,
+    queryFinishRevealRecoveryCount = 30,
+    queryHudRevealArmCount = 31,
+    queryHudRevealArmCountAtFirstLock = 32
 };
 }

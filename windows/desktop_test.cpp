@@ -16,8 +16,12 @@
 #include <cwchar>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <iostream>
+#include <iterator>
+#include <limits>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -206,13 +210,30 @@ constexpr wchar_t kDelayRevealTestArgs[] = L"--background --test-hooks --test-de
 constexpr wchar_t kInjectTrayOpenDuringRenderArgs[] =
     L"--background --test-hooks --test-delay-reveal-ms 150 --test-inject-tray-open-during-render";
 constexpr wchar_t kForceVeilSettleTimeoutArgs[] = L"--background --test-hooks --test-force-veil-settle-timeout";
+constexpr wchar_t kCloakPostRenderOnceArgs[] =
+    L"--background --test-hooks --test-cloak-post-render-once";
+constexpr wchar_t kCloakPostRenderDelayedResumeArgs[] =
+    L"--background --test-hooks --test-cloak-post-render-once --test-delay-resumed-reveal-ms 250";
+constexpr wchar_t kLoseHudOnFirstLockArgs[] =
+    L"--background --test-hooks --test-lose-hud-on-first-lock";
 constexpr wchar_t kDiagnosticsSubdirApp[] = L"KeyboardClean";
 constexpr wchar_t kDiagnosticsSubdirLogs[] = L"Logs";
 constexpr std::wstring_view kDiagnosticsFilePrefix = L"cleaning-";
 constexpr std::wstring_view kDiagnosticsFileExtension = L".jsonl";
 constexpr std::string_view kSessionEndedEventToken = "\"event\":\"session_ended\"";
+constexpr std::string_view kRenderFailedToken = "render_failed";
 constexpr std::string_view kRenderFailedReasonToken = "\"reason\":\"render_failed\"";
+constexpr std::string_view kCancelledReasonToken = "\"reason\":\"cancelled\"";
 constexpr std::string_view kVeilPlacementStageToken = "\"failure_stage\":\"veil_placement\"";
+constexpr std::string_view kHudDesktopPlacementStageToken = "\"failure_stage\":\"hud_desktop_placement\"";
+constexpr std::string_view kPhaseChangedEventToken = "\"event\":\"phase_changed\"";
+constexpr std::string_view kLockedPhaseToken = "\"phase\":\"locked\"";
+constexpr std::string_view kHudPlacementDiagnosticEventToken = "\"event\":\"hud_placement_diagnostic\"";
+constexpr std::string_view kOutcomeRetryRevealToken = "\"outcome\":\"retry_reveal\"";
+constexpr std::string_view kOutcomeRecoveredToken = "\"outcome\":\"recovered\"";
+constexpr std::string_view kOutcomeFailedToken = "\"outcome\":\"failed\"";
+constexpr std::string_view kSiteFinishPostRenderToken = "\"site\":\"finish_post_render\"";
+constexpr std::string_view kSiteApplySnapshotPreToken = "\"site\":\"apply_snapshot_pre\"";
 using RtlGetVersionFn = LONG(WINAPI*)(OSVERSIONINFOEXW*);
 
 bool isWin11Host() {
@@ -318,17 +339,45 @@ bool isToolWindowOnCurrentDesktopIndependent(IVirtualDesktopManager* vdm, HWND v
     return SUCCEEDED(hr) ? (onCurrent != FALSE) : (hr == TYPE_E_ELEMENTNOTFOUND);
 }
 
-bool childLogContainsSessionEndedRow(DWORD childPid,
-                                     std::string_view requiredSubstr1,
-                                     std::string_view requiredSubstr2) {
+ULONGLONG currentUtcFileTime() noexcept {
+    FILETIME utc{};
+    GetSystemTimePreciseAsFileTime(&utc);
+    ULARGE_INTEGER value{};
+    value.LowPart = utc.dwLowDateTime;
+    value.HighPart = utc.dwHighDateTime;
+    return value.QuadPart;
+}
+
+bool parseUnsigned64(std::wstring_view text, ULONGLONG& out) noexcept {
+    if (text.empty()) return false;
+    ULONGLONG value = 0;
+    constexpr ULONGLONG kDecimalRadix = 10;
+    for (const wchar_t ch : text) {
+        if (ch < L'0' || ch > L'9') return false;
+        const ULONGLONG digit = static_cast<ULONGLONG>(ch - L'0');
+        if (value > ((std::numeric_limits<ULONGLONG>::max)() - digit) / kDecimalRadix) {
+            return false;
+        }
+        value = value * kDecimalRadix + digit;
+    }
+    out = value;
+    return true;
+}
+
+std::optional<std::filesystem::path> findLatestSessionLogForPid(DWORD childPid,
+                                                                ULONGLONG minTimestampUtc = 0) {
     wchar_t* localAppData = nullptr;
     if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &localAppData)) || !localAppData) {
-        return false;
+        return std::nullopt;
     }
     std::unique_ptr<wchar_t, decltype(&CoTaskMemFree)> pathGuard(localAppData, CoTaskMemFree);
     const std::filesystem::path logDir =
         std::filesystem::path(pathGuard.get()) / kDiagnosticsSubdirApp / kDiagnosticsSubdirLogs;
     const std::wstring pidToken = std::to_wstring(childPid);
+
+    std::optional<std::filesystem::path> latestPath;
+    ULONGLONG latestTimestamp = 0;
+    ULONGLONG latestSequence = 0;
 
     std::error_code ec;
     for (std::filesystem::directory_iterator it(logDir, ec), end; !ec && it != end; it.increment(ec)) {
@@ -338,28 +387,99 @@ bool childLogContainsSessionEndedRow(DWORD childPid,
             continue;
         }
         const std::wstring stem = path.stem().native();
-        const std::wstring id = stem.substr(kDiagnosticsFilePrefix.size());
+        if (!stem.starts_with(kDiagnosticsFilePrefix)) {
+            continue;
+        }
+        const std::wstring_view id = std::wstring_view(stem).substr(kDiagnosticsFilePrefix.size());
         const std::size_t firstDash = id.find(L'-');
-        if (firstDash == std::wstring::npos) continue;
+        if (firstDash == std::wstring_view::npos) continue;
         const std::size_t secondDash = id.find(L'-', firstDash + 1);
-        if (secondDash == std::wstring::npos || id.find(L'-', secondDash + 1) != std::wstring::npos) {
+        if (secondDash == std::wstring_view::npos || id.find(L'-', secondDash + 1) != std::wstring_view::npos) {
             continue;
         }
         if (id.compare(firstDash + 1, secondDash - firstDash - 1, pidToken) != 0) {
             continue;
         }
-
-        std::ifstream input(path, std::ios::binary);
-        std::string line;
-        while (std::getline(input, line)) {
-            if (line.find(kSessionEndedEventToken) != std::string::npos
-                && line.find(requiredSubstr1) != std::string::npos
-                && line.find(requiredSubstr2) != std::string::npos) {
-                return true;
-            }
+        ULONGLONG timestamp = 0;
+        ULONGLONG sequence = 0;
+        if (!parseUnsigned64(id.substr(0, firstDash), timestamp)
+            || !parseUnsigned64(id.substr(secondDash + 1), sequence)) {
+            continue;
+        }
+        if (timestamp < minTimestampUtc) {
+            continue;
+        }
+        if (!latestPath.has_value()
+            || timestamp > latestTimestamp
+            || (timestamp == latestTimestamp && sequence > latestSequence)) {
+            latestPath = path;
+            latestTimestamp = timestamp;
+            latestSequence = sequence;
         }
     }
-    return false;
+    return latestPath;
+}
+
+std::size_t findLogLinePosition(std::string_view logText,
+                                std::initializer_list<std::string_view> requiredTokens,
+                                std::size_t searchFrom = 0) {
+    std::size_t lineStart = searchFrom;
+    while (lineStart < logText.size()) {
+        const std::size_t lineEnd = logText.find('\n', lineStart);
+        const std::string_view line = (lineEnd == std::string_view::npos)
+            ? logText.substr(lineStart)
+            : logText.substr(lineStart, lineEnd - lineStart);
+        bool allPresent = true;
+        for (const std::string_view token : requiredTokens) {
+            if (line.find(token) == std::string_view::npos) {
+                allPresent = false;
+                break;
+            }
+        }
+        if (allPresent) {
+            return lineStart;
+        }
+        if (lineEnd == std::string_view::npos) {
+            break;
+        }
+        lineStart = lineEnd + 1;
+    }
+    return std::string_view::npos;
+}
+
+bool readCompletedChildSessionLog(DWORD childPid,
+                                  std::string& outContent,
+                                  ULONGLONG minTimestampUtc = 0) {
+    const auto path = findLatestSessionLogForPid(childPid, minTimestampUtc);
+    if (!path.has_value()) {
+        return false;
+    }
+    std::ifstream input(*path, std::ios::binary);
+    if (!input) {
+        return false;
+    }
+    std::string content((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+    if (input.bad()) {
+        return false;
+    }
+    const std::size_t endLinePos = findLogLinePosition(content, {kSessionEndedEventToken});
+    if (endLinePos == std::string_view::npos || content.find('\n', endLinePos) == std::string::npos) {
+        return false;
+    }
+    outContent = std::move(content);
+    return true;
+}
+
+bool childLogContainsSessionEndedRow(DWORD childPid,
+                                     std::string_view requiredSubstr1,
+                                     std::string_view requiredSubstr2,
+                                     ULONGLONG minTimestampUtc = 0) {
+    std::string content;
+    if (!readCompletedChildSessionLog(childPid, content, minTimestampUtc)) {
+        return false;
+    }
+    return findLogLinePosition(content, {kSessionEndedEventToken, requiredSubstr1, requiredSubstr2})
+        != std::string_view::npos;
 }
 
 bool probeCurrentDesktopGuid(IVirtualDesktopManager* vdm, GUID& out) {
@@ -2337,9 +2457,19 @@ void testRevealAndVeilSettleLifecycle(const wchar_t* exe, HWND probe) {
     constexpr auto kUnlockHideTimeout = 3s;
     constexpr auto kLockEnterTimeout = 4s;
     constexpr auto kVeilTimeoutAbortWait = 5s;
+    constexpr auto kFirstLockFailLogTimeout = 5s;
     constexpr LONG kConfinedCursorExtentPx = 1;
 
     const RECT original = clip();
+    const auto verifyProbeInputRestored = [&](const char* clipErr, const char* fgErr, const char* inputErr) {
+        const RECT afterClip = clip();
+        require(EqualRect(&original, &afterClip) != FALSE, clipErr);
+        require(GetForegroundWindow() == probe, fgErr);
+        const int keysBefore = keys;
+        const int clicksBefore = clicks;
+        sendProbe(probe);
+        require(keys > keysBefore && clicks > clicksBefore, inputErr);
+    };
     IVirtualDesktopManager* vdm = nullptr;
     require(SUCCEEDED(CoCreateInstance(CLSID_VirtualDesktopManager, nullptr, CLSCTX_INPROC_SERVER,
                                        IID_PPV_ARGS(&vdm))) && vdm,
@@ -2355,6 +2485,7 @@ void testRevealAndVeilSettleLifecycle(const wchar_t* exe, HWND probe) {
     //    and immediately restore keyboard & mouse input.
     focus(probe);
     {
+        const ULONGLONG launchUtc = currentUtcFileTime();
         PrimaryProcess app(exe, kForceVeilSettleTimeoutArgs);
         DWORD childPid = 0;
         GetWindowThreadProcessId(app.window, &childPid);
@@ -2386,7 +2517,7 @@ void testRevealAndVeilSettleLifecycle(const wchar_t* exe, HWND probe) {
                 "Forced veil settle timeout left cursor bounds confined");
         require(until([&] {
             return childLogContainsSessionEndedRow(
-                childPid, kRenderFailedReasonToken, kVeilPlacementStageToken);
+                childPid, kRenderFailedReasonToken, kVeilPlacementStageToken, launchUtc);
         }, kDiagnosticsFlushTimeout),
                 "Forced veil settle timeout diagnostics log missing session_ended row with reason=render_failed and failure_stage=veil_placement");
 
@@ -2579,7 +2710,198 @@ void testRevealAndVeilSettleLifecycle(const wchar_t* exe, HWND probe) {
     require(until([] { return FindWindowW(clean::windowClass, nullptr) == nullptr; }, kUnlockHideTimeout),
             "In-render trayOpen test instance did not exit cleanly");
 
-    std::cout << "PASS: forced veil settle expiry & failure_stage log, hidden first reveal, delayed-reveal trayOpen and in-render deferred finishReveal stashed verifySeq preservation, and input restoration" << std::endl;
+    // 5a. Transient post-render cloak (--test-cloak-post-render-once):
+    //     must recover within the remaining reveal budget rather than aborting with render_failed,
+    //     enter visible topmost locked HUD with settled veil, emit ordered retry_reveal -> recovered
+    //     -> locked -> cancelled diagnostics rows, and restore input on WM_CLOSE.
+    focus(probe);
+    {
+        const ULONGLONG launchUtc = currentUtcFileTime();
+        PrimaryProcess app(exe, kCloakPostRenderOnceArgs);
+        const DWORD childPid = app.pid;
+        require(childPid != 0, "Could not obtain child PID for post-render cloak recovery test");
+        pause(kBackgroundSettlePause);
+        require(!IsWindowVisible(app.window) && GetForegroundWindow() == probe,
+                "Post-render cloak recovery background launch unexpectedly showed window or stole focus");
+        setTargets(app.window, clean::LockTargets::both());
+        focus(probe);
+
+        shortcut(true);
+        shortcut(false);
+        require(until([&] { return locked(app.window) && IsWindowVisible(app.window); }, kLockEnterTimeout),
+                "Transient post-render cloak did not recover to visible locked HUD within reveal budget");
+        require(queryState(app.window, clean::queryFinishRevealRecoveryCount) == 1,
+                "Transient post-render cloak did not record exactly one finish-reveal recovery");
+        require(isTopmost(app.window),
+                "Recovered locked HUD after transient post-render cloak was not WS_EX_TOPMOST");
+        require(GetForegroundWindow() == probe,
+                "Recovered locked HUD after transient post-render cloak stole foreground focus from probe");
+        require(isHwndOnCurrentDesktopIndependent(vdm, app.window) && !isHwndCloakedIndependent(app.window),
+                "Recovered locked HUD after transient post-render cloak was cloaked or off-desktop");
+        waitForVeilSettled(
+            vdm, app.window,
+            "Fullscreen veil after transient post-render cloak recovery did not settle visibly, topmost, directly below HUD, and uncloaked");
+        require(queryState(app.window, clean::queryPendingRevealActive) == 0
+                && queryState(app.window, clean::queryStashedVerifyActive) == 0,
+                "Pending reveal or stashed verifySeq remained active after post-render cloak recovery");
+        require(queryState(app.window, clean::queryHasPresentedFrame) == 1,
+                "Recovered locked HUD after transient post-render cloak did not present a frame");
+
+        PostMessageW(app.window, WM_CLOSE, 0, 0);
+        require(until([&] {
+            return ready(app.window)
+                && !IsWindowVisible(app.window)
+                && queryState(app.window, clean::queryVeilVisible) == 0
+                && queryState(app.window, clean::queryPendingCancelToken) == 0;
+        }, kUnlockHideTimeout), "WM_CLOSE after post-render cloak recovery lock did not unlock and auto-hide to tray");
+        verifyProbeInputRestored(
+            "Post-render cloak recovery unlock did not restore cursor bounds",
+            "Post-render cloak recovery unlock changed foreground away from probe",
+            "Post-render cloak recovery unlock did not restore keyboard and mouse input on probe");
+
+        std::string logText;
+        require(until([&] {
+            return readCompletedChildSessionLog(childPid, logText, launchUtc);
+        }, kDiagnosticsFlushTimeout),
+                "Post-render cloak recovery diagnostics log did not flush session_ended row");
+        const std::size_t posRetry = findLogLinePosition(
+            logText, {kHudPlacementDiagnosticEventToken, kOutcomeRetryRevealToken, kSiteFinishPostRenderToken});
+        const std::size_t posRecovered = findLogLinePosition(
+            logText, {kHudPlacementDiagnosticEventToken, kOutcomeRecoveredToken});
+        const std::size_t posLocked = findLogLinePosition(
+            logText, {kPhaseChangedEventToken, kLockedPhaseToken});
+        const std::size_t posEnded = findLogLinePosition(
+            logText, {kSessionEndedEventToken, kCancelledReasonToken});
+        require(posRetry != std::string_view::npos,
+                "Post-render cloak recovery log missing hud_placement_diagnostic retry_reveal at finish_post_render");
+        require(posRecovered != std::string_view::npos && posRecovered > posRetry,
+                "Post-render cloak recovery log missing recovered diagnostic after retry_reveal");
+        require(posLocked != std::string_view::npos && posLocked > posRecovered,
+                "Post-render cloak recovery log missing locked phase_changed row after recovered diagnostic");
+        require(posEnded != std::string_view::npos && posEnded > posLocked,
+                "Post-render cloak recovery log missing cancelled session_ended row after locked phase");
+        require(logText.find(kRenderFailedToken) == std::string::npos,
+                "Post-render cloak recovery log unexpectedly contained render_failed");
+    }
+    require(until([] { return FindWindowW(clean::windowClass, nullptr) == nullptr; }, kUnlockHideTimeout),
+            "Post-render cloak recovery test instance did not exit cleanly");
+
+    // 5b. Controlled WM_CLOSE during resumed finish-reveal recovery
+    //     (--test-cloak-post-render-once --test-delay-resumed-reveal-ms 250):
+    //     must cancel cleanly before entering locked, stay hidden in ready, keep input unlocked,
+    //     and log retry_reveal + cancelled without ever crossing into locked or phase_changed.
+    focus(probe);
+    {
+        const ULONGLONG launchUtc = currentUtcFileTime();
+        PrimaryProcess app(exe, kCloakPostRenderDelayedResumeArgs);
+        const DWORD childPid = app.pid;
+        require(childPid != 0, "Could not obtain child PID for delayed resumed-reveal WM_CLOSE test");
+        pause(kBackgroundSettlePause);
+        require(!IsWindowVisible(app.window) && GetForegroundWindow() == probe,
+                "Delayed resumed-reveal background launch unexpectedly showed window or stole focus");
+        setTargets(app.window, clean::LockTargets::both());
+        focus(probe);
+
+        shortcut(true);
+        shortcut(false);
+        require(until([&] {
+            return queryState(app.window, clean::queryFinishRevealRecoveryCount) == 1
+                && queryState(app.window, clean::queryPendingRevealActive) == 1;
+        }, kPreparingAppearTimeout),
+                "Delayed resumed-reveal run did not observe active PendingReveal after finish-reveal recovery");
+
+        PostMessageW(app.window, WM_CLOSE, 0, 0);
+        require(until([&] {
+            return ready(app.window)
+                && !IsWindowVisible(app.window)
+                && queryState(app.window, clean::queryPendingRevealActive) == 0
+                && queryState(app.window, clean::queryVeilVisible) == 0
+                && queryState(app.window, clean::queryPendingCancelToken) == 0;
+        }, kUnlockHideTimeout),
+                "WM_CLOSE during resumed finish-reveal did not cancel cleanly to hidden ready state");
+        verifyProbeInputRestored(
+            "WM_CLOSE during resumed finish-reveal left cursor bounds confined",
+            "WM_CLOSE during resumed finish-reveal changed foreground away from probe",
+            "WM_CLOSE during resumed finish-reveal did not keep keyboard and mouse unlocked on probe");
+        require(ready(app.window)
+                && !IsWindowVisible(app.window)
+                && queryState(app.window, clean::queryPendingRevealActive) == 0,
+                "Cancelled resumed finish-reveal unexpectedly resurfaced after delay window");
+
+        std::string logText;
+        require(until([&] {
+            return readCompletedChildSessionLog(childPid, logText, launchUtc);
+        }, kDiagnosticsFlushTimeout),
+                "Delayed resumed-reveal WM_CLOSE diagnostics log did not flush session_ended row");
+        const std::size_t posRetry = findLogLinePosition(
+            logText, {kHudPlacementDiagnosticEventToken, kOutcomeRetryRevealToken, kSiteFinishPostRenderToken});
+        const std::size_t posEnded = findLogLinePosition(
+            logText, {kSessionEndedEventToken, kCancelledReasonToken});
+        require(posRetry != std::string_view::npos,
+                "Delayed resumed-reveal WM_CLOSE log missing retry_reveal diagnostic at finish_post_render");
+        require(posEnded != std::string_view::npos && posEnded > posRetry,
+                "Delayed resumed-reveal WM_CLOSE log missing cancelled session_ended row after retry_reveal");
+        require(logText.find(kLockedPhaseToken) == std::string::npos,
+                "Delayed resumed-reveal WM_CLOSE log unexpectedly recorded locked phase");
+        require(logText.find(kPhaseChangedEventToken) == std::string::npos,
+                "Delayed resumed-reveal WM_CLOSE log unexpectedly recorded phase_changed");
+    }
+    require(until([] { return FindWindowW(clean::windowClass, nullptr) == nullptr; }, kUnlockHideTimeout),
+            "Delayed resumed-reveal WM_CLOSE test instance did not exit cleanly");
+
+    // 5c. HUD placement loss on the very first locked snapshot (--test-lose-hud-on-first-lock):
+    //     must fail fast with render_failed + failure_stage=hud_desktop_placement without arming
+    //     any new HUD reveal at or after entering locked, log failed at apply_snapshot_pre with
+    //     no retry_reveal, and immediately restore cursor bounds & keyboard/mouse input.
+    focus(probe);
+    {
+        const ULONGLONG launchUtc = currentUtcFileTime();
+        PrimaryProcess app(exe, kLoseHudOnFirstLockArgs);
+        const DWORD childPid = app.pid;
+        require(childPid != 0, "Could not obtain child PID for first-lock HUD placement loss test");
+        pause(kBackgroundSettlePause);
+        require(!IsWindowVisible(app.window) && GetForegroundWindow() == probe,
+                "First-lock HUD loss background launch unexpectedly showed window or stole focus");
+        setTargets(app.window, clean::LockTargets::both());
+        focus(probe);
+
+        shortcut(true);
+        shortcut(false);
+        std::string logText;
+        require(until([&] {
+            return readCompletedChildSessionLog(childPid, logText, launchUtc)
+                && findLogLinePosition(
+                       logText,
+                       {kSessionEndedEventToken, kRenderFailedReasonToken, kHudDesktopPlacementStageToken})
+                       != std::string_view::npos;
+        }, kFirstLockFailLogTimeout),
+                "First-lock HUD loss diagnostics log missing session_ended row with reason=render_failed and failure_stage=hud_desktop_placement");
+        require(until([&] {
+            return ready(app.window)
+                && queryState(app.window, clean::queryVeilVisible) == 0
+                && queryState(app.window, clean::queryPendingRevealActive) == 0;
+        }, kUnlockHideTimeout),
+                "First-lock HUD placement loss did not abort to ready with veil hidden and no pending reveal");
+        require(queryState(app.window, clean::queryFinishRevealRecoveryCount) == 0,
+                "First-lock HUD placement loss unexpectedly incremented finish-reveal recovery count");
+        require(queryState(app.window, clean::queryHudRevealArmCount)
+                == queryState(app.window, clean::queryHudRevealArmCountAtFirstLock),
+                "First-lock HUD placement loss unexpectedly armed a HUD reveal at or after entering locked");
+        const std::size_t posFailed = findLogLinePosition(
+            logText, {kHudPlacementDiagnosticEventToken, kOutcomeFailedToken, kSiteApplySnapshotPreToken});
+        require(posFailed != std::string_view::npos,
+                "First-lock HUD placement loss log missing failed diagnostic at apply_snapshot_pre");
+        require(logText.find(kOutcomeRetryRevealToken) == std::string::npos,
+                "First-lock HUD placement loss log unexpectedly recorded retry_reveal");
+        verifyProbeInputRestored(
+            "First-lock HUD placement loss left cursor bounds confined",
+            "First-lock HUD placement loss error notice unexpectedly stole foreground focus from probe",
+            "First-lock HUD placement loss did not immediately restore keyboard and mouse input on probe");
+    }
+    require(until([] { return FindWindowW(clean::windowClass, nullptr) == nullptr; }, kUnlockHideTimeout),
+            "First-lock HUD placement loss test instance did not exit cleanly");
+
+    std::cout << "PASS: forced veil settle expiry & failure_stage log, hidden first reveal, delayed-reveal trayOpen and in-render deferred finishReveal stashed verifySeq preservation, post-render cloak recovery (5a), WM_CLOSE during resumed reveal (5b), first-lock HUD loss fail-fast (5c), and input restoration" << std::endl;
 }
 
 void testMainFlows(const wchar_t* exe, HWND probe, bool recoveryOnly) {
