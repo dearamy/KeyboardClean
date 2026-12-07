@@ -59,9 +59,11 @@ constexpr ULONGLONG kIdlePostExpiryQuietMs = 150;
 constexpr ULONGLONG kIdleLoopSafetyTimeoutMs = 1500;
 constexpr int kMaxDwmOptOutRetryFailures = 3;
 constexpr int kDwmOptOutPostCapFrames = 3;
+constexpr int kPersistentMapFaultFrames = 3;
 constexpr int kBrushBindFailuresForBlurOnlyStepDown = 2;
 constexpr int kTotalBrushBindRetryBudget = 6;
 constexpr DWORD kAppLaunchTimeoutMs = 4000;
+constexpr UINT kAppQueryTimeoutMs = 500;
 constexpr DWORD kAppStatePollMs = 15;
 constexpr DWORD kAppIdleSettleMs = 60;
 constexpr DWORD kAppIdleSpinCheckMs = 200;
@@ -122,10 +124,16 @@ constexpr DWORD kCalibCapturePollMs = 40;
 constexpr UINT kCalibBackdropReadyMsg = WM_APP + 77;
 constexpr std::string_view kCalibFlagArg = "--calibrate-blur";
 constexpr double kCalibMaxLivePlateauDeltaRgb = 2.0;
+constexpr double kCalibOwnGaussianSpreadDip = 26.15;
+constexpr double kCalibWinRtLightUpperMarginPx = 8.0;
+constexpr double kCalibWinRtDarkGammaStretch = 1.22;
+constexpr double kCalibWinRtDarkUpperMarginPx = 8.0;
 constexpr double kCalibCaptureMinSpreadDip = 22.0;
 constexpr double kCalibCaptureMaxSpreadDip = 36.0;
 constexpr double kCalibMaxCaptureDpiDeltaDip = 1.5;
 constexpr int kCalibReportDecimalPrecision = 2;
+constexpr std::uint32_t kCalibHexDarkGray = 0x404040u;
+constexpr std::uint32_t kCalibHexPureBlue = 0x0000FFu;
 constexpr double kRec709LumaRDouble = 0.2126;
 constexpr double kRec709LumaGDouble = 0.7152;
 constexpr double kRec709LumaBDouble = 0.0722;
@@ -1745,6 +1753,79 @@ void testWinRtFrostedHostBackdropLifecycle() {
             expect(!renderer.consumeNeedsBackdropFollowupRepaint(),
                    "Test 4B: Tier-1 prePresent upgrade must not leave pending follow-up repaint");
 
+            // 4B-2 (R3 Blocker 1): Pending degraded blurOnly candidate must be discarded on same-theme/same-DPI
+            // invalidateWindowBackdrop() so Tier-1 luminosity guard restores immediately without binding blurOnly first.
+            {
+                renderer.setHostBackdropEffectDegradeModeForTest(HostBackdropEffectDegradeMode::rawHostBackdrop);
+                renderUntilHostBackdropSettled(
+                    renderer, darkVm, layout,
+                    "Test 4B-2: precondition downgrade to rawHostBackdrop failed");
+                expect(!renderer.isUsingLuminosityGuardedHostBackdrop(),
+                       "Test 4B-2: precondition requires unguarded rawHostBackdrop brush");
+                expect(renderer.appliedHostBackdropActualMode() == HostBackdropEffectDegradeMode::rawHostBackdrop,
+                       "Test 4B-2: precondition must record actualMode == rawHostBackdrop");
+
+                renderer.setHostBackdropEffectDegradeModeForTest(HostBackdropEffectDegradeMode::none);
+                renderer.setSimulateHostBackdropPutBrushFailureCountForTest(kBrushBindFailuresForBlurOnlyStepDown);
+                renderer.setHostBackdropPendingPollsForTest(kPendingSuccessPolls);
+
+                renderUntilHostBackdropSettled(
+                    renderer, darkVm, layout,
+                    "Test 4B-2: attempt 1 Tier-1 put_Brush failure render failed");
+                expect(renderer.lastHostBackdropBindFailed(),
+                       "Test 4B-2: attempt 1 must report lastHostBackdropBindFailed");
+                expect(renderer.consumeNeedsBackdropFollowupRepaint(),
+                       "Test 4B-2: attempt 1 must schedule bounded retry 2");
+
+                renderUntilHostBackdropSettled(
+                    renderer, darkVm, layout,
+                    "Test 4B-2: attempt 2 Tier-1 put_Brush failure render failed");
+                expect(renderer.lastHostBackdropBindFailed(),
+                       "Test 4B-2: attempt 2 must report lastHostBackdropBindFailed");
+                expect(renderer.consumeNeedsBackdropFollowupRepaint(),
+                       "Test 4B-2: attempt 2 must schedule step-down attempt 3 (blurOnly)");
+
+                // Attempt 3 steps down to blurOnly and enters Pending (2 polls remaining).
+                expect(renderer.render(darkVm, layout),
+                       "Test 4B-2: attempt 3 entering Pending blurOnly state failed");
+                expect(renderer.hasPendingHostBackdropEffect(),
+                       "Test 4B-2: attempt 3 degraded blurOnly candidate must enter Pending");
+                expect(!renderer.isUsingLuminosityGuardedHostBackdrop(),
+                       "Test 4B-2: committed brush must remain unguarded while blurOnly is Pending");
+                expect(!renderer.lastRenderedFrameLuminosityGuarded(),
+                       "Test 4B-2: frame while blurOnly is Pending must remain fail-closed");
+                expect(renderer.appliedHostBackdropActualMode() == HostBackdropEffectDegradeMode::rawHostBackdrop,
+                       "Test 4B-2: committed actualMode must stay rawHostBackdrop while blurOnly is Pending");
+
+                const std::uint32_t bindsWhileBlurOnlyPending = renderer.hostBackdropBindCount();
+
+                // Same-theme / same-DPI invalidation (mimicking WM_THEMECHANGED) must discard the pending blurOnly candidate.
+                renderer.invalidateWindowBackdrop();
+                expect(!renderer.hasPendingHostBackdropEffect(),
+                       "Test 4B-2: invalidateWindowBackdrop must immediately discard pending degraded blurOnly candidate");
+                renderer.setHostBackdropPendingPollsForTest(kNoPendingPolls);
+
+                renderUntilHostBackdropSettled(
+                    renderer, darkVm, layout,
+                    "Test 4B-2: Tier-1 recovery after discarding pending blurOnly failed");
+                expect(!renderer.hasPendingHostBackdropEffect(),
+                       "Test 4B-2: settled Tier-1 recovery must not leave pending effect");
+                expect(renderer.appliedHostBackdropDark() && renderer.appliedHostBackdropDpi() == kWindowDpi,
+                       "Test 4B-2: Tier-1 recovery must keep Dark 96 DPI");
+                expect(renderer.appliedHostBackdropActualMode() == HostBackdropEffectDegradeMode::none,
+                       "Test 4B-2: invalidateWindowBackdrop must restore Tier-1 none mode directly without binding blurOnly");
+                expect(renderer.isUsingFrostedHostBackdropEffect(),
+                       "Test 4B-2: frosted host backdrop must be active after Tier-1 recovery");
+                expect(renderer.isUsingLuminosityGuardedHostBackdrop(),
+                       "Test 4B-2: luminosity-guarded host backdrop must be active immediately on first invalidation");
+                expect(renderer.lastRenderedFrameLuminosityGuarded(),
+                       "Test 4B-2: recovered Tier-1 frame must be luminosity-guarded");
+                expect(renderer.hostBackdropBindCount() == bindsWhileBlurOnlyPending + 1,
+                       "Test 4B-2: must perform exactly 1 Tier-1 bind directly (never binding blurOnly first)");
+                expect(!renderer.consumeNeedsBackdropFollowupRepaint(),
+                       "Test 4B-2: recovered Tier-1 prePresent upgrade must not request follow-up repaint");
+            }
+
             // 4C: Exhaust all 6 bounded retries across all 3 tiers -> zero spin & preserved Dark Tier-1 metadata.
             const std::uint32_t bindsBeforeExhaust = renderer.hostBackdropBindCount();
             renderer.setSimulateHostBackdropPutBrushFailureForTest(true);
@@ -1899,37 +1980,105 @@ void testWinRtFrostedHostBackdropLifecycle() {
             expect(renderer.lastRenderedFrameLuminosityGuarded(),
                    "Test 6: restored transparent dark frame must be luminosity-guarded");
 
-            // Test 6C — Captured-Backdrop HLSL Map Failure (must fail closed on D2D fallback, never 0.26 wash)
-            expect(renderer.setSolidExternalBackdropForTest(
-                       kWhiteChannelByte, kWhiteChannelByte, kWhiteChannelByte),
-                   "Test 6C: attaching solid white external backdrop texture failed");
-            expect(renderer.render(darkVm, layout),
-                   "Test 6C: captured-backdrop dark render failed");
-            expect(renderer.lastRenderedFrameLuminosityGuarded(),
-                   "Test 6C: confirmed captured-backdrop HLSL pass must report luminosity-guarded");
+            // Test 6C — Captured-Backdrop HLSL Map Failure:
+            // (1) Fail-closed safety when WinRT is unguarded (rawHostBackdrop) — never leaks 0.26 wash;
+            // (2) Guarded WinRT recovery & zero persistent-fault sync churn when Tier-1 guard is available.
+            {
+                // Part 1 (R1 Blocker 2): unguarded WinRT + solid white external backdrop + Map failure -> fail-closed.
+                renderer.setHostBackdropEffectDegradeModeForTest(HostBackdropEffectDegradeMode::rawHostBackdrop);
+                renderUntilHostBackdropSettled(
+                    renderer, darkVm, layout,
+                    "Test 6C (fail-closed): switching to rawHostBackdrop before Capture test failed");
+                expect(!renderer.isUsingLuminosityGuardedHostBackdrop(),
+                       "Test 6C (fail-closed): precondition requires unguarded rawHostBackdrop brush");
 
-            renderer.setSimulateLiquidCbMapFailureForTest(true);
-            expect(renderer.render(darkVm, layout),
-                   "Test 6C: dark render with simulated HLSL Map failure must succeed via D2D fallback");
-            expect(!renderer.lastRenderedFrameLuminosityGuarded(),
-                   "Test 6C: failed captured-backdrop HLSL pass must NOT use guarded 0.26 wash");
+                expect(renderer.setSolidExternalBackdropForTest(
+                           kWhiteChannelByte, kWhiteChannelByte, kWhiteChannelByte),
+                       "Test 6C: attaching solid white external backdrop texture failed");
+                expect(renderer.render(darkVm, layout),
+                       "Test 6C (fail-closed): captured-backdrop dark render failed");
+                expect(renderer.lastRenderedFrameLuminosityGuarded(),
+                       "Test 6C (fail-closed): confirmed captured-backdrop HLSL pass must report luminosity-guarded");
 
-            renderer.setSimulateLiquidCbMapFailureForTest(false);
-            expect(renderer.render(darkVm, layout),
-                   "Test 6C: captured-backdrop dark recovery render failed after clearing Map fault");
-            expect(renderer.lastRenderedFrameLuminosityGuarded(),
-                   "Test 6C: recovered captured-backdrop HLSL pass must restore luminosity-guarded state");
+                renderer.setSimulateLiquidCbMapFailureForTest(true);
+                expect(renderer.render(darkVm, layout),
+                       "Test 6C (fail-closed): dark render with simulated HLSL Map failure must succeed via D2D fallback");
+                expect(!renderer.lastRenderedFrameLuminosityGuarded(),
+                       "Test 6C (fail-closed): failed captured-backdrop HLSL pass over unguarded WinRT must NOT use guarded 0.26 wash");
+                expect(!renderer.isUsingLuminosityGuardedHostBackdrop(),
+                       "Test 6C (fail-closed): rawHostBackdrop must remain unguarded during Map failure");
 
-            renderer.clearExternalBackdropTexture();
-            renderUntilHostBackdropSettled(
-                renderer, darkVm, layout,
-                "Test 6C: restoring WinRT host backdrop dark render after clearing external backdrop failed");
-            expect(renderer.appliedHostBackdropDwmEnabled(),
-                   "Test 6C: appliedHostBackdropDwmEnabled must remain true after clearing external backdrop");
-            expect(renderer.isUsingFrostedHostBackdropEffect(),
-                   "Test 6C: frosted host backdrop effect must remain active after clearing external backdrop");
-            expect(renderer.lastRenderedFrameLuminosityGuarded(),
-                   "Test 6C: WinRT host backdrop frame must be luminosity-guarded after clearing external backdrop");
+                renderer.setSimulateLiquidCbMapFailureForTest(false);
+                expect(renderer.render(darkVm, layout),
+                       "Test 6C (fail-closed): captured-backdrop dark recovery render failed after clearing Map fault");
+                expect(renderer.lastRenderedFrameLuminosityGuarded(),
+                       "Test 6C (fail-closed): recovered captured-backdrop HLSL pass must restore luminosity-guarded state");
+
+                // Part 2 (R3 Blocker 2): Tier-1 none mode + Capture active (WinRT hidden) + persistent Map failure ->
+                // cleanly binds & reuses WinRT luminosity guard with ZERO extra DwmFlush() / commitPostPresent churn.
+                renderer.setHostBackdropEffectDegradeModeForTest(HostBackdropEffectDegradeMode::none);
+                renderer.setSimulateLiquidCbMapFailureForTest(true);
+
+                renderUntilHostBackdropSettled(
+                    renderer, darkVm, layout,
+                    "Test 6C (guarded recovery): initial Map failure fallback to Tier-1 WinRT guard failed");
+                if (!renderer.lastRenderedFrameLuminosityGuarded()) {
+                    expect(renderer.consumeNeedsBackdropFollowupRepaint(),
+                           "Test 6C (guarded recovery): fail-closed WinRT fallback frame must schedule one follow-up repaint");
+                    expect(renderer.render(darkVm, layout),
+                           "Test 6C (guarded recovery): follow-up repaint after WinRT guard commit failed");
+                }
+                expect(renderer.isUsingFrostedHostBackdropEffect(),
+                       "Test 6C (guarded recovery): frosted host backdrop must be active after Map failure fallback");
+                expect(renderer.isUsingLuminosityGuardedHostBackdrop(),
+                       "Test 6C (guarded recovery): Tier-1 luminosity guard must be committed after Map failure fallback");
+                expect(renderer.lastRenderedFrameLuminosityGuarded(),
+                       "Test 6C (guarded recovery): frame must render luminosity-guarded 0.26 wash over committed WinRT guard");
+                expect(!renderer.consumeNeedsBackdropFollowupRepaint(),
+                       "Test 6C (guarded recovery): settled WinRT guard fallback must clear follow-up repaint flag");
+
+                const std::uint32_t flushesAfterFault1 = renderer.hostBackdropTransitionFlushCount();
+                const std::uint32_t bindsAfterFault1 = renderer.hostBackdropBindCount();
+
+                for (int frameIdx = 0; frameIdx < kPersistentMapFaultFrames; ++frameIdx) {
+                    expect(renderer.render(darkVm, layout),
+                           "Test 6C (persistent fault): consecutive Map-failure render failed");
+                    expect(renderer.hostBackdropTransitionFlushCount() == flushesAfterFault1,
+                           "Test 6C (persistent fault): persistent Map failures must execute ZERO extra DwmFlush() calls");
+                    expect(renderer.hostBackdropBindCount() == bindsAfterFault1,
+                           "Test 6C (persistent fault): persistent Map failures must perform ZERO redundant brush rebinds");
+                    expect(renderer.lastRenderedFrameLuminosityGuarded(),
+                           "Test 6C (persistent fault): every persistent Map-failure frame must reuse committed WinRT guard");
+                    expect(!renderer.consumeNeedsBackdropFollowupRepaint(),
+                           "Test 6C (persistent fault): persistent Map-failure frames must not request follow-up repaints");
+                    const auto& persistentOps = renderer.lastRenderOpsForTest();
+                    expect(!findOpIndex(persistentOps, HostBackdropOp::dwmFlush).has_value(),
+                           "Test 6C (persistent fault): lastRenderOps must not record HostBackdropOp::dwmFlush");
+                    expect(!findOpIndex(persistentOps, HostBackdropOp::commitPostPresent).has_value(),
+                           "Test 6C (persistent fault): lastRenderOps must not record HostBackdropOp::commitPostPresent");
+                    expect(!findOpIndex(persistentOps, HostBackdropOp::commitPrePresent).has_value(),
+                           "Test 6C (persistent fault): lastRenderOps must not record HostBackdropOp::commitPrePresent");
+                }
+
+                renderer.setSimulateLiquidCbMapFailureForTest(false);
+                expect(renderer.render(darkVm, layout),
+                       "Test 6C: captured-backdrop dark recovery render failed after clearing persistent Map fault");
+                expect(renderer.lastRenderedFrameLuminosityGuarded(),
+                       "Test 6C: recovered captured-backdrop HLSL pass must restore luminosity-guarded state");
+
+                renderer.clearExternalBackdropTexture();
+                renderUntilHostBackdropSettled(
+                    renderer, darkVm, layout,
+                    "Test 6C: restoring WinRT host backdrop dark render after clearing external backdrop failed");
+                expect(renderer.appliedHostBackdropDwmEnabled(),
+                       "Test 6C: appliedHostBackdropDwmEnabled must remain true after clearing external backdrop");
+                expect(renderer.isUsingFrostedHostBackdropEffect(),
+                       "Test 6C: frosted host backdrop effect must remain active after clearing external backdrop");
+                expect(renderer.isUsingLuminosityGuardedHostBackdrop(),
+                       "Test 6C: luminosity-guarded host backdrop must remain active after clearing external backdrop");
+                expect(renderer.lastRenderedFrameLuminosityGuarded(),
+                       "Test 6C: WinRT host backdrop frame must be luminosity-guarded after clearing external backdrop");
+            }
 
             // Test 6D — DWM Opt-Out Failure & Bounded Retry (3 total failures then zero-flush cap on frames 4..6)
             const std::uint32_t flushesBeforeOptOutFault = renderer.hostBackdropTransitionFlushCount();
@@ -2218,7 +2367,12 @@ private:
 };
 
 [[nodiscard]] LRESULT queryChildState(HWND hwnd, TestStateQuery query) noexcept {
-    return SendMessageW(hwnd, clean::queryTestStateMessage, static_cast<WPARAM>(query), 0);
+    DWORD_PTR result = 0;
+    if (SendMessageTimeoutW(hwnd, clean::queryTestStateMessage, static_cast<WPARAM>(query), 0,
+                            SMTO_ABORTIFHUNG | SMTO_BLOCK, kAppQueryTimeoutMs, &result) == 0) {
+        return static_cast<LRESULT>(-1);
+    }
+    return static_cast<LRESULT>(result);
 }
 
 void testAppMessageLoopPutBrushRecovery() {
@@ -2341,11 +2495,16 @@ void testAppMessageLoopPutBrushRecovery() {
         const LRESULT framesBefore = queryChildState(appHwnd, queryGpuFrameCount);
         Sleep(kAppIdleSpinCheckMs);
         const LRESULT framesAfter = queryChildState(appHwnd, queryGpuFrameCount);
-        expect(framesAfter == framesBefore,
+        expect(framesBefore >= 0 && framesAfter == framesBefore,
                "App message-loop test (sub-case 2): settled blurOnly App spun extra GPU frames while idle");
 
         const LRESULT bindsBeforeTheme = queryChildState(appHwnd, queryHostBackdropBindCount);
-        (void)SendMessageW(appHwnd, WM_THEMECHANGED, 0, 0);
+        expect(bindsBeforeTheme >= 1,
+               "App message-loop test (sub-case 2): queryHostBackdropBindCount failed before WM_THEMECHANGED");
+        DWORD_PTR themeChangeRes = 0;
+        expect(SendMessageTimeoutW(appHwnd, WM_THEMECHANGED, 0, 0,
+                                   SMTO_ABORTIFHUNG | SMTO_BLOCK, kAppQueryTimeoutMs, &themeChangeRes) != 0,
+               "App message-loop test (sub-case 2): SendMessageTimeoutW(WM_THEMECHANGED) timed out");
 
         waitForCondition(
             child,
@@ -2882,6 +3041,11 @@ void testProductionWinRtEffectGraphParityWithWarp() {
     std::cout << "Production WinRT OpticsFxNode graph vs WARP HLSL parity and GaussianBlur test passed.\n";
 }
 
+struct CalibBgPaintState {
+    bool solidFill = false;
+    COLORREF solidColor = RGB(kBlackChannelByte, kBlackChannelByte, kBlackChannelByte);
+};
+
 LRESULT CALLBACK calibSplitBgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     if (msg == WM_ERASEBKGND) {
         return 1;
@@ -2892,18 +3056,28 @@ LRESULT CALLBACK calibSplitBgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
         if (dc != nullptr) {
             RECT rc{};
             GetClientRect(hwnd, &rc);
-            const int midX = rc.right / 2;
-            const RECT leftRc{0, 0, midX, rc.bottom};
-            const RECT rightRc{midX, 0, rc.right, rc.bottom};
-            HBRUSH blackBrush = CreateSolidBrush(RGB(kBlackChannelByte, kBlackChannelByte, kBlackChannelByte));
-            HBRUSH whiteBrush = CreateSolidBrush(RGB(kWhiteChannelByte, kWhiteChannelByte, kWhiteChannelByte));
-            if (blackBrush) {
-                FillRect(dc, &leftRc, blackBrush);
-                DeleteObject(blackBrush);
-            }
-            if (whiteBrush) {
-                FillRect(dc, &rightRc, whiteBrush);
-                DeleteObject(whiteBrush);
+            const auto* bgState = reinterpret_cast<const CalibBgPaintState*>(
+                GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+            if (bgState != nullptr && bgState->solidFill) {
+                HBRUSH solidBrush = CreateSolidBrush(bgState->solidColor);
+                if (solidBrush) {
+                    FillRect(dc, &rc, solidBrush);
+                    DeleteObject(solidBrush);
+                }
+            } else {
+                const int midX = rc.right / 2;
+                const RECT leftRc{0, 0, midX, rc.bottom};
+                const RECT rightRc{midX, 0, rc.right, rc.bottom};
+                HBRUSH blackBrush = CreateSolidBrush(RGB(kBlackChannelByte, kBlackChannelByte, kBlackChannelByte));
+                HBRUSH whiteBrush = CreateSolidBrush(RGB(kWhiteChannelByte, kWhiteChannelByte, kWhiteChannelByte));
+                if (blackBrush) {
+                    FillRect(dc, &leftRc, blackBrush);
+                    DeleteObject(blackBrush);
+                }
+                if (whiteBrush) {
+                    FillRect(dc, &rightRc, whiteBrush);
+                    DeleteObject(whiteBrush);
+                }
             }
             EndPaint(hwnd, &ps);
         }
@@ -2959,6 +3133,30 @@ struct CalibDpiPair {
     CalibTriple dpi96{};
     CalibTriple dpi144{};
 };
+
+struct CalibSolidColorSpec {
+    const char* label = nullptr;
+    std::uint32_t hex = 0;
+};
+
+struct CalibSolidPatchResult {
+    const char* colorLabel = nullptr;
+    const char* themeLabel = nullptr;
+    RgbMean winRtRgb{};
+    RgbMean captureRgb{};
+    double maxDeltaRgb = 0.0;
+    bool winRtGuarded = false;
+    bool captureUploaded = false;
+    bool captureGuarded = false;
+};
+
+[[nodiscard]] double computeCalibMaxWinRtSpreadPx(double bareSpreadPx, int dpi, bool isDark) noexcept {
+    const double scale = static_cast<double>(dpi) / static_cast<double>(kDpiBaseFloat);
+    const double baseQuadraturePx = std::hypot(bareSpreadPx, kCalibOwnGaussianSpreadDip * scale);
+    return isDark
+        ? (baseQuadraturePx * kCalibWinRtDarkGammaStretch + kCalibWinRtDarkUpperMarginPx)
+        : (baseQuadraturePx + kCalibWinRtLightUpperMarginPx);
+}
 
 [[nodiscard]] RgbMean computeRgbBandMean(
     const std::vector<std::uint8_t>& bgra,
@@ -3063,6 +3261,7 @@ void runLiveDwmBlurCalibration(const char* outPath) {
     constexpr DWORD kCalibExStyle = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
     constexpr DWORD kCalibStyle = WS_POPUP | WS_VISIBLE;
 
+    CalibBgPaintState bgPaintState{};
     ScopedHwnd bgWindow(CreateWindowExW(
         kCalibExStyle,
         kCalibBgWindowClassName,
@@ -3077,6 +3276,7 @@ void runLiveDwmBlurCalibration(const char* outPath) {
         instance,
         nullptr));
     HWND bgHwnd = bgWindow.get();
+    SetWindowLongPtrW(bgHwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&bgPaintState));
     expect(SetWindowPos(bgHwnd, HWND_TOPMOST, bgLeft, bgTop, bgW, bgH, SWP_NOACTIVATE | SWP_SHOWWINDOW) != FALSE,
            "SetWindowPos failed for split-backdrop calibration window");
     InvalidateRect(bgHwnd, nullptr, FALSE);
@@ -3087,6 +3287,7 @@ void runLiveDwmBlurCalibration(const char* outPath) {
 
     const int initW = kParityFrameWidthPx;
     const int initH = kParityFrameHeightPx;
+    bool backdropNotified = false;
     ScopedHwnd targetWindow(CreateWindowExW(
         kCalibExStyle,
         kCalibTargetWindowClassName,
@@ -3101,8 +3302,8 @@ void runLiveDwmBlurCalibration(const char* outPath) {
         instance,
         nullptr));
     HWND targetHwnd = targetWindow.get();
-    bool backdropNotified = false;
     SetWindowLongPtrW(targetHwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&backdropNotified));
+    const UINT hostHwndDpi = GetDpiForWindow(targetHwnd);
     expect(SetWindowPos(targetHwnd, HWND_TOPMOST,
                         seamX - initW / 2, seamY - initH / 2, initW, initH,
                         SWP_NOACTIVATE | SWP_SHOWWINDOW) != FALSE,
@@ -3138,6 +3339,7 @@ void runLiveDwmBlurCalibration(const char* outPath) {
     report << std::fixed << std::setprecision(kCalibReportDecimalPrecision);
     report << "=== KeyboardClean Live Win11 DWM Blur Calibration Report ===\n";
     report << "MonitorPx=" << monW << "x" << monH
+           << " HostHwndDpi=" << hostHwndDpi
            << " SeamScreen=(" << seamX << "," << seamY << ")"
            << " SplitBgPx=" << bgW << "x" << bgH << "\n";
     report << "UnobstructedSlabBandDip=[" << bandTopDip << ", " << bandBottomDip
@@ -3295,6 +3497,126 @@ void runLiveDwmBlurCalibration(const char* outPath) {
         }
     }
 
+    // Solid color patch parity verification at 96 DPI (#404040 & #0000FF, Dark & Light)
+    constexpr std::array<CalibSolidColorSpec, 2> kCalibSolidColors = {{
+        {"#404040", kCalibHexDarkGray},
+        {"#0000FF", kCalibHexPureBlue}
+    }};
+    std::vector<CalibSolidPatchResult> solidResults;
+    {
+        const int winW = kParityFrameWidthPx;
+        const int winH = kParityFrameHeightPx;
+        const int targetLeft = seamX - winW / 2;
+        const int targetTop = seamY - winH / 2;
+        const int bandY0 = static_cast<int>(std::lround(static_cast<double>(bandTopDip)));
+        const int bandY1 = static_cast<int>(std::lround(static_cast<double>(bandBottomDip)));
+        const int stripH = bandY1 - bandY0;
+        const int captureScreenY = targetTop + bandY0;
+        const int localSeamX = winW / 2;
+        const int solidBegin = localSeamX - kCalibPlateauFarDip;
+        const int solidEnd = localSeamX + kCalibPlateauFarDip;
+
+        renderer.setBackdropCaptureActive(false);
+        renderer.setBackdropCaptureDisabledForTest(true);
+        expect(SetWindowPos(targetHwnd, HWND_TOPMOST, targetLeft, targetTop, winW, winH,
+                            SWP_NOACTIVATE | SWP_SHOWWINDOW) != FALSE,
+               "SetWindowPos failed resizing calibration target window for solid color patches");
+        expect(SetWindowPos(bgHwnd, targetHwnd, bgLeft, bgTop, bgW, bgH,
+                            SWP_NOACTIVATE | SWP_SHOWWINDOW) != FALSE,
+               "SetWindowPos failed keeping calibration backdrop behind target for solid color patches");
+        expect(renderer.resize(winW, winH, kWindowDpi),
+               "GlassRenderer::resize failed for 96 DPI solid color patches");
+        pumpMessages();
+
+        report << "\n";
+        for (const CalibSolidColorSpec& colorSpec : kCalibSolidColors) {
+            const BYTE r = static_cast<BYTE>((colorSpec.hex >> 16) & 0xFFu);
+            const BYTE g = static_cast<BYTE>((colorSpec.hex >> 8) & 0xFFu);
+            const BYTE b = static_cast<BYTE>(colorSpec.hex & 0xFFu);
+            bgPaintState.solidFill = true;
+            bgPaintState.solidColor = RGB(r, g, b);
+            InvalidateRect(bgHwnd, nullptr, FALSE);
+            UpdateWindow(bgHwnd);
+            pumpMessages();
+            (void)DwmFlush();
+            Sleep(kCalibBgSettleSleepMs);
+
+            for (bool isDark : {true, false}) {
+                const char* themeLabel = isDark ? "Dark" : "Light";
+                GlassViewModel vm = makeTransparentViewModel(isDark);
+                vm.dpi = kWindowDpi;
+
+                // Mode A: Live WinRT Frosted
+                renderer.setBackdropCaptureActive(false);
+                renderer.setBackdropCaptureDisabledForTest(true);
+                renderer.setHostBackdropEffectDegradeModeForTest(HostBackdropEffectDegradeMode::none);
+                renderUntilHostBackdropSettled(renderer, vm, layout, "Calibration Solid WinRtFrosted render failed");
+                if (renderer.consumeNeedsBackdropFollowupRepaint()) {
+                    expect(renderer.render(vm, layout), "Calibration Solid WinRtFrosted follow-up render failed");
+                }
+                const bool winRtGuarded = renderer.lastRenderedFrameLuminosityGuarded();
+                pumpMessages();
+                (void)DwmFlush();
+                Sleep(kCalibModeSettleSleepMs);
+                captureScreenStripBgra(targetLeft, captureScreenY, winW, stripH, stripBgra);
+                const RgbMean winRtRgb = computeRgbBandMean(stripBgra, winW, stripH, solidBegin, solidEnd);
+
+                // Mode B: Live Capture HLSL
+                backdropNotified = false;
+                renderer.setHostBackdropEffectDegradeModeForTest(HostBackdropEffectDegradeMode::none);
+                renderer.setBackdropCaptureDisabledForTest(false);
+                renderer.setBackdropCaptureActive(true);
+                renderer.invalidateBackdropCapture(true);
+                expect(renderer.render(vm, layout), "Calibration Solid LiveCaptureHlsl kick render failed");
+                const ULONGLONG captureDeadline = GetTickCount64() + kCalibCaptureWaitTimeoutMs;
+                while (!backdropNotified && GetTickCount64() < captureDeadline) {
+                    pumpMessages();
+                    if (backdropNotified) {
+                        break;
+                    }
+                    Sleep(kCalibCapturePollMs);
+                    expect(renderer.render(vm, layout), "Calibration Solid LiveCaptureHlsl poll render failed");
+                }
+                expect(renderer.render(vm, layout), "Calibration Solid LiveCaptureHlsl final render failed");
+                if (renderer.consumeNeedsBackdropFollowupRepaint()) {
+                    expect(renderer.render(vm, layout), "Calibration Solid LiveCaptureHlsl follow-up render failed");
+                }
+                const bool captureGuarded = renderer.lastRenderedFrameLuminosityGuarded();
+                pumpMessages();
+                (void)DwmFlush();
+                Sleep(kCalibModeSettleSleepMs);
+                captureScreenStripBgra(targetLeft, captureScreenY, winW, stripH, stripBgra);
+                const RgbMean captureRgb = computeRgbBandMean(stripBgra, winW, stripH, solidBegin, solidEnd);
+
+                renderer.setBackdropCaptureActive(false);
+                renderer.setBackdropCaptureDisabledForTest(true);
+
+                const double deltaRgb = maxRgbChannelDelta(winRtRgb, captureRgb);
+                report << "SolidPatch DPI=" << kWindowDpi
+                       << " Color=" << colorSpec.label
+                       << " Theme=" << themeLabel
+                       << " WinRtRGB=(" << winRtRgb.r << "," << winRtRgb.g << "," << winRtRgb.b << ")"
+                       << " CaptureRGB=(" << captureRgb.r << "," << captureRgb.g << "," << captureRgb.b << ")"
+                       << " MaxDeltaRGB=" << deltaRgb
+                       << " WinRtGuarded=" << (winRtGuarded ? 1 : 0)
+                       << " CaptureUploaded=" << (backdropNotified ? 1 : 0)
+                       << " CaptureGuarded=" << (captureGuarded ? 1 : 0)
+                       << "\n";
+
+                CalibSolidPatchResult patchRes{};
+                patchRes.colorLabel = colorSpec.label;
+                patchRes.themeLabel = themeLabel;
+                patchRes.winRtRgb = winRtRgb;
+                patchRes.captureRgb = captureRgb;
+                patchRes.maxDeltaRgb = deltaRgb;
+                patchRes.winRtGuarded = winRtGuarded;
+                patchRes.captureUploaded = backdropNotified;
+                patchRes.captureGuarded = captureGuarded;
+                solidResults.push_back(patchRes);
+            }
+        }
+    }
+
     renderer.shutdown();
 
     const auto flushReportToDisk = [&]() -> std::string {
@@ -3322,6 +3644,7 @@ void runLiveDwmBlurCalibration(const char* outPath) {
 
     struct CalibThemeEntry {
         const char* label = nullptr;
+        bool isDark = false;
         const CalibDpiPair* pair = nullptr;
     };
     struct CalibDpiEntry {
@@ -3330,11 +3653,12 @@ void runLiveDwmBlurCalibration(const char* outPath) {
     };
 
     const CalibThemeEntry themeEntries[] = {
-        {"Dark", &darkResults},
-        {"Light", &lightResults}
+        {"Dark", true, &darkResults},
+        {"Light", false, &lightResults}
     };
 
     double maxPlateauDeltaRgb = 0.0;
+    double maxSolidPatchDeltaRgb = 0.0;
     double minCaptureSpreadDip = 0.0;
     double maxCaptureSpreadDip = 0.0;
     double maxCaptureDpiDeltaDip = 0.0;
@@ -3353,6 +3677,8 @@ void runLiveDwmBlurCalibration(const char* outPath) {
             const double rightDelta = maxRgbChannelDelta(t.winRtFrosted.rightRgb, t.liveCaptureHlsl.rightRgb);
             const double plateauDelta = std::max(leftDelta, rightDelta);
             const double frostedMinusBarePx = t.winRtFrosted.spreadPx - t.bareHostBackdrop.spreadPx;
+            const double maxWinRtSpreadPx = computeCalibMaxWinRtSpreadPx(
+                t.bareHostBackdrop.spreadPx, dpiEntry.dpi, themeEntry.isDark);
 
             if (!summarySeeded) {
                 maxPlateauDeltaRgb = plateauDelta;
@@ -3371,6 +3697,7 @@ void runLiveDwmBlurCalibration(const char* outPath) {
                    << " Theme=" << themeEntry.label
                    << " BareSpreadPx=" << t.bareHostBackdrop.spreadPx
                    << " WinRtSpreadPx=" << t.winRtFrosted.spreadPx
+                   << " MaxWinRtSpreadPx=" << maxWinRtSpreadPx
                    << " FrostedMinusBarePx=" << frostedMinusBarePx
                    << " CaptureSpreadDip=" << t.liveCaptureHlsl.spreadDip
                    << " PlateauDeltaRGB=(" << leftDelta << "," << rightDelta << ")"
@@ -3390,6 +3717,18 @@ void runLiveDwmBlurCalibration(const char* outPath) {
                << ", 144DPI=" << themeEntry.pair->dpi144.liveCaptureHlsl.spreadDip << ")\n";
     }
 
+    for (const CalibSolidPatchResult& s : solidResults) {
+        maxSolidPatchDeltaRgb = std::max(maxSolidPatchDeltaRgb, s.maxDeltaRgb);
+        report << "Check SolidPatch DPI=" << kWindowDpi
+               << " Color=" << s.colorLabel
+               << " Theme=" << s.themeLabel
+               << " MaxDeltaRGB=" << s.maxDeltaRgb
+               << " WinRtGuarded=" << (s.winRtGuarded ? 1 : 0)
+               << " CaptureUploaded=" << (s.captureUploaded ? 1 : 0)
+               << " CaptureGuarded=" << (s.captureGuarded ? 1 : 0)
+               << "\n";
+    }
+
     for (const CalibThemeEntry& themeEntry : themeEntries) {
         const CalibDpiEntry dpiEntries[] = {
             {kWindowDpi, &themeEntry.pair->dpi96},
@@ -3399,6 +3738,8 @@ void runLiveDwmBlurCalibration(const char* outPath) {
             const CalibTriple& t = *dpiEntry.triple;
             const double leftDelta = maxRgbChannelDelta(t.winRtFrosted.leftRgb, t.liveCaptureHlsl.leftRgb);
             const double rightDelta = maxRgbChannelDelta(t.winRtFrosted.rightRgb, t.liveCaptureHlsl.rightRgb);
+            const double maxWinRtSpreadPx = computeCalibMaxWinRtSpreadPx(
+                t.bareHostBackdrop.spreadPx, dpiEntry.dpi, themeEntry.isDark);
 
             expectCalib(
                 t.winRtFrosted.guarded,
@@ -3432,12 +3773,14 @@ void runLiveDwmBlurCalibration(const char* outPath) {
                 expectCalib(false, msg.str());
             }
 
-            if (t.winRtFrosted.spreadPx < t.bareHostBackdrop.spreadPx) {
+            if (t.winRtFrosted.spreadPx < t.bareHostBackdrop.spreadPx
+                || t.winRtFrosted.spreadPx > maxWinRtSpreadPx) {
                 std::ostringstream msg;
                 msg << std::fixed << std::setprecision(kCalibReportDecimalPrecision)
                     << "Live DWM calibration [" << themeEntry.label << ", " << dpiEntry.dpi
                     << " DPI]: WinRtFrosted spreadPx=" << t.winRtFrosted.spreadPx
-                    << " was less than BareHostBackdrop spreadPx=" << t.bareHostBackdrop.spreadPx;
+                    << " fell outside [" << t.bareHostBackdrop.spreadPx
+                    << ", " << maxWinRtSpreadPx << "] px";
                 expectCalib(false, msg.str());
             }
         }
@@ -3454,8 +3797,32 @@ void runLiveDwmBlurCalibration(const char* outPath) {
         }
     }
 
+    for (const CalibSolidPatchResult& s : solidResults) {
+        expectCalib(
+            s.winRtGuarded,
+            "Live DWM calibration solid patch [" + std::string(s.colorLabel) + ", " + std::string(s.themeLabel)
+                + ", 96 DPI]: WinRtFrosted Guarded must be 1");
+        expectCalib(
+            s.captureUploaded,
+            "Live DWM calibration solid patch [" + std::string(s.colorLabel) + ", " + std::string(s.themeLabel)
+                + ", 96 DPI]: LiveCaptureHlsl CaptureUploaded must be 1");
+        expectCalib(
+            s.captureGuarded,
+            "Live DWM calibration solid patch [" + std::string(s.colorLabel) + ", " + std::string(s.themeLabel)
+                + ", 96 DPI]: LiveCaptureHlsl Guarded must be 1");
+        if (s.maxDeltaRgb > kCalibMaxLivePlateauDeltaRgb) {
+            std::ostringstream msg;
+            msg << std::fixed << std::setprecision(kCalibReportDecimalPrecision)
+                << "Live DWM calibration solid patch [" << s.colorLabel << ", " << s.themeLabel
+                << ", 96 DPI]: WinRtFrosted vs LiveCaptureHlsl max RGB channel delta=" << s.maxDeltaRgb
+                << " exceeded " << kCalibMaxLivePlateauDeltaRgb;
+            expectCalib(false, msg.str());
+        }
+    }
+
     report << "PASS: Live DWM calibration acceptance checks passed"
            << " (maxPlateauDeltaRGB=" << maxPlateauDeltaRgb << "<=" << kCalibMaxLivePlateauDeltaRgb
+           << ", maxSolidPatchDeltaRGB=" << maxSolidPatchDeltaRgb << "<=" << kCalibMaxLivePlateauDeltaRgb
            << ", captureSpreadDip=[" << minCaptureSpreadDip << "," << maxCaptureSpreadDip
            << "] in [" << kCalibCaptureMinSpreadDip << "," << kCalibCaptureMaxSpreadDip << "]"
            << ", maxCaptureDpiDeltaDip=" << maxCaptureDpiDeltaDip << "<=" << kCalibMaxCaptureDpiDeltaDip

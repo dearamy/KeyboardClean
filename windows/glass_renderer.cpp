@@ -1965,6 +1965,7 @@ void GlassRenderer::invalidateBackdropCapture(bool dropExisting) {
 }
 
 void GlassRenderer::invalidateWindowBackdrop() {
+    clearPendingHostBackdropEffect();
     backdropApplied_ = false;
     timedOutPendingValid_ = false;
     timedOutPendingDpi_ = 0;
@@ -4923,6 +4924,9 @@ bool GlassRenderer::renderGpuFrame(const GlassViewModel& vm, const GlassLayout& 
     }
 
     // Two-phase safe HostBackdrop transition planning:
+    // - When a live Capture SRV is present, execute the Capture HLSL pass first (hasBg = 1.0 does not
+    //   depend on WinRT composition state) so WinRT transition planning uses the ACTUAL draw result
+    //   (a failed CB Map immediately falls back to WinRT HostBackdropBrush without looping sync churn).
     // - Hidden surface (fresh tree or post-clearPresentedFrame) stages brush before Present and atomically
     //   reveals backdropGroup_ + surfaceVisual_ in one post-Present commit (atomicHiddenReveal).
     // - Visible upgrade / show commits BEFORE Present (prePresentBind).
@@ -4930,12 +4934,20 @@ bool GlassRenderer::renderGpuFrame(const GlassViewModel& vm, const GlassLayout& 
     //   commits AFTER Present + DwmFlush (postPresentBind) so the screen never flashes raw wallpaper.
     const bool winRtHostBackdropReady = useWinRtComp_ && appliedHostBackdropDwmEnabled_;
     const bool expectShaderLiveBg = effectiveTransparent && !layout.micro
-        && isLiquidShaderReady() && (activeSrv != nullptr);
-    const bool wantWinRtBackdropInitial = effectiveTransparent && !expectShaderLiveBg && winRtHostBackdropReady;
+        && isLiquidShaderReady() && (activeSrv != nullptr) && (bgW > 0) && (bgH > 0);
+
+    shaderBacked_ = false;
+    bool shaderHasLiveBg = false;
+    if (expectShaderLiveBg) {
+        shaderBacked_ = renderLiquidGlassPass(vm, layout, activeSrv, bgOx, bgOy, bgW, bgH, false);
+        shaderHasLiveBg = shaderBacked_;
+    }
+
+    const bool wantWinRtBackdrop = effectiveTransparent && !shaderHasLiveBg && winRtHostBackdropReady;
 
     StagedWinRtBackdropBrush staged{};
     if (useWinRtComp_) {
-        if (wantWinRtBackdropInitial) {
+        if (wantWinRtBackdrop) {
             staged = prepareWinRtBackdropBrush(vm.isDark);
         } else if (!effectiveTransparent) {
             clearPendingHostBackdropEffect();
@@ -4944,20 +4956,20 @@ bool GlassRenderer::renderGpuFrame(const GlassViewModel& vm, const GlassLayout& 
 
     const bool dwmOptOutPending = useWinRtComp_ && appliedHostBackdropDwmEnabled_ && !wantHostBackdropDwm;
     const bool dwmOptOut = dwmOptOutPending && (dwmOptOutFailureCount_ < kMaxDwmOptOutRetries);
-    const bool backdropHide = useWinRtComp_ && winRtBackdropVisible_ && !wantWinRtBackdropInitial;
+    const bool backdropHide = useWinRtComp_ && winRtBackdropVisible_ && !wantWinRtBackdrop;
     const bool brushDowngradeOrThemeSwap = useWinRtComp_ && staged.needsBind && winRtBackdropVisible_
         && ((frostedBackdropLuminosityGuarded_ && !staged.hasGuard)
             || (frostedHostBackdropEffect_ && !staged.hasBlur)
             || (cachedOpticsDpi_ != 0 && cachedOpticsDark_ != vm.isDark));
     const bool geometryChangedWhileVisible = useWinRtComp_
         && winRtBackdropVisible_
-        && wantWinRtBackdropInitial
+        && wantWinRtBackdrop
         && !surfaceVisualHidden_
         && backdropGeometryChanged(layout);
     const bool needPostPresentTransition = dwmOptOut || backdropHide
         || brushDowngradeOrThemeSwap || geometryChangedWhileVisible;
     const bool needPrePresentTransition = useWinRtComp_ && !needPostPresentTransition
-        && wantWinRtBackdropInitial && (!winRtBackdropVisible_ || staged.needsBind);
+        && wantWinRtBackdrop && (!winRtBackdropVisible_ || staged.needsBind);
 
     bool stagedBrushApplied = false;
     bool stagedBrushPutSucceeded = true;
@@ -4965,7 +4977,7 @@ bool GlassRenderer::renderGpuFrame(const GlassViewModel& vm, const GlassLayout& 
 
     if (useWinRtComp_) {
         if (surfaceVisualHidden_) {
-            if (!needPostPresentTransition && wantWinRtBackdropInitial && staged.needsBind) {
+            if (!needPostPresentTransition && wantWinRtBackdrop && staged.needsBind) {
                 stagedBrushPutSucceeded = applyStagedWinRtBackdropBrush(staged);
                 stagedBrushApplied = true;
             }
@@ -4984,6 +4996,7 @@ bool GlassRenderer::renderGpuFrame(const GlassViewModel& vm, const GlassLayout& 
             finalizeStagedWinRtBackdropBrush(staged, stagedBrushPutSucceeded);
             recordCommittedBackdropGeometry(layout);
             winRtBackdropVisible_ = true;
+            pendingFirstFrameCommit_ = false;
             lastHostBackdropTransitionOrder_ = HostBackdropTransitionOrder::prePresentBind;
             prePresentCommitted = true;
         }
@@ -4992,7 +5005,7 @@ bool GlassRenderer::renderGpuFrame(const GlassViewModel& vm, const GlassLayout& 
     const bool boundGuardMatchesTheme = frostedBackdropLuminosityGuarded_
         && (cachedOpticsDpi_ == dpi_) && (cachedOpticsDark_ == vm.isDark);
     bool activeWinRtGuard = false;
-    if (!winRtHostBackdropReady || !wantWinRtBackdropInitial || needPostPresentTransition) {
+    if (!winRtHostBackdropReady || !wantWinRtBackdrop || needPostPresentTransition) {
         activeWinRtGuard = false;
     } else if (surfaceVisualHidden_) {
         activeWinRtGuard = stagedBrushApplied
@@ -5002,14 +5015,11 @@ bool GlassRenderer::renderGpuFrame(const GlassViewModel& vm, const GlassLayout& 
         activeWinRtGuard = boundGuardMatchesTheme;
     }
 
-    // Pass 1: Real-Time D3D11 HLSL Frosted Glass Shader
+    // Pass 1 (WinRT backdrop path): Real-Time D3D11 HLSL Frosted Glass Shader
     // Select guarded 0.26 palette ONLY AFTER Pass 1 confirms a live captured backdrop or
     // an already-committed / atomically-revealed WinRT guarded brush with confirmed DWM opt-in.
-    shaderBacked_ = false;
-    bool shaderHasLiveBg = false;
-    if (effectiveTransparent && !layout.micro && isLiquidShaderReady()) {
-        shaderBacked_ = renderLiquidGlassPass(vm, layout, activeSrv, bgOx, bgOy, bgW, bgH, activeWinRtGuard);
-        shaderHasLiveBg = shaderBacked_ && (activeSrv != nullptr);
+    if (!expectShaderLiveBg && effectiveTransparent && !layout.micro && isLiquidShaderReady()) {
+        shaderBacked_ = renderLiquidGlassPass(vm, layout, nullptr, 0, 0, 0, 0, activeWinRtGuard);
     }
     const bool frameLuminosityGuarded = shaderHasLiveBg || activeWinRtGuard;
     const auto p = GlassPalette::make(vm.isDark, effectiveTransparent, vm.highContrast,
@@ -5281,11 +5291,6 @@ bool GlassRenderer::renderGpuFrame(const GlassViewModel& vm, const GlassLayout& 
     lastRenderOps_.push_back(HostBackdropOp::present);
 
     if (useWinRtComp_) {
-        const bool wantWinRtBackdrop = effectiveTransparent && !shaderHasLiveBg && winRtHostBackdropReady;
-        if (wantWinRtBackdrop && !wantWinRtBackdropInitial) {
-            staged = prepareWinRtBackdropBrush(vm.isDark);
-        }
-
         const bool effectivePostPresentTransition = needPostPresentTransition
             || (winRtBackdropVisible_ && !wantWinRtBackdrop);
 
@@ -5344,8 +5349,15 @@ bool GlassRenderer::renderGpuFrame(const GlassViewModel& vm, const GlassLayout& 
                 && !stagedBrushPutSucceeded
                 && failedBrushBindValid_
                 && hasRemainingBrushBindRetries(hostBackdropDegradeMode_);
+            const bool guardCommittedAfterFailClosed = !frameLuminosityGuarded
+                && wantWinRtBackdrop
+                && winRtBackdropVisible_
+                && committedGuardMatchesTheme
+                && stagedBrushPutSucceeded
+                && !staged.isPending;
             needsBackdropFollowupRepaint_ = dwmOptOutNeedsRetry
                 || brushBindNeedsRetry
+                || guardCommittedAfterFailClosed
                 || (wantWinRtBackdrop && committedGuardMatchesTheme && stagedBrushPutSucceeded
                     && (brushDowngradeOrThemeSwap || geometryChangedWhileVisible));
         } else {
@@ -5395,11 +5407,20 @@ bool GlassRenderer::renderGpuFrame(const GlassViewModel& vm, const GlassLayout& 
             } else if (!wantWinRtBackdrop) {
                 committedBackdropGeom_ = {};
             }
+            const bool committedGuardMatchesTheme = frostedBackdropLuminosityGuarded_
+                && (cachedOpticsDpi_ == dpi_)
+                && (cachedOpticsDark_ == vm.isDark);
             const bool brushBindNeedsRetry = stagedBrushApplied
                 && !stagedBrushPutSucceeded
                 && failedBrushBindValid_
                 && hasRemainingBrushBindRetries(hostBackdropDegradeMode_);
-            needsBackdropFollowupRepaint_ = brushBindNeedsRetry;
+            const bool guardCommittedAfterFailClosed = !frameLuminosityGuarded
+                && wantWinRtBackdrop
+                && winRtBackdropVisible_
+                && committedGuardMatchesTheme
+                && stagedBrushPutSucceeded
+                && !staged.isPending;
+            needsBackdropFollowupRepaint_ = brushBindNeedsRetry || guardCommittedAfterFailClosed;
         }
     } else if (dcompDevice_) {
         const bool legacyDwmOptOut = appliedHostBackdropDwmEnabled_
