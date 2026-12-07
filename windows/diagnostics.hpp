@@ -1,5 +1,6 @@
 #pragma once
 #include "session.hpp"
+#include "window_placement.hpp"
 #include <windows.h>
 #include <cstdint>
 #include <memory>
@@ -9,6 +10,54 @@
 
 namespace clean {
 inline constexpr UINT diagnosticsChangedMessage = WM_APP + 3;
+
+enum class HudPlacementOutcome {
+    retryReveal,
+    recovered,
+    failed
+};
+
+enum class HudPlacementSite {
+    finishPreRender,
+    finishPostRender,
+    revealDeadline,
+    revealTimer,
+    applySnapshotPre,
+    applySnapshotPost,
+    verifyPreRender,
+    verifyPostRender,
+    renderVerify,
+    veilSettleHudLost,
+    lockedTrayOpen
+};
+
+struct HudPlacementDiagnostic {
+    HudPlacementOutcome outcome = HudPlacementOutcome::failed;
+    HudPlacementSite site = HudPlacementSite::finishPostRender;
+    bool visible = false;
+    bool iconic = false;
+    bool cloaked = false;
+    DWORD cloakedValue = 0;
+    VirtualDesktopPresence presence = VirtualDesktopPresence::notTrackedByShell;
+    HRESULT vdmHr = S_OK;
+    bool topmost = false;
+    DWORD revealElapsedMs = 0;
+    int recoveryAttempt = 0;
+};
+
+[[nodiscard]] constexpr bool shouldAttachHudDiagnosticToSession(
+    std::uint32_t activeWorkerSessionId, std::uint32_t diagnosticSessionId) noexcept {
+    return activeWorkerSessionId != 0
+        && diagnosticSessionId != 0
+        && activeWorkerSessionId == diagnosticSessionId;
+}
+
+[[nodiscard]] std::string formatHudPlacementDiagnosticJson(
+    std::wstring_view sessionId,
+    ULONGLONG elapsedMs,
+    std::optional<std::int64_t> relativeToLockMs,
+    Phase phase,
+    const HudPlacementDiagnostic& diag);
 
 [[nodiscard]] std::string formatSessionEndJson(std::wstring_view sessionId,
                                                ULONGLONG elapsedMs,
@@ -31,7 +80,10 @@ public:
     bool launch(HWND window);
     void shutdown();
     void transition(Phase phase, LockTargets targets, Issue issue,
-                    RenderFailureStage failureStage = RenderFailureStage::none) noexcept;
+                    RenderFailureStage failureStage = RenderFailureStage::none,
+                    std::uint32_t sessionId = 0) noexcept;
+    void hudPlacementDiagnostic(std::uint32_t sessionId, Phase phase,
+                                const HudPlacementDiagnostic& diag) noexcept;
     void counted(ULONGLONG from, ULONGLONG until, InputCounts counts) noexcept;
     void rawInput(HRAWINPUT input) noexcept;
     bool incomplete() const;

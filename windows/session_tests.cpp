@@ -2631,6 +2631,572 @@ void testVirtualDesktopRevealVeilAndCancelPayload() {
     }
 }
 
+void testFinishResumeAndHudPlacementDiagnostics() {
+    constexpr GUID kNullGuid{};
+    constexpr GUID kDesktop1{
+        0x11111111UL,
+        0x2222,
+        0x3333,
+        {0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB}
+    };
+    constexpr GUID kDesktop2{
+        0xAABBCCDDUL,
+        0xEEFF,
+        0x0123,
+        {0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF, 0x10, 0x20}
+    };
+    constexpr DWORD kOneMs = 1u;
+
+    // 1. isRevealDestinationSatisfied
+    {
+        // No move target and !requireDestinationGuidProof: satisfied even without actual GUID
+        RevealProgress openProg{};
+        openProg.requireDestinationGuidProof = false;
+        openProg.hasMoveTargetGuid = false;
+        expect(isRevealDestinationSatisfied(openProg, false, kNullGuid),
+               "No move target without destination GUID proof must be satisfied without actual GUID");
+        expect(isRevealDestinationSatisfied(openProg, true, kNullGuid),
+               "No move target without destination GUID proof must be satisfied with null GUID");
+        expect(isRevealDestinationSatisfied(openProg, true, kDesktop2),
+               "No move target without destination GUID proof must be satisfied with valid GUID");
+
+        // requireDestinationGuidProof == true: requires hasActualDesktopGuid && !isNullGuid
+        RevealProgress proofProg{};
+        proofProg.requireDestinationGuidProof = true;
+        proofProg.hasMoveTargetGuid = false;
+        expect(!isRevealDestinationSatisfied(proofProg, false, kDesktop2),
+               "requireDestinationGuidProof must reject missing actual desktop GUID");
+        expect(!isRevealDestinationSatisfied(proofProg, true, kNullGuid),
+               "requireDestinationGuidProof must reject null actual desktop GUID");
+        expect(isRevealDestinationSatisfied(proofProg, true, kDesktop2),
+               "requireDestinationGuidProof must accept valid non-null actual desktop GUID");
+
+        // Also verify evaluateRevealStep enforces requireDestinationGuidProof before completing
+        RevealObservation proofObs{};
+        proofObs.visible = true;
+        proofObs.iconic = false;
+        proofObs.cloaked = false;
+        proofObs.isTopmost = true;
+        proofObs.presence = VirtualDesktopPresence::onCurrent;
+        proofObs.elapsedMs = kOneMs;
+        proofObs.hasActualDesktopGuid = false;
+        expect(evaluateRevealStep(proofObs, proofProg) == RevealStepAction::wait,
+               "evaluateRevealStep must wait when requireDestinationGuidProof lacks actual desktop GUID");
+        proofObs.hasActualDesktopGuid = true;
+        proofObs.actualDesktopGuid = kNullGuid;
+        expect(evaluateRevealStep(proofObs, proofProg) == RevealStepAction::wait,
+               "evaluateRevealStep must wait when requireDestinationGuidProof observes null desktop GUID");
+        proofObs.actualDesktopGuid = kDesktop2;
+        expect(evaluateRevealStep(proofObs, proofProg) == RevealStepAction::complete,
+               "evaluateRevealStep must complete once requireDestinationGuidProof observes valid desktop GUID");
+
+        // hasMoveTargetGuid == true: satisfied only when hasActualDesktopGuid && actual == target
+        RevealProgress targetProg{};
+        targetProg.hasMoveTargetGuid = true;
+        targetProg.moveTargetGuid = kDesktop2;
+        targetProg.moveSource = RevealMoveSource::registry;
+        expect(!isRevealDestinationSatisfied(targetProg, false, kDesktop2),
+               "hasMoveTargetGuid must reject missing actual desktop GUID");
+        expect(!isRevealDestinationSatisfied(targetProg, true, kNullGuid),
+               "hasMoveTargetGuid must reject null actual desktop GUID");
+        expect(!isRevealDestinationSatisfied(targetProg, true, kDesktop1),
+               "hasMoveTargetGuid must reject wrong actual desktop GUID");
+        expect(isRevealDestinationSatisfied(targetProg, true, kDesktop2),
+               "hasMoveTargetGuid must accept matching actual desktop GUID");
+
+        // supersededByProbe (probeSucceeded && moveSource != probe): always unsatisfied
+        RevealProgress supersededTargetProg = targetProg;
+        supersededTargetProg.probeFinished = true;
+        supersededTargetProg.probeSucceeded = true;
+        expect(!isRevealDestinationSatisfied(supersededTargetProg, true, kDesktop2),
+               "supersededByProbe must reject even when actualDesktopGuid equals registry moveTargetGuid");
+
+        RevealProgress supersededOpenProg = openProg;
+        supersededOpenProg.probeFinished = true;
+        supersededOpenProg.probeSucceeded = true;
+        expect(!isRevealDestinationSatisfied(supersededOpenProg, true, kDesktop2),
+               "supersededByProbe must reject even when no moveTargetGuid is active");
+
+        // Non-superseded probe move (probeSucceeded && moveSource == probe): satisfied on target GUID match
+        RevealProgress probeTargetProg = supersededTargetProg;
+        probeTargetProg.moveSource = RevealMoveSource::probe;
+        expect(!isRevealDestinationSatisfied(probeTargetProg, false, kDesktop2),
+               "Probe move target must reject missing actual desktop GUID");
+        expect(!isRevealDestinationSatisfied(probeTargetProg, true, kDesktop1),
+               "Probe move target must reject wrong actual desktop GUID");
+        expect(isRevealDestinationSatisfied(probeTargetProg, true, kDesktop2),
+               "Probe move target must accept matching actual desktop GUID");
+    }
+
+    // 2. evaluateRevealStep with RevealStepAction::reprobeDesktop
+    {
+        constexpr DWORD kProbeMoveElapsedMs = 120u;
+        static_assert(kProbeMoveElapsedMs < kVirtualDesktopRevealDeadlineMs);
+
+        RevealProgress prog{};
+        prog.requireTopmost = true;
+        prog.registryMoveExhausted = true;
+        prog.probeFinished = true;
+        prog.probeSucceeded = true;
+        prog.hasMoveTargetGuid = true;
+        prog.moveTargetGuid = kDesktop2;
+        prog.moveSource = RevealMoveSource::probe;
+        prog.probeMoveAttempts = 1;
+        prog.reprobedAfterMove = false;
+
+        RevealObservation obs{};
+        obs.visible = true;
+        obs.iconic = false;
+        obs.cloaked = true;
+        obs.isTopmost = true;
+        obs.presence = VirtualDesktopPresence::onOtherDesktop;
+        obs.hasActualDesktopGuid = true;
+        obs.actualDesktopGuid = kDesktop2;
+        obs.elapsedMs = kProbeMoveElapsedMs;
+        obs.moveElapsedMs = kVirtualDesktopWrongGuidBailoutMs - kOneMs;
+
+        expect(evaluateRevealStep(obs, prog) == RevealStepAction::wait,
+               "Probe move onOtherDesktop before bailout threshold must wait");
+
+        obs.moveElapsedMs = kVirtualDesktopWrongGuidBailoutMs;
+        expect(evaluateRevealStep(obs, prog) == RevealStepAction::reprobeDesktop,
+               "Probe move confirmed off-desktop on target GUID at bailout must trigger reprobeDesktop");
+
+        // Also trigger reprobeDesktop when !obs.hasActualDesktopGuid at bailout
+        RevealObservation noGuidObs = obs;
+        noGuidObs.hasActualDesktopGuid = false;
+        noGuidObs.actualDesktopGuid = kNullGuid;
+        expect(evaluateRevealStep(noGuidObs, prog) == RevealStepAction::reprobeDesktop,
+               "Probe move onOtherDesktop without actual GUID at bailout must trigger reprobeDesktop");
+
+        // Different actual GUID (kDesktop1 != kDesktop2) means move is still in flight -> wait
+        RevealObservation inFlightObs = obs;
+        inFlightObs.hasActualDesktopGuid = true;
+        inFlightObs.actualDesktopGuid = kDesktop1;
+        expect(evaluateRevealStep(inFlightObs, prog) == RevealStepAction::wait,
+               "Probe move still reporting source Desktop1 GUID must wait instead of reprobing");
+
+        // Bounded to 1 reprobe: once reprobedAfterMove == true, both matching GUID and missing GUID must wait
+        prog.reprobedAfterMove = true;
+        expect(evaluateRevealStep(obs, prog) == RevealStepAction::wait,
+               "Probe move after reprobedAfterMove=true with matching GUID must wait (bounded to 1 reprobe)");
+        expect(evaluateRevealStep(noGuidObs, prog) == RevealStepAction::wait,
+               "Probe move after reprobedAfterMove=true without GUID must wait (bounded to 1 reprobe)");
+    }
+
+    // 3. canResumeRevealFromFinish & prepareProgressForFinishResume
+    {
+        constexpr DWORD kWithinDeadlineElapsedMs = 100u;
+        constexpr int kZeroRecoveries = 0;
+        constexpr int kRegistryAttemptsSample = 2;
+        constexpr int kProbeAttemptsSample = 1;
+        static_assert(kWithinDeadlineElapsedMs < kVirtualDesktopRevealDeadlineMs);
+        static_assert(canResumeRevealFromFinish(0u, kZeroRecoveries));
+        static_assert(canResumeRevealFromFinish(kVirtualDesktopRevealDeadlineMs - kOneMs,
+                                                kMaxFinishRevealRecoveries - 1));
+        static_assert(!canResumeRevealFromFinish(kVirtualDesktopRevealDeadlineMs, kZeroRecoveries));
+        static_assert(!canResumeRevealFromFinish(kWithinDeadlineElapsedMs, kMaxFinishRevealRecoveries));
+
+        expect(canResumeRevealFromFinish(0u, kZeroRecoveries),
+               "canResumeRevealFromFinish(0, 0) must be true");
+        expect(canResumeRevealFromFinish(kVirtualDesktopRevealDeadlineMs - kOneMs,
+                                         kMaxFinishRevealRecoveries - 1),
+               "canResumeRevealFromFinish at last ms and last recovery attempt must be true");
+        expect(!canResumeRevealFromFinish(kVirtualDesktopRevealDeadlineMs, kZeroRecoveries),
+               "canResumeRevealFromFinish at deadline must be false");
+        expect(!canResumeRevealFromFinish(kWithinDeadlineElapsedMs, kMaxFinishRevealRecoveries),
+               "canResumeRevealFromFinish at recovery limit must be false");
+
+        RevealProgress baseProg{};
+        baseProg.requireTopmost = true;
+        baseProg.triedNonTopmostBootstrap = true;
+        baseProg.registryMoveExhausted = true;
+        baseProg.registryMoveAttempts = kRegistryAttemptsSample;
+        baseProg.probeFinished = true;
+        baseProg.probeSucceeded = true;
+        baseProg.probeMoveExhausted = true;
+        baseProg.probeMoveAttempts = kProbeAttemptsSample;
+        baseProg.hasMoveTargetGuid = true;
+        baseProg.moveTargetGuid = kDesktop2;
+        baseProg.moveSource = RevealMoveSource::probe;
+        baseProg.requireDestinationGuidProof = false;
+        baseProg.reprobedAfterMove = true;
+
+        // Transient states preserve all progress fields unchanged
+        for (const VirtualDesktopPresence transientPresence : {VirtualDesktopPresence::onCurrent,
+                                                               VirtualDesktopPresence::notTrackedByShell,
+                                                               VirtualDesktopPresence::comError}) {
+            const RevealProgress resumed = prepareProgressForFinishResume(baseProg, transientPresence);
+            expect(resumed.requireTopmost == baseProg.requireTopmost
+                   && resumed.hasMoveTargetGuid == baseProg.hasMoveTargetGuid
+                   && guidsEqual(resumed.moveTargetGuid, baseProg.moveTargetGuid)
+                   && resumed.moveSource == baseProg.moveSource
+                   && resumed.probeFinished == baseProg.probeFinished
+                   && resumed.probeSucceeded == baseProg.probeSucceeded
+                   && resumed.probeMoveExhausted == baseProg.probeMoveExhausted
+                   && resumed.requireDestinationGuidProof == baseProg.requireDestinationGuidProof
+                   && resumed.triedNonTopmostBootstrap == baseProg.triedNonTopmostBootstrap
+                   && resumed.registryMoveExhausted == baseProg.registryMoveExhausted
+                   && resumed.registryMoveAttempts == baseProg.registryMoveAttempts
+                   && resumed.probeMoveAttempts == baseProg.probeMoveAttempts
+                   && resumed.reprobedAfterMove == baseProg.reprobedAfterMove,
+                   "prepareProgressForFinishResume must preserve progress on transient presence states");
+        }
+
+        // onOtherDesktop with hasMoveTargetGuid == true: enables GUID proof and resets stale target/probe state
+        {
+            const RevealProgress resumed =
+                prepareProgressForFinishResume(baseProg, VirtualDesktopPresence::onOtherDesktop);
+            expect(resumed.requireDestinationGuidProof,
+                   "onOtherDesktop finish resume must enable requireDestinationGuidProof");
+            expect(!resumed.hasMoveTargetGuid
+                   && isNullGuid(resumed.moveTargetGuid)
+                   && resumed.moveSource == RevealMoveSource::none
+                   && !resumed.probeFinished
+                   && !resumed.probeSucceeded
+                   && !resumed.probeMoveExhausted,
+                   "onOtherDesktop finish resume with moveTargetGuid must clear move target and probe state");
+            expect(resumed.requireTopmost == baseProg.requireTopmost
+                   && resumed.triedNonTopmostBootstrap == baseProg.triedNonTopmostBootstrap
+                   && resumed.registryMoveExhausted == baseProg.registryMoveExhausted
+                   && resumed.registryMoveAttempts == baseProg.registryMoveAttempts
+                   && resumed.probeMoveAttempts == baseProg.probeMoveAttempts
+                   && resumed.reprobedAfterMove == baseProg.reprobedAfterMove,
+                   "onOtherDesktop finish resume with moveTargetGuid must preserve bootstrap, attempt counters, and reprobedAfterMove");
+        }
+
+        // onOtherDesktop with hasMoveTargetGuid == false: enables GUID proof and preserves probe flags
+        {
+            RevealProgress noTargetProg = baseProg;
+            noTargetProg.hasMoveTargetGuid = false;
+            noTargetProg.moveTargetGuid = kNullGuid;
+            noTargetProg.moveSource = RevealMoveSource::none;
+
+            const RevealProgress resumed =
+                prepareProgressForFinishResume(noTargetProg, VirtualDesktopPresence::onOtherDesktop);
+            expect(resumed.requireDestinationGuidProof,
+                   "onOtherDesktop finish resume without moveTargetGuid must enable requireDestinationGuidProof");
+            expect(!resumed.hasMoveTargetGuid
+                   && isNullGuid(resumed.moveTargetGuid)
+                   && resumed.moveSource == RevealMoveSource::none
+                   && resumed.probeFinished == noTargetProg.probeFinished
+                   && resumed.probeSucceeded == noTargetProg.probeSucceeded
+                   && resumed.probeMoveExhausted == noTargetProg.probeMoveExhausted
+                   && resumed.triedNonTopmostBootstrap == noTargetProg.triedNonTopmostBootstrap
+                   && resumed.registryMoveExhausted == noTargetProg.registryMoveExhausted
+                   && resumed.registryMoveAttempts == noTargetProg.registryMoveAttempts
+                   && resumed.probeMoveAttempts == noTargetProg.probeMoveAttempts
+                   && resumed.reprobedAfterMove == noTargetProg.reprobedAfterMove,
+                   "onOtherDesktop finish resume without moveTargetGuid must preserve existing probe state");
+        }
+    }
+
+    // 4. PreparingHudRecoveryTracker
+    {
+        constexpr std::uint32_t kZeroSessionId = 0u;
+        constexpr std::uint32_t kSessionA = 11u;
+        constexpr std::uint32_t kSessionB = 12u;
+        constexpr std::uint32_t kCloseSeq1 = 3u;
+        constexpr std::uint32_t kCloseSeq2 = 4u;
+        constexpr int kZeroMaxAttempts = 0;
+        constexpr int kNegativeMaxAttempts = -1;
+
+        PreparingHudRecoveryTracker tracker{};
+        expect(tracker.sessionId == 0u && tracker.closeSeq == 0u && tracker.attempts == 0 && !tracker.hadRetry
+               && tracker.attemptsFor(kSessionA, kCloseSeq1) == 0
+               && !tracker.consumeHadRetry(kSessionA, kCloseSeq1),
+               "Default PreparingHudRecoveryTracker must start empty");
+
+        // Refuses sid == 0 and maxAttempts <= 0
+        expect(!tracker.tryConsume(kZeroSessionId, kCloseSeq1, kMaxPreparingHudPlacementRecoveries),
+               "PreparingHudRecoveryTracker must refuse sid == 0");
+        expect(!tracker.tryConsume(kSessionA, kCloseSeq1, kZeroMaxAttempts),
+               "PreparingHudRecoveryTracker must refuse maxAttempts == 0");
+        expect(!tracker.tryConsume(kSessionA, kCloseSeq1, kNegativeMaxAttempts),
+               "PreparingHudRecoveryTracker must refuse negative maxAttempts");
+        expect(tracker.sessionId == 0u && tracker.attempts == 0 && !tracker.hadRetry,
+               "Refused tryConsume calls must leave tracker state unchanged");
+
+        // Consumes 1..kMaxPreparingHudPlacementRecoveries and rejects kMaxPreparingHudPlacementRecoveries + 1
+        for (int attempt = 1; attempt <= kMaxPreparingHudPlacementRecoveries; ++attempt) {
+            expect(tracker.tryConsume(kSessionA, kCloseSeq1, kMaxPreparingHudPlacementRecoveries),
+                   "tryConsume within budget must succeed");
+            expect(tracker.attemptsFor(kSessionA, kCloseSeq1) == attempt,
+                   "attemptsFor must report exact consumed count");
+            expect(tracker.attemptsFor(kZeroSessionId, kCloseSeq1) == 0
+                   && tracker.attemptsFor(kSessionB, kCloseSeq1) == 0
+                   && tracker.attemptsFor(kSessionA, kCloseSeq2) == 0,
+                   "attemptsFor must return 0 for mismatched or zero session/closeSeq");
+        }
+        expect(!tracker.tryConsume(kSessionA, kCloseSeq1, kMaxPreparingHudPlacementRecoveries),
+               "tryConsume at kMaxPreparingHudPlacementRecoveries + 1 must be rejected");
+        expect(tracker.attemptsFor(kSessionA, kCloseSeq1) == kMaxPreparingHudPlacementRecoveries,
+               "Rejected attempt must not increment attempts count");
+
+        // consumeHadRetry returns false for wrong sid/closeSeq, true ONCE for matching pair, then false
+        expect(!tracker.consumeHadRetry(kZeroSessionId, kCloseSeq1)
+               && !tracker.consumeHadRetry(kSessionB, kCloseSeq1)
+               && !tracker.consumeHadRetry(kSessionA, kCloseSeq2),
+               "consumeHadRetry must return false for zero or mismatched sid/closeSeq without clearing");
+        expect(tracker.consumeHadRetry(kSessionA, kCloseSeq1),
+               "consumeHadRetry must return true once for matching sid/closeSeq");
+        expect(!tracker.consumeHadRetry(kSessionA, kCloseSeq1),
+               "Second consumeHadRetry must return false");
+        expect(tracker.attemptsFor(kSessionA, kCloseSeq1) == kMaxPreparingHudPlacementRecoveries,
+               "consumeHadRetry must preserve attempts count");
+
+        // Switching sessionId resets attempts and hadRetry
+        expect(tracker.tryConsume(kSessionB, kCloseSeq1, kMaxPreparingHudPlacementRecoveries),
+               "Switching sessionId must reset attempts and allow new consumption");
+        expect(tracker.attemptsFor(kSessionB, kCloseSeq1) == 1
+               && tracker.attemptsFor(kSessionA, kCloseSeq1) == 0
+               && tracker.hadRetry,
+               "Switching sessionId must track new session with attempts=1 and hadRetry=true");
+
+        // Switching closeSeq resets attempts and hadRetry even after prior closeSeq is exhausted
+        for (int attempt = 2; attempt <= kMaxPreparingHudPlacementRecoveries; ++attempt) {
+            expect(tracker.tryConsume(kSessionB, kCloseSeq1, kMaxPreparingHudPlacementRecoveries),
+                   "Remaining attempts on SessionB/closeSeq1 must succeed");
+        }
+        expect(!tracker.tryConsume(kSessionB, kCloseSeq1, kMaxPreparingHudPlacementRecoveries),
+               "Exhausted SessionB/closeSeq1 must reject further attempts");
+        expect(tracker.tryConsume(kSessionB, kCloseSeq2, kMaxPreparingHudPlacementRecoveries),
+               "Switching closeSeq must reset attempts and allow consumption");
+        expect(tracker.attemptsFor(kSessionB, kCloseSeq2) == 1
+               && tracker.attemptsFor(kSessionB, kCloseSeq1) == 0
+               && !tracker.consumeHadRetry(kSessionB, kCloseSeq1)
+               && tracker.consumeHadRetry(kSessionB, kCloseSeq2)
+               && !tracker.consumeHadRetry(kSessionB, kCloseSeq2),
+               "Switching closeSeq must reset attempts and hadRetry cleanly");
+
+        // clear() resets all fields
+        expect(tracker.tryConsume(kSessionB, kCloseSeq2, kMaxPreparingHudPlacementRecoveries),
+               "Setup attempt before clear() must succeed");
+        tracker.clear();
+        expect(tracker.sessionId == 0u && tracker.closeSeq == 0u && tracker.attempts == 0 && !tracker.hadRetry
+               && tracker.attemptsFor(kSessionB, kCloseSeq2) == 0
+               && !tracker.consumeHadRetry(kSessionB, kCloseSeq2),
+               "clear() must reset all PreparingHudRecoveryTracker fields");
+    }
+
+    // 5. shouldAttachHudDiagnosticToSession & formatHudPlacementDiagnosticJson
+    {
+        static_assert(!shouldAttachHudDiagnosticToSession(0u, 0u));
+        static_assert(!shouldAttachHudDiagnosticToSession(0u, 1u));
+        static_assert(!shouldAttachHudDiagnosticToSession(1u, 0u));
+        static_assert(!shouldAttachHudDiagnosticToSession(1u, 2u));
+        static_assert(shouldAttachHudDiagnosticToSession(2u, 2u));
+
+        expect(!shouldAttachHudDiagnosticToSession(0u, 0u)
+               && !shouldAttachHudDiagnosticToSession(0u, 1u)
+               && !shouldAttachHudDiagnosticToSession(1u, 0u)
+               && !shouldAttachHudDiagnosticToSession(1u, 2u),
+               "shouldAttachHudDiagnosticToSession must reject zero or mismatched session IDs");
+        expect(shouldAttachHudDiagnosticToSession(2u, 2u),
+               "shouldAttachHudDiagnosticToSession must accept matching non-zero session IDs");
+
+        constexpr std::wstring_view kSessionId = L"133700000000000000-4242-2";
+        constexpr std::string_view kRelativeToLockField = "\"relative_to_lock_ms\"";
+        constexpr ULONGLONG kElapsedNoRelMs = 123u;
+        constexpr DWORD kRevealElapsedSampleMs = 46u;
+        constexpr int kRecoveryAttemptSample = 1;
+
+        // Exact JSON string without relative_to_lock_ms
+        {
+            HudPlacementDiagnostic diag{};
+            diag.outcome = HudPlacementOutcome::retryReveal;
+            diag.site = HudPlacementSite::finishPostRender;
+            diag.visible = true;
+            diag.iconic = false;
+            diag.cloaked = true;
+            diag.cloakedValue = kDwmCloakQueryFailedSentinel;
+            diag.presence = VirtualDesktopPresence::notTrackedByShell;
+            diag.vdmHr = TYPE_E_ELEMENTNOTFOUND;
+            diag.topmost = false;
+            diag.revealElapsedMs = kRevealElapsedSampleMs;
+            diag.recoveryAttempt = kRecoveryAttemptSample;
+
+            const std::string expected =
+                "{\"session\":\"133700000000000000-4242-2\",\"elapsed_ms\":123,\"phase\":\"preparing\","
+                "\"event\":\"hud_placement_diagnostic\",\"outcome\":\"retry_reveal\","
+                "\"site\":\"finish_post_render\",\"visible\":true,\"iconic\":false,\"cloaked\":true,"
+                "\"cloaked_value\":4294967295,\"presence\":\"not_tracked\",\"vdm_hr\":\"0x8002802b\","
+                "\"topmost\":false,\"reveal_elapsed_ms\":46,\"recovery_attempt\":1}\n";
+            const std::string actual = formatHudPlacementDiagnosticJson(
+                kSessionId, kElapsedNoRelMs, std::nullopt, Phase::preparing, diag);
+            expect(actual == expected && actual.find(kRelativeToLockField) == std::string::npos,
+                   "formatHudPlacementDiagnosticJson exact mismatch without relative_to_lock_ms");
+        }
+
+        // Exact JSON string WITH relative_to_lock_ms (negative and positive values)
+        {
+            constexpr ULONGLONG kElapsedNegRelMs = 710u;
+            constexpr ULONGLONG kElapsedPosRelMs = 1250u;
+            constexpr std::int64_t kNegativeRelativeMs = -15;
+            constexpr std::int64_t kPositiveRelativeMs = 500;
+            constexpr DWORD kFailedRevealElapsedMs = 700u;
+            constexpr int kFailedRecoveryAttempt = 6;
+
+            HudPlacementDiagnostic diag{};
+            diag.outcome = HudPlacementOutcome::failed;
+            diag.site = HudPlacementSite::veilSettleHudLost;
+            diag.visible = false;
+            diag.iconic = true;
+            diag.cloaked = false;
+            diag.cloakedValue = 0u;
+            diag.presence = VirtualDesktopPresence::onOtherDesktop;
+            diag.vdmHr = S_OK;
+            diag.topmost = true;
+            diag.revealElapsedMs = kFailedRevealElapsedMs;
+            diag.recoveryAttempt = kFailedRecoveryAttempt;
+
+            const std::string expectedNeg =
+                "{\"session\":\"133700000000000000-4242-2\",\"elapsed_ms\":710,\"relative_to_lock_ms\":-15,"
+                "\"phase\":\"preparing\",\"event\":\"hud_placement_diagnostic\",\"outcome\":\"failed\","
+                "\"site\":\"veil_settle_hud_lost\",\"visible\":false,\"iconic\":true,\"cloaked\":false,"
+                "\"cloaked_value\":0,\"presence\":\"on_other\",\"vdm_hr\":\"0x00000000\","
+                "\"topmost\":true,\"reveal_elapsed_ms\":700,\"recovery_attempt\":6}\n";
+            const std::string actualNeg = formatHudPlacementDiagnosticJson(
+                kSessionId, kElapsedNegRelMs, kNegativeRelativeMs, Phase::preparing, diag);
+            expect(actualNeg == expectedNeg,
+                   "formatHudPlacementDiagnosticJson exact mismatch with negative relative_to_lock_ms");
+
+            const std::string expectedPos =
+                "{\"session\":\"133700000000000000-4242-2\",\"elapsed_ms\":1250,\"relative_to_lock_ms\":500,"
+                "\"phase\":\"locked\",\"event\":\"hud_placement_diagnostic\",\"outcome\":\"failed\","
+                "\"site\":\"veil_settle_hud_lost\",\"visible\":false,\"iconic\":true,\"cloaked\":false,"
+                "\"cloaked_value\":0,\"presence\":\"on_other\",\"vdm_hr\":\"0x00000000\","
+                "\"topmost\":true,\"reveal_elapsed_ms\":700,\"recovery_attempt\":6}\n";
+            const std::string actualPos = formatHudPlacementDiagnosticJson(
+                kSessionId, kElapsedPosRelMs, kPositiveRelativeMs, Phase::locked, diag);
+            expect(actualPos == expectedPos,
+                   "formatHudPlacementDiagnosticJson exact mismatch with positive relative_to_lock_ms");
+        }
+
+        // Escaped sessionId containing quote, backslash, and control character 0x07
+        {
+            constexpr std::wstring_view kEscapedSessionId = L"s\"\\a\x07";
+            constexpr ULONGLONG kEscapedElapsedMs = 5u;
+
+            HudPlacementDiagnostic diag{};
+            diag.outcome = HudPlacementOutcome::recovered;
+            diag.site = HudPlacementSite::finishPreRender;
+            diag.visible = true;
+            diag.iconic = false;
+            diag.cloaked = false;
+            diag.cloakedValue = 0u;
+            diag.presence = VirtualDesktopPresence::onCurrent;
+            diag.vdmHr = S_OK;
+            diag.topmost = true;
+            diag.revealElapsedMs = 12u;
+            diag.recoveryAttempt = 2;
+
+            const std::string expected =
+                "{\"session\":\"s\\\"\\\\a\\u0007\",\"elapsed_ms\":5,\"phase\":\"preparing\","
+                "\"event\":\"hud_placement_diagnostic\",\"outcome\":\"recovered\","
+                "\"site\":\"finish_pre_render\",\"visible\":true,\"iconic\":false,\"cloaked\":false,"
+                "\"cloaked_value\":0,\"presence\":\"on_current\",\"vdm_hr\":\"0x00000000\","
+                "\"topmost\":true,\"reveal_elapsed_ms\":12,\"recovery_attempt\":2}\n";
+            const std::string actual = formatHudPlacementDiagnosticJson(
+                kEscapedSessionId, kEscapedElapsedMs, std::nullopt, Phase::preparing, diag);
+            expect(actual == expected,
+                   "formatHudPlacementDiagnosticJson must escape quotes, backslashes, and control chars in sessionId");
+        }
+
+        // Exhaustive enum name serialization: all 3 outcomes, all 11 sites, all 4 virtual desktop presences
+        {
+            constexpr ULONGLONG kEnumCheckElapsedMs = 10u;
+
+            struct OutcomeCase {
+                HudPlacementOutcome outcome;
+                const char* expectedName;
+            };
+            constexpr OutcomeCase kOutcomeCases[] = {
+                {HudPlacementOutcome::retryReveal, "retry_reveal"},
+                {HudPlacementOutcome::recovered, "recovered"},
+                {HudPlacementOutcome::failed, "failed"}
+            };
+            for (const auto& oc : kOutcomeCases) {
+                HudPlacementDiagnostic diag{};
+                diag.outcome = oc.outcome;
+                diag.site = HudPlacementSite::finishPostRender;
+                diag.presence = VirtualDesktopPresence::onCurrent;
+                const std::string expected =
+                    std::string("{\"session\":\"133700000000000000-4242-2\",\"elapsed_ms\":10,\"phase\":\"preparing\","
+                                "\"event\":\"hud_placement_diagnostic\",\"outcome\":\"")
+                    + oc.expectedName
+                    + "\",\"site\":\"finish_post_render\",\"visible\":false,\"iconic\":false,\"cloaked\":false,"
+                      "\"cloaked_value\":0,\"presence\":\"on_current\",\"vdm_hr\":\"0x00000000\","
+                      "\"topmost\":false,\"reveal_elapsed_ms\":0,\"recovery_attempt\":0}\n";
+                const std::string actual = formatHudPlacementDiagnosticJson(
+                    kSessionId, kEnumCheckElapsedMs, std::nullopt, Phase::preparing, diag);
+                expect(actual == expected, "formatHudPlacementDiagnosticJson HudPlacementOutcome name mismatch");
+            }
+
+            struct SiteCase {
+                HudPlacementSite site;
+                const char* expectedName;
+            };
+            constexpr SiteCase kSiteCases[] = {
+                {HudPlacementSite::finishPreRender, "finish_pre_render"},
+                {HudPlacementSite::finishPostRender, "finish_post_render"},
+                {HudPlacementSite::revealDeadline, "reveal_deadline"},
+                {HudPlacementSite::revealTimer, "reveal_timer"},
+                {HudPlacementSite::applySnapshotPre, "apply_snapshot_pre"},
+                {HudPlacementSite::applySnapshotPost, "apply_snapshot_post"},
+                {HudPlacementSite::verifyPreRender, "verify_pre_render"},
+                {HudPlacementSite::verifyPostRender, "verify_post_render"},
+                {HudPlacementSite::renderVerify, "render_verify"},
+                {HudPlacementSite::veilSettleHudLost, "veil_settle_hud_lost"},
+                {HudPlacementSite::lockedTrayOpen, "locked_tray_open"}
+            };
+            for (const auto& sc : kSiteCases) {
+                HudPlacementDiagnostic diag{};
+                diag.outcome = HudPlacementOutcome::failed;
+                diag.site = sc.site;
+                diag.presence = VirtualDesktopPresence::onCurrent;
+                const std::string expected =
+                    std::string("{\"session\":\"133700000000000000-4242-2\",\"elapsed_ms\":10,\"phase\":\"preparing\","
+                                "\"event\":\"hud_placement_diagnostic\",\"outcome\":\"failed\",\"site\":\"")
+                    + sc.expectedName
+                    + "\",\"visible\":false,\"iconic\":false,\"cloaked\":false,"
+                      "\"cloaked_value\":0,\"presence\":\"on_current\",\"vdm_hr\":\"0x00000000\","
+                      "\"topmost\":false,\"reveal_elapsed_ms\":0,\"recovery_attempt\":0}\n";
+                const std::string actual = formatHudPlacementDiagnosticJson(
+                    kSessionId, kEnumCheckElapsedMs, std::nullopt, Phase::preparing, diag);
+                expect(actual == expected, "formatHudPlacementDiagnosticJson HudPlacementSite name mismatch");
+            }
+
+            struct PresenceCase {
+                VirtualDesktopPresence presence;
+                const char* expectedName;
+            };
+            constexpr PresenceCase kPresenceCases[] = {
+                {VirtualDesktopPresence::onCurrent, "on_current"},
+                {VirtualDesktopPresence::onOtherDesktop, "on_other"},
+                {VirtualDesktopPresence::notTrackedByShell, "not_tracked"},
+                {VirtualDesktopPresence::comError, "com_error"}
+            };
+            for (const auto& pc : kPresenceCases) {
+                HudPlacementDiagnostic diag{};
+                diag.outcome = HudPlacementOutcome::failed;
+                diag.site = HudPlacementSite::finishPostRender;
+                diag.presence = pc.presence;
+                const std::string expected =
+                    std::string("{\"session\":\"133700000000000000-4242-2\",\"elapsed_ms\":10,\"phase\":\"preparing\","
+                                "\"event\":\"hud_placement_diagnostic\",\"outcome\":\"failed\","
+                                "\"site\":\"finish_post_render\",\"visible\":false,\"iconic\":false,\"cloaked\":false,"
+                                "\"cloaked_value\":0,\"presence\":\"")
+                    + pc.expectedName
+                    + "\",\"vdm_hr\":\"0x00000000\",\"topmost\":false,\"reveal_elapsed_ms\":0,\"recovery_attempt\":0}\n";
+                const std::string actual = formatHudPlacementDiagnosticJson(
+                    kSessionId, kEnumCheckElapsedMs, std::nullopt, Phase::preparing, diag);
+                expect(actual == expected, "formatHudPlacementDiagnosticJson VirtualDesktopPresence name mismatch");
+            }
+        }
+    }
+}
+
 void testProductionTextFitAndHighContrast() {
     IDWriteFactory* rawFactory = nullptr;
     expect(SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
@@ -2943,8 +3509,9 @@ int main() {
         testRenderedShaderOrbAndFrostedBlur();
         testWindowPlacementAndVirtualDesktopHelpers();
         testVirtualDesktopRevealVeilAndCancelPayload();
+        testFinishResumeAndHudPlacementDiagnostics();
         testProductionTextFitAndHighContrast();
-        std::cout << "All KeyboardClean unit checks passed (session, settings, close-gate, autostart, layout, contrast, rendered-shader, frosted-orb, placement, reveal-veil-cancel, text-fit-hc)\n";
+        std::cout << "All KeyboardClean unit checks passed (session, settings, close-gate, autostart, layout, contrast, rendered-shader, frosted-orb, placement, reveal-veil-cancel, finish-resume-diag, text-fit-hc)\n";
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';
         return 1;

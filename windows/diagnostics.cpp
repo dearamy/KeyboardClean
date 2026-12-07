@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <locale>
 #include <mutex>
 #include <sstream>
 #include <thread>
@@ -19,7 +20,14 @@ constexpr std::uintmax_t totalLimit = 10 * 1024 * 1024;
 constexpr std::uintmax_t sessionLimit = 512 * 1024;
 constexpr size_t queueLimit = 1024;
 constexpr ULONGLONG eventGrace = 1000;
+constexpr char kLowerHexDigits[] = "0123456789abcdef";
+constexpr unsigned int kHresultHexDigits = 8;
+constexpr std::uint32_t kHexNibbleMask = 0xFu;
 thread_local Diagnostics* observer = nullptr;
+
+constexpr const char* jsonBool(bool value) noexcept {
+    return value ? "true" : "false";
+}
 
 const char* phaseName(Phase phase) {
     switch (phase) {
@@ -61,6 +69,53 @@ const char* failureStageName(RenderFailureStage stage) {
     }
 }
 
+const char* hudPlacementOutcomeName(HudPlacementOutcome outcome) noexcept {
+    switch (outcome) {
+    case HudPlacementOutcome::retryReveal: return "retry_reveal";
+    case HudPlacementOutcome::recovered: return "recovered";
+    case HudPlacementOutcome::failed:
+    default: return "failed";
+    }
+}
+
+const char* hudPlacementSiteName(HudPlacementSite site) noexcept {
+    switch (site) {
+    case HudPlacementSite::finishPreRender: return "finish_pre_render";
+    case HudPlacementSite::finishPostRender: return "finish_post_render";
+    case HudPlacementSite::revealDeadline: return "reveal_deadline";
+    case HudPlacementSite::revealTimer: return "reveal_timer";
+    case HudPlacementSite::applySnapshotPre: return "apply_snapshot_pre";
+    case HudPlacementSite::applySnapshotPost: return "apply_snapshot_post";
+    case HudPlacementSite::verifyPreRender: return "verify_pre_render";
+    case HudPlacementSite::verifyPostRender: return "verify_post_render";
+    case HudPlacementSite::renderVerify: return "render_verify";
+    case HudPlacementSite::veilSettleHudLost: return "veil_settle_hud_lost";
+    case HudPlacementSite::lockedTrayOpen: return "locked_tray_open";
+    default: return "unknown";
+    }
+}
+
+const char* virtualDesktopPresenceName(VirtualDesktopPresence presence) noexcept {
+    switch (presence) {
+    case VirtualDesktopPresence::onCurrent: return "on_current";
+    case VirtualDesktopPresence::onOtherDesktop: return "on_other";
+    case VirtualDesktopPresence::notTrackedByShell: return "not_tracked";
+    case VirtualDesktopPresence::comError:
+    default: return "com_error";
+    }
+}
+
+std::string formatHresultHex(HRESULT hr) {
+    const auto bits = static_cast<std::uint32_t>(hr);
+    std::string out = "0x";
+    out.reserve(out.size() + kHresultHexDigits);
+    for (unsigned int digit = kHresultHexDigits; digit > 0; --digit) {
+        const unsigned int shift = (digit - 1u) * kBitsPerHexNibble;
+        out += kLowerHexDigits[(bits >> shift) & kHexNibbleMask];
+    }
+    return out;
+}
+
 fs::path logDirectory() {
     wchar_t* path = nullptr;
     if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &path))) return {};
@@ -78,13 +133,12 @@ std::string jsonString(std::wstring_view value) {
     std::string utf8(static_cast<size_t>(size), '\0');
     WideCharToMultiByte(CP_UTF8, 0, value.data(), srcLen, utf8.data(), size, nullptr, nullptr);
     std::string result = "\"";
-    constexpr char hex[] = "0123456789abcdef";
     for (unsigned char ch : utf8) {
         if (ch == '"' || ch == '\\') result += '\\';
         if (ch < 0x20) {
             result += "\\u00";
-            result += hex[ch >> 4];
-            result += hex[ch & 0xf];
+            result += kLowerHexDigits[ch >> kBitsPerHexNibble];
+            result += kLowerHexDigits[ch & kHexNibbleMask];
         } else {
             result += static_cast<char>(ch);
         }
@@ -143,7 +197,7 @@ std::vector<StoredLog> prune(const fs::path& directory, std::uintmax_t reserve =
     return logs;
 }
 
-enum class EntryType { start, phase, end, count, rawCount, show, foreground };
+enum class EntryType { start, phase, end, count, rawCount, show, foreground, hudPlacement };
 struct Session {
     std::wstring id;
     ULONGLONG start;
@@ -154,6 +208,7 @@ struct Session {
     std::uintmax_t bytes = 0;
     bool available = false;
     bool rawObserverReady = false;
+    std::uint32_t workerSessionId = 0;
 };
 
 struct Entry {
@@ -168,17 +223,22 @@ struct Entry {
     ULONGLONG lockTime = 0;
     ULONGLONG duration = 0;
     RenderFailureStage failureStage = RenderFailureStage::none;
+    HudPlacementDiagnostic hudPlacement{};
 };
 
 std::string serialize(const Entry& entry, bool incomplete) {
     const Session& session = *entry.session;
-    if (entry.type == EntryType::end) {
+    if (entry.type == EntryType::end || entry.type == EntryType::hudPlacement) {
         const std::optional<std::int64_t> relativeToLockMs = entry.lockTime
             ? std::optional<std::int64_t>(static_cast<std::int64_t>(entry.time)
                                           - static_cast<std::int64_t>(entry.lockTime))
             : std::nullopt;
-        return formatSessionEndJson(session.id, entry.time - session.start,
-                                    relativeToLockMs, entry.issue, entry.failureStage, incomplete);
+        if (entry.type == EntryType::end) {
+            return formatSessionEndJson(session.id, entry.time - session.start,
+                                        relativeToLockMs, entry.issue, entry.failureStage, incomplete);
+        }
+        return formatHudPlacementDiagnosticJson(session.id, entry.time - session.start,
+                                                relativeToLockMs, entry.phase, entry.hudPlacement);
     }
     std::ostringstream row;
     row << "{\"session\":" << jsonString(session.id)
@@ -228,6 +288,35 @@ std::string serialize(const Entry& entry, bool incomplete) {
     row << "}\n";
     return row.str();
 }
+}
+
+std::string formatHudPlacementDiagnosticJson(std::wstring_view sessionId,
+                                             ULONGLONG elapsedMs,
+                                             std::optional<std::int64_t> relativeToLockMs,
+                                             Phase phase,
+                                             const HudPlacementDiagnostic& diag) {
+    std::ostringstream row;
+    row.imbue(std::locale::classic());
+    row << "{\"session\":" << jsonString(sessionId)
+        << ",\"elapsed_ms\":" << elapsedMs;
+    if (relativeToLockMs) {
+        row << ",\"relative_to_lock_ms\":" << *relativeToLockMs;
+    }
+    row << ",\"phase\":\"" << phaseName(phase) << '"'
+        << ",\"event\":\"hud_placement_diagnostic\""
+        << ",\"outcome\":\"" << hudPlacementOutcomeName(diag.outcome) << '"'
+        << ",\"site\":\"" << hudPlacementSiteName(diag.site) << '"'
+        << ",\"visible\":" << jsonBool(diag.visible)
+        << ",\"iconic\":" << jsonBool(diag.iconic)
+        << ",\"cloaked\":" << jsonBool(diag.cloaked)
+        << ",\"cloaked_value\":" << static_cast<std::uint32_t>(diag.cloakedValue)
+        << ",\"presence\":\"" << virtualDesktopPresenceName(diag.presence) << '"'
+        << ",\"vdm_hr\":\"" << formatHresultHex(diag.vdmHr) << '"'
+        << ",\"topmost\":" << jsonBool(diag.topmost)
+        << ",\"reveal_elapsed_ms\":" << static_cast<std::uint32_t>(diag.revealElapsedMs)
+        << ",\"recovery_attempt\":" << diag.recoveryAttempt
+        << "}\n";
+    return row.str();
 }
 
 std::string formatSessionEndJson(std::wstring_view sessionId,
@@ -416,7 +505,8 @@ void Diagnostics::shutdown() {
 }
 
 void Diagnostics::transition(Phase phase, LockTargets targets, Issue issue,
-                             RenderFailureStage failureStage) noexcept {
+                             RenderFailureStage failureStage,
+                             std::uint32_t sessionId) noexcept {
     try {
         const auto now = GetTickCount64();
         std::lock_guard lock(state_->mutex);
@@ -431,6 +521,7 @@ void Diagnostics::transition(Phase phase, LockTargets targets, Issue issue,
             state_->notify();
             active = std::make_shared<Session>(Session{id, now, targets});
             active->rawObserverReady = state_->rawReady;
+            active->workerSessionId = sessionId;
             state_->enqueue({active, EntryType::start, now, phase});
         } else if (active) {
             if (phase == Phase::locked) {
@@ -451,6 +542,21 @@ void Diagnostics::transition(Phase phase, LockTargets targets, Issue issue,
                 entry.failureStage = failureStage;
                 state_->enqueue(std::move(entry));
             }
+        }
+    } catch (...) {
+        state_->setIncomplete();
+    }
+}
+
+void Diagnostics::hudPlacementDiagnostic(std::uint32_t sessionId, Phase phase,
+                                         const HudPlacementDiagnostic& diag) noexcept {
+    try {
+        std::lock_guard lock(state_->mutex);
+        if (state_->active
+            && shouldAttachHudDiagnosticToSession(state_->active->workerSessionId, sessionId)) {
+            Entry entry{state_->active, EntryType::hudPlacement, GetTickCount64(), phase};
+            entry.hudPlacement = diag;
+            state_->enqueue(std::move(entry));
         }
     } catch (...) {
         state_->setIncomplete();

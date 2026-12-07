@@ -63,6 +63,7 @@ bool snapshotsEqual(const InputSnapshot& a, const InputSnapshot& b) {
         && a.sessionId == b.sessionId && a.sessionMonitor == b.sessionMonitor
         && a.sessionStartCancelToken == b.sessionStartCancelToken
         && a.ackedCancelToken == b.ackedCancelToken
+        && a.hudConfirmed == b.hudConfirmed
         && a.startShortcutAvailable == b.startShortcutAvailable
         && a.recordingActive == b.recordingActive
         && a.recordingPreviewMods == b.recordingPreviewMods
@@ -645,6 +646,7 @@ void InputWorker::publishAt(Clock::time_point now, bool force) {
     next.sessionMonitor = (phase_ == Phase::ready) ? nullptr : sessionMonitor_;
     next.sessionStartCancelToken = sessionStartCancelToken_;
     next.ackedCancelToken = lastCancelToken_;
+    next.hudConfirmed = (phase_ == Phase::preparing && pendingVerifySeq_ != 0 && confirmedVerifySeq_ == pendingVerifySeq_);
     next.startShortcutAvailable = !startConflict_;
     next.recordingActive = recordingActive_ && !recordingPendingStop_;
     next.recordingPreviewMods = recordingPreviewMods_;
@@ -656,7 +658,7 @@ void InputWorker::publishAt(Clock::time_point now, bool force) {
 
     if (lastLoggedPhase_ != phase_) {
         lastLoggedPhase_ = phase_;
-        diagnostics_.transition(phase_, sessionTargets_, issue_, renderFailureStage_);
+        diagnostics_.transition(phase_, sessionTargets_, issue_, renderFailureStage_, currentSessionId_);
         if (phase_ == Phase::locked) {
             countStart_ = GetTickCount64();
         } else if (phase_ == Phase::ready) {

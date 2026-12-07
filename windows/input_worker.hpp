@@ -28,6 +28,7 @@ struct InputSnapshot {
     HMONITOR sessionMonitor = nullptr;
     std::uint32_t sessionStartCancelToken = 0;
     std::uint32_t ackedCancelToken = 0;
+    bool hudConfirmed = false;
     bool startShortcutAvailable = true;
 
     // Synchronized shortcut recording & commit state (owned by worker thread)

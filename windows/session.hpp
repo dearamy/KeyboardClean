@@ -371,6 +371,50 @@ struct StashedHudVerify {
     }
 };
 
+struct PreparingHudRecoveryTracker {
+    std::uint32_t sessionId = 0;
+    std::uint32_t closeSeq = 0;
+    int attempts = 0;
+    bool hadRetry = false;
+
+    [[nodiscard]] bool tryConsume(std::uint32_t sid, std::uint32_t cSeq, int maxAttempts) noexcept {
+        if (sid == 0 || maxAttempts <= 0) {
+            return false;
+        }
+        if (sessionId != sid || closeSeq != cSeq) {
+            sessionId = sid;
+            closeSeq = cSeq;
+            attempts = 0;
+            hadRetry = false;
+        }
+        if (attempts >= maxAttempts) {
+            return false;
+        }
+        ++attempts;
+        hadRetry = true;
+        return true;
+    }
+
+    [[nodiscard]] bool consumeHadRetry(std::uint32_t sid, std::uint32_t cSeq) noexcept {
+        if (sid == 0 || sessionId != sid || closeSeq != cSeq || !hadRetry) {
+            return false;
+        }
+        hadRetry = false;
+        return true;
+    }
+
+    [[nodiscard]] int attemptsFor(std::uint32_t sid, std::uint32_t cSeq) const noexcept {
+        return (sid != 0 && sessionId == sid && closeSeq == cSeq) ? attempts : 0;
+    }
+
+    void clear() noexcept {
+        sessionId = 0;
+        closeSeq = 0;
+        attempts = 0;
+        hadRetry = false;
+    }
+};
+
 class Timeline {
 public:
     Timeline(LockTargets targets, Shortcut shortcut, Clock::time_point now,

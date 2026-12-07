@@ -28,6 +28,9 @@ inline constexpr int kVirtualDesktopMaxRegistryMoveRetries = 4;
 inline constexpr DWORD kVeilSettleDeadlineMs = 300;
 inline constexpr DWORD kVeilInitialSettleMs = 45;
 inline constexpr DWORD kVeilMoveFallbackAfterMs = 120;
+inline constexpr int kMaxFinishRevealRecoveries = 6;
+inline constexpr int kMaxPreparingHudPlacementRecoveries = 2;
+inline constexpr DWORD kDwmCloakQueryFailedSentinel = 0xFFFFFFFFu;
 
 inline constexpr std::size_t kBareGuidLength = 36;
 inline constexpr std::size_t kBracedGuidLength = 38;
@@ -210,6 +213,7 @@ enum class RevealStepAction {
     migrateRegistry,
     advanceProbe,
     migrateProbe,
+    reprobeDesktop,
     wait
 };
 
@@ -238,7 +242,24 @@ struct RevealProgress {
     bool hasMoveTargetGuid = false;
     GUID moveTargetGuid{};
     RevealMoveSource moveSource = RevealMoveSource::none;
+    bool requireDestinationGuidProof = false;
+    bool reprobedAfterMove = false;
 };
+
+[[nodiscard]] constexpr bool isRevealDestinationSatisfied(
+    const RevealProgress& prog,
+    bool hasActualDesktopGuid,
+    const GUID& actualDesktopGuid) noexcept {
+    const bool supersededByProbe = prog.probeSucceeded && prog.moveSource != RevealMoveSource::probe;
+    if (supersededByProbe) {
+        return false;
+    }
+    if (prog.hasMoveTargetGuid) {
+        return hasActualDesktopGuid && guidsEqual(actualDesktopGuid, prog.moveTargetGuid);
+    }
+    return !prog.requireDestinationGuidProof
+        || (hasActualDesktopGuid && !isNullGuid(actualDesktopGuid));
+}
 
 [[nodiscard]] constexpr RevealStepAction evaluateRevealStep(
     const RevealObservation& obs, const RevealProgress& prog) noexcept {
@@ -248,9 +269,7 @@ struct RevealProgress {
 
     const bool supersededByProbe = prog.probeSucceeded && prog.moveSource != RevealMoveSource::probe;
     const bool mainActive = isMainWindowActiveOnDesktop(obs.visible, obs.iconic, obs.cloaked, obs.presence);
-    const bool destGuidSatisfied = !supersededByProbe
-        && (!prog.hasMoveTargetGuid
-            || (obs.hasActualDesktopGuid && guidsEqual(obs.actualDesktopGuid, prog.moveTargetGuid)));
+    const bool destGuidSatisfied = isRevealDestinationSatisfied(prog, obs.hasActualDesktopGuid, obs.actualDesktopGuid);
     if (mainActive && destGuidSatisfied) {
         return (prog.requireTopmost && !obs.isTopmost)
             ? RevealStepAction::promoteTopmost
@@ -289,6 +308,13 @@ struct RevealProgress {
             return RevealStepAction::wait;
         }
         if (prog.moveSource == RevealMoveSource::probe) {
+            const bool probeTargetConfirmedOffDesktop = (obs.presence == VirtualDesktopPresence::onOtherDesktop
+                && !prog.reprobedAfterMove
+                && obs.moveElapsedMs >= kVirtualDesktopWrongGuidBailoutMs
+                && (!obs.hasActualDesktopGuid || guidsEqual(obs.actualDesktopGuid, prog.moveTargetGuid)));
+            if (probeTargetConfirmedOffDesktop) {
+                return RevealStepAction::reprobeDesktop;
+            }
             return RevealStepAction::wait;
         }
         return RevealStepAction::wait;
@@ -327,6 +353,28 @@ struct RevealProgress {
     }
 
     return RevealStepAction::wait;
+}
+
+[[nodiscard]] constexpr bool canResumeRevealFromFinish(
+    DWORD elapsedMs, int finishRecoveryAttempts) noexcept {
+    return elapsedMs < kVirtualDesktopRevealDeadlineMs
+        && finishRecoveryAttempts < kMaxFinishRevealRecoveries;
+}
+
+[[nodiscard]] constexpr RevealProgress prepareProgressForFinishResume(
+    RevealProgress prog, VirtualDesktopPresence obsPresence) noexcept {
+    if (obsPresence == VirtualDesktopPresence::onOtherDesktop) {
+        prog.requireDestinationGuidProof = true;
+        if (prog.hasMoveTargetGuid) {
+            prog.hasMoveTargetGuid = false;
+            prog.moveTargetGuid = {};
+            prog.moveSource = RevealMoveSource::none;
+            prog.probeFinished = false;
+            prog.probeSucceeded = false;
+            prog.probeMoveExhausted = false;
+        }
+    }
+    return prog;
 }
 
 enum class VeilSettleAction {
