@@ -18,6 +18,7 @@ namespace {
 namespace fs = std::filesystem;
 constexpr std::uintmax_t totalLimit = 10 * 1024 * 1024;
 constexpr std::uintmax_t sessionLimit = 512 * 1024;
+constexpr std::uintmax_t kSessionEndRowReserveBytes = 512;
 constexpr size_t queueLimit = 1024;
 constexpr ULONGLONG eventGrace = 1000;
 constexpr char kLowerHexDigits[] = "0123456789abcdef";
@@ -411,7 +412,7 @@ struct Diagnostics::State {
                         output.open(path, std::ios::binary | std::ios::app);
                 }
                 const auto line = serialize(entry, incomplete.load());
-                const auto limit = entry.type == EntryType::end ? sessionLimit : sessionLimit - 512;
+                const auto limit = entry.type == EntryType::end ? sessionLimit : sessionLimit - kSessionEndRowReserveBytes;
                 if (!output || !output.is_open() || session->bytes + line.size() > limit) {
                     setIncomplete();
                     continue;

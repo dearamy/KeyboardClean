@@ -261,6 +261,18 @@ struct RevealProgress {
         || (hasActualDesktopGuid && !isNullGuid(actualDesktopGuid));
 }
 
+[[nodiscard]] constexpr bool hasConsistentDesktopProvenance(
+    bool preRenderHasGuid,
+    const GUID& preRenderGuid,
+    bool postRenderHasGuid,
+    const GUID& postRenderGuid) noexcept {
+    return preRenderHasGuid
+        && postRenderHasGuid
+        && !isNullGuid(preRenderGuid)
+        && !isNullGuid(postRenderGuid)
+        && guidsEqual(preRenderGuid, postRenderGuid);
+}
+
 [[nodiscard]] constexpr RevealStepAction evaluateRevealStep(
     const RevealObservation& obs, const RevealProgress& prog) noexcept {
     if (obs.elapsedMs >= kVirtualDesktopRevealDeadlineMs) {
@@ -362,7 +374,12 @@ struct RevealProgress {
 }
 
 [[nodiscard]] constexpr RevealProgress prepareProgressForFinishResume(
-    RevealProgress prog, VirtualDesktopPresence obsPresence) noexcept {
+    RevealProgress prog,
+    VirtualDesktopPresence obsPresence,
+    bool missingOrChangedProvenance = false) noexcept {
+    if (missingOrChangedProvenance) {
+        prog.requireDestinationGuidProof = true;
+    }
     if (obsPresence == VirtualDesktopPresence::onOtherDesktop) {
         prog.requireDestinationGuidProof = true;
         if (prog.hasMoveTargetGuid) {

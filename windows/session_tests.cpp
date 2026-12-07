@@ -2865,6 +2865,56 @@ void testFinishResumeAndHudPlacementDiagnostics() {
                    "onOtherDesktop finish resume with moveTargetGuid must preserve bootstrap, attempt counters, and reprobedAfterMove");
         }
 
+        // hasConsistentDesktopProvenance
+        {
+            static_assert(!hasConsistentDesktopProvenance(false, kDesktop1, false, kDesktop1));
+            static_assert(!hasConsistentDesktopProvenance(false, kDesktop1, true, kDesktop1));
+            static_assert(!hasConsistentDesktopProvenance(true, kDesktop1, false, kDesktop1));
+            static_assert(!hasConsistentDesktopProvenance(true, kNullGuid, true, kDesktop1));
+            static_assert(!hasConsistentDesktopProvenance(true, kDesktop1, true, kNullGuid));
+            static_assert(!hasConsistentDesktopProvenance(true, kNullGuid, true, kNullGuid));
+            static_assert(!hasConsistentDesktopProvenance(true, kDesktop1, true, kDesktop2));
+            static_assert(hasConsistentDesktopProvenance(true, kDesktop1, true, kDesktop1));
+
+            expect(!hasConsistentDesktopProvenance(false, kDesktop1, false, kDesktop1),
+                   "hasConsistentDesktopProvenance must return false when both GUIDs are missing");
+            expect(!hasConsistentDesktopProvenance(false, kDesktop1, true, kDesktop1),
+                   "hasConsistentDesktopProvenance must return false when pre-render GUID is missing");
+            expect(!hasConsistentDesktopProvenance(true, kDesktop1, false, kDesktop1),
+                   "hasConsistentDesktopProvenance must return false when post-render GUID is missing");
+            expect(!hasConsistentDesktopProvenance(true, kNullGuid, true, kDesktop1),
+                   "hasConsistentDesktopProvenance must return false when pre-render GUID is null");
+            expect(!hasConsistentDesktopProvenance(true, kDesktop1, true, kNullGuid),
+                   "hasConsistentDesktopProvenance must return false when post-render GUID is null");
+            expect(!hasConsistentDesktopProvenance(true, kNullGuid, true, kNullGuid),
+                   "hasConsistentDesktopProvenance must return false when both GUIDs are null");
+            expect(!hasConsistentDesktopProvenance(true, kDesktop1, true, kDesktop2),
+                   "hasConsistentDesktopProvenance must return false when pre/post GUIDs differ");
+            expect(hasConsistentDesktopProvenance(true, kDesktop1, true, kDesktop1),
+                   "hasConsistentDesktopProvenance must return true for identical non-null GUIDs");
+        }
+
+        // missingOrChangedProvenance == true on onCurrent: enables requireDestinationGuidProof while preserving moveTarget/probe state
+        {
+            const RevealProgress resumed =
+                prepareProgressForFinishResume(baseProg, VirtualDesktopPresence::onCurrent, true);
+            expect(resumed.requireDestinationGuidProof,
+                   "onCurrent finish resume with missingOrChangedProvenance must enable requireDestinationGuidProof");
+            expect(resumed.hasMoveTargetGuid == baseProg.hasMoveTargetGuid
+                   && guidsEqual(resumed.moveTargetGuid, baseProg.moveTargetGuid)
+                   && resumed.moveSource == baseProg.moveSource
+                   && resumed.probeFinished == baseProg.probeFinished
+                   && resumed.probeSucceeded == baseProg.probeSucceeded
+                   && resumed.probeMoveExhausted == baseProg.probeMoveExhausted
+                   && resumed.requireTopmost == baseProg.requireTopmost
+                   && resumed.triedNonTopmostBootstrap == baseProg.triedNonTopmostBootstrap
+                   && resumed.registryMoveExhausted == baseProg.registryMoveExhausted
+                   && resumed.registryMoveAttempts == baseProg.registryMoveAttempts
+                   && resumed.probeMoveAttempts == baseProg.probeMoveAttempts
+                   && resumed.reprobedAfterMove == baseProg.reprobedAfterMove,
+                   "onCurrent finish resume with missingOrChangedProvenance must preserve move target and probe state");
+        }
+
         // onOtherDesktop with hasMoveTargetGuid == false: enables GUID proof and preserves probe flags
         {
             RevealProgress noTargetProg = baseProg;

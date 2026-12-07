@@ -301,12 +301,11 @@ void InputWorker::cancel(Issue issue, std::uint32_t closeToken) {
     }
 }
 
-void InputWorker::cancelSession(std::uint32_t sessionId, Issue issue, RenderFailureStage stage) {
-    if (threadId_ && sessionId != 0) {
-        PostThreadMessageW(threadId_, cancelSessionMessage,
-                           static_cast<WPARAM>(sessionId),
-                           static_cast<LPARAM>(packSessionCancelPayload(issue, stage)));
-    }
+bool InputWorker::cancelSession(std::uint32_t sessionId, Issue issue, RenderFailureStage stage) {
+    if (!threadId_ || sessionId == 0) return false;
+    const auto payload = packSessionCancelPayload(issue, stage);
+    return PostThreadMessageW(threadId_, cancelSessionMessage,
+                              static_cast<WPARAM>(sessionId), static_cast<LPARAM>(payload)) != FALSE;
 }
 
 void InputWorker::confirmHudRendered(std::uint32_t sessionId, std::uint32_t verifySeq) {
