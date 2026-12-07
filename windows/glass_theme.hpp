@@ -99,6 +99,7 @@ struct GlassPalette {
     ColorRgba innerSelectedRim;
     ColorRgba controlFill;
     ColorRgba controlHoverFill;
+    ColorRgba keycapFill;
 
     // Translucent primary CTA with localized high-contrast text scrim
     ColorRgba ctaGlassFill;
@@ -148,7 +149,7 @@ struct GlassPalette {
             p.slabShadow = ColorRgba{0, 0, 0, 0};
             p.litEdge = p.backBevel = p.hairlineBorder = winFg;
 
-            p.modeIdleFill = p.controlFill = p.controlHoverFill = btnBg;
+            p.modeIdleFill = p.controlFill = p.controlHoverFill = p.keycapFill = btnBg;
             p.modeSelectedFill = p.modeHoverFill = hiBg;
             p.innerSelectedRim = winFg;
 
@@ -194,6 +195,7 @@ struct GlassPalette {
 
             p.controlFill = ColorRgba::fromHex(0xFFFFFF, p.transparent ? 0.24f : 0.90f);
             p.controlHoverFill = ColorRgba::fromHex(0xFFFFFF, p.transparent ? 0.42f : 0.96f);
+            p.keycapFill = p.controlFill;
 
             // Clean macOS accent pill button + verified contrast tokens
             p.ctaGlassFill = ColorRgba::fromHex(0x0942A0, p.transparent ? 0.96f : 0.98f);
@@ -239,6 +241,7 @@ struct GlassPalette {
 
             p.controlFill = ColorRgba::fromHex(0x191D26, p.transparent ? 0.22f : 0.92f);
             p.controlHoverFill = ColorRgba::fromHex(0x252A36, p.transparent ? 0.30f : 0.96f);
+            p.keycapFill = p.controlFill;
 
             p.ctaGlassFill = ColorRgba::fromHex(0x0942A0, p.transparent ? 0.96f : 0.96f);
             p.ctaGlassHoverFill = ColorRgba::fromHex(0x0D4BAE, p.transparent ? 0.96f : 0.98f);
@@ -280,6 +283,29 @@ struct GlassPalette {
 
 [[nodiscard]] inline ColorRgba selectedCardForegroundColor(const GlassPalette& p, bool secondary = false) noexcept {
     return p.highContrast ? p.textOnAccent : (secondary ? p.textSecondary : p.textPrimary);
+}
+
+inline constexpr float kPressedCardDarkAlphaScale = 0.85f;
+inline constexpr float kPressedCardLightAlphaScale = 0.82f;
+inline constexpr float kPressedCardMinAlpha = 0.04f;
+
+[[nodiscard]] inline ColorRgba cardFillForState(
+    const GlassPalette& p, bool hovered, bool pressed, bool accent) noexcept {
+    if (p.highContrast) {
+        return hovered ? p.modeHoverFill : (accent ? p.modeSelectedFill : p.controlFill);
+    }
+    if (pressed) {
+        ColorRgba base = accent ? p.modeSelectedFill : p.controlFill;
+        if (p.transparent) {
+            base.a = std::max(kPressedCardMinAlpha,
+                              base.a * (p.isDark ? kPressedCardDarkAlphaScale : kPressedCardLightAlphaScale));
+        }
+        return base;
+    }
+    if (hovered) {
+        return accent ? p.modeHoverFill : p.controlHoverFill;
+    }
+    return accent ? p.modeSelectedFill : p.controlFill;
 }
 
 struct DipSize {

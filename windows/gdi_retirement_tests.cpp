@@ -17,11 +17,22 @@ constexpr wchar_t kWindowClassName[] = L"KeyboardCleanGdiRetirementTestWindow";
 constexpr wchar_t kWindowTitle[] = L"KeyboardClean GDI Retirement Test";
 constexpr wchar_t kWinRtTestWindowClassName[] = L"KeyboardCleanWinRtQuitTestWindow";
 constexpr wchar_t kWinRtTestWindowTitle[] = L"KeyboardClean WinRT Quit Test";
+constexpr wchar_t kWinRtBackdropTestWindowClassName[] = L"KeyboardCleanWinRtBackdropTestWindow";
+constexpr wchar_t kWinRtBackdropTestWindowTitle[] = L"KeyboardClean WinRT Backdrop Test";
+constexpr wchar_t kWinRtFaultTestWindowClassName[] = L"KeyboardCleanWinRtFaultTestWindow";
+constexpr wchar_t kWinRtFaultTestWindowTitle[] = L"KeyboardClean WinRT Fault Test";
 constexpr int kWindowOriginX = 80;
 constexpr int kWindowOriginY = 80;
 constexpr int kWindowWidthPx = 320;
 constexpr int kWindowHeightPx = 240;
 constexpr int kWindowDpi = 96;
+constexpr int kHighDpi = 144;
+constexpr int kPendingSuccessPolls = 2;
+constexpr int kStalePendingPolls = 3;
+constexpr int kNoPendingPolls = 0;
+constexpr std::uint32_t kMinInitialHostBackdropBindCount = 1;
+constexpr DWORD kHostBackdropSettlePollMs = 10;
+constexpr ULONGLONG kHostBackdropSettleTimeoutMs = 2000;
 constexpr int kSampleX = 12;
 constexpr int kSampleY = 12;
 constexpr int kDisjointPatchExtentPx = 24;
@@ -225,6 +236,44 @@ void pumpMessages() {
     }
 }
 
+void pumpThreadAndMessageOnlyWindows() {
+    pumpMessages();
+    const DWORD selfTid = GetCurrentThreadId();
+    for (HWND hw = FindWindowExW(HWND_MESSAGE, nullptr, nullptr, nullptr);
+         hw != nullptr;
+         hw = FindWindowExW(HWND_MESSAGE, hw, nullptr, nullptr)) {
+        if (GetWindowThreadProcessId(hw, nullptr) != selfTid) {
+            continue;
+        }
+        MSG msg{};
+        for (int i = 0; i < kMaxPumpMessages && PeekMessageW(&msg, hw, 0, 0, PM_REMOVE); ++i) {
+            if (msg.message == WM_QUIT) {
+                PostQuitMessage(static_cast<int>(msg.wParam));
+                return;
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+void renderUntilHostBackdropSettled(
+    GlassRenderer& renderer,
+    const GlassViewModel& vm,
+    const GlassLayout& layout,
+    const char* context) {
+    expect(renderer.render(vm, layout), context);
+    const ULONGLONG deadline = GetTickCount64() + kHostBackdropSettleTimeoutMs;
+    while (renderer.hasPendingHostBackdropEffect() && GetTickCount64() < deadline) {
+        pumpThreadAndMessageOnlyWindows();
+        Sleep(kHostBackdropSettlePollMs);
+        pumpThreadAndMessageOnlyWindows();
+        expect(renderer.render(vm, layout), context);
+    }
+    expect(!renderer.hasPendingHostBackdropEffect(),
+           (std::string(context) + " (host backdrop effect remained pending past deadline)").c_str());
+}
+
 GlassViewModel makeViewModel(bool isDark) {
     GlassViewModel vm{};
     vm.phase = Phase::ready;
@@ -237,6 +286,36 @@ GlassViewModel makeViewModel(bool isDark) {
     vm.primaryActionText = L"Start Cleaning";
     vm.shortcutLabel = L"Ctrl+Alt+U";
     return vm;
+}
+
+GlassViewModel makeTransparentViewModel(bool isDark, bool transparent = true, bool highContrast = false) {
+    GlassViewModel vm{};
+    vm.phase = Phase::ready;
+    vm.page = AppPage::main;
+    vm.targets = LockTargets::both();
+    vm.isDark = isDark;
+    vm.highContrast = highContrast;
+    vm.transparencyEnabled = transparent;
+    vm.dpi = kWindowDpi;
+    vm.primaryActionText = L"Start Cleaning";
+    vm.shortcutLabel = L"Ctrl+Alt+U";
+    return vm;
+}
+
+HWND createTestPopupHwnd(HINSTANCE instance, const wchar_t* className, const wchar_t* title) {
+    return CreateWindowExW(
+        0,
+        className,
+        title,
+        WS_POPUP,
+        kWindowOriginX,
+        kWindowOriginY,
+        kWindowWidthPx,
+        kWindowHeightPx,
+        nullptr,
+        nullptr,
+        instance,
+        nullptr);
 }
 
 GlassLayout makeLayout() {
@@ -539,12 +618,446 @@ void testWinRtCommitPreservesWmQuit() {
     }
 }
 
+enum class SimulatedRenderFault {
+    present,
+    flush,
+    commit
+};
+
+void verifySimulatedRenderFault(SimulatedRenderFault fault, const char* faultLabel) {
+    std::exception_ptr threadError;
+    std::thread worker([&]() {
+        try {
+            ScopedRuntimeInit runtimeInit;
+
+            HINSTANCE instance = GetModuleHandleW(nullptr);
+            ScopedWindowClass windowClass(instance, testWindowProc, kWinRtFaultTestWindowClassName);
+            ScopedHwnd window(createTestPopupHwnd(
+                instance, kWinRtFaultTestWindowClassName, kWinRtFaultTestWindowTitle));
+            HWND hwnd = window.get();
+
+            GlassRenderer faultRenderer;
+            const auto faultMsg = [&](const char* detail) {
+                return std::string("Test 7 (") + faultLabel + "): " + detail;
+            };
+
+            expect(faultRenderer.initialize(hwnd, kWindowWidthPx, kWindowHeightPx, kWindowDpi),
+                   faultMsg("GlassRenderer::initialize failed").c_str());
+            expect(SetWindowPos(hwnd, nullptr, 0, 0, 0, 0, kShowWindowFlags) != FALSE,
+                   faultMsg("SetWindowPos(SWP_SHOWWINDOW) failed").c_str());
+            pumpMessages();
+
+            expect(faultRenderer.isUsingWinRtComp(),
+                   faultMsg("expected active WinRT composition on isolated fault renderer").c_str());
+            faultRenderer.setBackdropCaptureDisabledForTest(true);
+
+            const GlassLayout layout = makeLayout();
+            const GlassViewModel darkVm = makeTransparentViewModel(true);
+            const GlassViewModel opaqueDarkVm = makeTransparentViewModel(true, false, false);
+
+            renderUntilHostBackdropSettled(
+                faultRenderer, darkVm, layout,
+                faultMsg("initial live transparent dark render failed").c_str());
+            expect(faultRenderer.hasPresentedFrame(),
+                   faultMsg("hasPresentedFrame must be true before fault injection").c_str());
+            expect(faultRenderer.isUsingFrostedHostBackdropEffect(),
+                   faultMsg("frosted host backdrop effect must be active before fault injection").c_str());
+            expect(faultRenderer.appliedHostBackdropDwmEnabled(),
+                   faultMsg("appliedHostBackdropDwmEnabled must be true before fault injection").c_str());
+
+            const int recoveryBefore = faultRenderer.gpuRecoveryCount();
+
+            switch (fault) {
+                case SimulatedRenderFault::present:
+                    faultRenderer.setSimulatePresentFailureForTest(true);
+                    break;
+                case SimulatedRenderFault::flush:
+                    faultRenderer.setSimulateFlushFailureForTest(true);
+                    break;
+                case SimulatedRenderFault::commit:
+                    faultRenderer.setSimulateCommitFailureForTest(true);
+                    break;
+            }
+
+            // Live transparent -> opaque DWM opt-out synchronously exercises Present, DwmFlush,
+            // and commitWinRtComposition without waiting on async effect factory compilation.
+            expect(faultRenderer.render(opaqueDarkVm, layout),
+                   faultMsg("render must catch injected failure safely without crashing").c_str());
+            expect(faultRenderer.hasPresentedFrame(),
+                   faultMsg("hasPresentedFrame must remain true via GPU recovery or GDI fallback").c_str());
+            expect(faultRenderer.gpuRecoveryCount() > recoveryBefore || faultRenderer.isUsingGdiFallback(),
+                   faultMsg("injected fault must trip GPU recovery or GDI fallback").c_str());
+            expect(!faultRenderer.appliedHostBackdropDwmEnabled(),
+                   faultMsg("opaque transition/fallback must not leave DWM host backdrop enabled").c_str());
+
+            switch (fault) {
+                case SimulatedRenderFault::present:
+                    faultRenderer.setSimulatePresentFailureForTest(false);
+                    break;
+                case SimulatedRenderFault::flush:
+                    faultRenderer.setSimulateFlushFailureForTest(false);
+                    break;
+                case SimulatedRenderFault::commit:
+                    faultRenderer.setSimulateCommitFailureForTest(false);
+                    break;
+            }
+
+            if (faultRenderer.isUsingGdiFallback()) {
+                expect(faultRenderer.render(darkVm, layout),
+                       faultMsg("GDI fallback render after clearing fault failed").c_str());
+                expect(faultRenderer.hasPresentedFrame(),
+                       faultMsg("GDI fallback must still present frames after clearing fault").c_str());
+                expect(faultRenderer.initialize(hwnd, kWindowWidthPx, kWindowHeightPx, kWindowDpi),
+                       faultMsg("re-initialize to WinRT after clearing fault failed").c_str());
+                faultRenderer.setBackdropCaptureDisabledForTest(true);
+                expect(faultRenderer.isUsingWinRtComp(),
+                       faultMsg("re-initialized renderer must restore WinRT composition").c_str());
+            }
+
+            renderUntilHostBackdropSettled(
+                faultRenderer, darkVm, layout,
+                faultMsg("recovery dark transparent render failed after clearing fault").c_str());
+            expect(faultRenderer.hasPresentedFrame(),
+                   faultMsg("hasPresentedFrame must be true after recovery").c_str());
+            expect(faultRenderer.isUsingWinRtComp(),
+                   faultMsg("WinRT composition must be active after recovery").c_str());
+            expect(faultRenderer.isUsingFrostedHostBackdropEffect(),
+                   faultMsg("frosted host backdrop effect must recover after clearing fault").c_str());
+            // Commit 1 keeps GammaTransfer inactive until Commit 2 activates both WinRT and HLSL atomically
+            expect(!faultRenderer.isUsingLuminosityGuardedHostBackdrop(),
+                   faultMsg("Commit 1 must keep luminosity-guarded GammaTransfer inactive after recovery").c_str());
+            expect(faultRenderer.appliedHostBackdropDwmEnabled(),
+                   faultMsg("appliedHostBackdropDwmEnabled must be true after recovery").c_str());
+
+            faultRenderer.shutdown();
+        } catch (...) {
+            threadError = std::current_exception();
+        }
+    });
+    worker.join();
+    if (threadError) {
+        std::rethrow_exception(threadError);
+    }
+}
+
+void testWinRtFrostedHostBackdropLifecycle() {
+    std::exception_ptr threadError;
+    std::thread worker([&]() {
+        try {
+            ScopedRuntimeInit runtimeInit;
+
+            HINSTANCE instance = GetModuleHandleW(nullptr);
+            ScopedWindowClass windowClass(instance, testWindowProc, kWinRtBackdropTestWindowClassName);
+            ScopedHwnd window(createTestPopupHwnd(
+                instance, kWinRtBackdropTestWindowClassName, kWinRtBackdropTestWindowTitle));
+            HWND hwnd = window.get();
+
+            GlassRenderer renderer;
+            expect(renderer.initialize(hwnd, kWindowWidthPx, kWindowHeightPx, kWindowDpi),
+                   "GlassRenderer::initialize failed for WinRT frosted host backdrop lifecycle test");
+
+            expect(SetWindowPos(hwnd, nullptr, 0, 0, 0, 0, kShowWindowFlags) != FALSE,
+                   "Initial SetWindowPos(SWP_SHOWWINDOW) failed for WinRT backdrop lifecycle test");
+            pumpMessages();
+
+            if (GlassRenderer::isWin11HostBackdropSupported()) {
+                expect(!renderer.isUsingGdiFallback(),
+                       "WinRT frosted host backdrop test expected GPU pipeline (not GDI fallback) on Windows 11");
+                expect(renderer.isUsingWinRtComp(),
+                       "WinRT frosted host backdrop test expected active WinRT composition on Windows 11");
+            }
+
+            if (!renderer.isUsingWinRtComp()) {
+                std::cout << "WinRT frosted host backdrop lifecycle test skipped: "
+                             "WinRT composition unavailable on this host.\n";
+                renderer.shutdown();
+                return;
+            }
+
+            // Disable desktop capture deterministically so WinRT HostBackdropBrush runs on every frame.
+            renderer.setBackdropCaptureDisabledForTest(true);
+
+            const GlassLayout layout = makeLayout();
+            const GlassViewModel darkVm = makeTransparentViewModel(true);
+            const GlassViewModel lightVm = makeTransparentViewModel(false);
+            const GlassViewModel opaqueDarkVm = makeTransparentViewModel(true, false, false);
+            const GlassViewModel highContrastDarkVm = makeTransparentViewModel(true, true, true);
+
+            // Test 1 — Initial Win11 Frosted Effect Load & Binding
+            renderUntilHostBackdropSettled(
+                renderer, darkVm, layout, "Test 1: initial dark transparent WinRT render failed");
+            expect(renderer.hasPresentedFrame(),
+                   "Test 1: hasPresentedFrame must be true after initial transparent render");
+            expect(!renderer.hasPendingHostBackdropEffect(),
+                   "Test 1: initial transparent render must not leave pending host backdrop effect");
+            expect(renderer.isUsingFrostedHostBackdropEffect(),
+                   "Test 1: frosted HostBackdropBrush effect must be active after initial render");
+            // Commit 1 keeps GammaTransfer inactive until Commit 2 activates both WinRT and HLSL atomically
+            expect(!renderer.isUsingLuminosityGuardedHostBackdrop(),
+                   "Test 1: Commit 1 must keep luminosity-guarded GammaTransfer inactive");
+            expect(renderer.appliedHostBackdropDpi() == kWindowDpi,
+                   "Test 1: appliedHostBackdropDpi must equal initial 96 DPI");
+            expect(renderer.appliedHostBackdropDark(),
+                   "Test 1: appliedHostBackdropDark must be true for dark theme");
+            expect(renderer.appliedHostBackdropDwmEnabled(),
+                   "Test 1: appliedHostBackdropDwmEnabled must be true for transparent frame");
+            expect(renderer.hostBackdropBindCount() >= kMinInitialHostBackdropBindCount,
+                   "Test 1: hostBackdropBindCount must be >= 1 after initial bind");
+            expect(renderer.lastHostBackdropTransitionOrder() == HostBackdropTransitionOrder::prePresentBind,
+                   "Test 1: initial frosted host backdrop transition must use prePresentBind");
+
+            // Test 2 — DPI Resize Rebuild (96 -> 144) & Theme Toggle (Dark -> Light)
+            const std::uint32_t bindsBeforeDpiResize = renderer.hostBackdropBindCount();
+            expect(renderer.resize(kWindowWidthPx, kWindowHeightPx, kHighDpi),
+                   "Test 2: resize from 96 DPI to 144 DPI failed");
+            renderUntilHostBackdropSettled(
+                renderer, darkVm, layout, "Test 2: dark transparent render after 144 DPI resize failed");
+            expect(renderer.appliedHostBackdropDpi() == kHighDpi,
+                   "Test 2: appliedHostBackdropDpi must update to 144 after DPI resize");
+            expect(renderer.isUsingFrostedHostBackdropEffect(),
+                   "Test 2: frosted host backdrop effect must remain active after 144 DPI resize");
+            expect(renderer.hostBackdropBindCount() > bindsBeforeDpiResize,
+                   "Test 2: DPI resize must rebuild and rebind host backdrop brush");
+
+            const std::uint32_t bindsBeforeLightToggle = renderer.hostBackdropBindCount();
+            const std::uint32_t flushesBeforeLightToggle = renderer.hostBackdropTransitionFlushCount();
+            renderUntilHostBackdropSettled(
+                renderer, lightVm, layout, "Test 2: light transparent render failed");
+            expect(!renderer.appliedHostBackdropDark(),
+                   "Test 2: appliedHostBackdropDark must update to false for light theme");
+            expect(renderer.appliedHostBackdropDpi() == kHighDpi,
+                   "Test 2: appliedHostBackdropDpi must remain 144 across theme toggle");
+            expect(renderer.isUsingFrostedHostBackdropEffect(),
+                   "Test 2: frosted host backdrop effect must remain active in light theme");
+            expect(renderer.hostBackdropBindCount() > bindsBeforeLightToggle,
+                   "Test 2: dark-to-light theme toggle must rebind host backdrop brush");
+            expect(renderer.lastHostBackdropTransitionOrder() == HostBackdropTransitionOrder::postPresentBind,
+                   "Test 2: visible theme swap must use postPresentBind ordering");
+            expect(renderer.hostBackdropTransitionFlushCount() > flushesBeforeLightToggle,
+                   "Test 2: visible theme swap must perform a transition flush");
+
+            // Test 3 — Pending -> Success Bounded Recheck & Stale Pending Discard
+            renderer.setHostBackdropPendingPollsForTest(kPendingSuccessPolls);
+            expect(renderer.render(darkVm, layout),
+                   "Test 3: render 1 while dark frosted effect factory is pending failed");
+            expect(renderer.hasPendingHostBackdropEffect(),
+                   "Test 3: render 1 must keep host backdrop effect pending");
+            expect(!renderer.appliedHostBackdropDark(),
+                   "Test 3: appliedHostBackdropDark must remain false while pending on render 1");
+            expect(renderer.consumeNeedsBackdropFollowupRepaint(),
+                   "Test 3: pending effect on render 1 must request a follow-up repaint");
+            expect(!renderer.consumeNeedsBackdropFollowupRepaint(),
+                   "Test 3: consumeNeedsBackdropFollowupRepaint must clear once consumed");
+
+            expect(renderer.render(darkVm, layout),
+                   "Test 3: render 2 while dark frosted effect factory is pending failed");
+            expect(renderer.hasPendingHostBackdropEffect(),
+                   "Test 3: render 2 must still report pending host backdrop effect (1 poll left)");
+            expect(!renderer.appliedHostBackdropDark(),
+                   "Test 3: appliedHostBackdropDark must remain false while pending on render 2");
+            expect(renderer.consumeNeedsBackdropFollowupRepaint(),
+                   "Test 3: pending effect on render 2 must request another follow-up repaint");
+
+            renderUntilHostBackdropSettled(
+                renderer, darkVm, layout,
+                "Test 3: render 3+ resolving pending dark frosted effect factory failed");
+            expect(!renderer.hasPendingHostBackdropEffect(),
+                   "Test 3: settled render must resolve pending host backdrop effect to success");
+            expect(renderer.isUsingFrostedHostBackdropEffect(),
+                   "Test 3: frosted host backdrop effect must be active once pending resolves");
+            expect(renderer.appliedHostBackdropDark(),
+                   "Test 3: appliedHostBackdropDark must promote to true once pending resolves");
+            expect(!renderer.consumeNeedsBackdropFollowupRepaint(),
+                   "Test 3: resolved host backdrop effect must not request a follow-up repaint");
+
+            // Stale Pending discard on DPI change (144 -> 96)
+            renderer.setHostBackdropPendingPollsForTest(kStalePendingPolls);
+            expect(renderer.render(lightVm, layout),
+                   "Test 3 (stale): render 1 entering pending state for 144-DPI light effect failed");
+            expect(renderer.hasPendingHostBackdropEffect(),
+                   "Test 3 (stale): render 1 must report pending host backdrop effect");
+            expect(renderer.appliedHostBackdropDark(),
+                   "Test 3 (stale): appliedHostBackdropDark must stay true while 144-DPI light is pending");
+            expect(renderer.consumeNeedsBackdropFollowupRepaint(),
+                   "Test 3 (stale): pending 144-DPI light effect must request a follow-up repaint");
+
+            expect(renderer.resize(kWindowWidthPx, kWindowHeightPx, kWindowDpi),
+                   "Test 3 (stale): resize from 144 DPI back to 96 DPI failed");
+            renderer.setHostBackdropPendingPollsForTest(kNoPendingPolls);
+            renderUntilHostBackdropSettled(
+                renderer, lightVm, layout,
+                "Test 3 (stale): 96-DPI light render after clearing pending injection failed");
+            expect(!renderer.hasPendingHostBackdropEffect(),
+                   "Test 3 (stale): stale 144-DPI pending factory must be discarded on 96-DPI render");
+            expect(renderer.isUsingFrostedHostBackdropEffect(),
+                   "Test 3 (stale): frosted host backdrop effect must be active at 96 DPI");
+            expect(renderer.appliedHostBackdropDpi() == kWindowDpi,
+                   "Test 3 (stale): appliedHostBackdropDpi must update to 96 after stale discard");
+            expect(!renderer.appliedHostBackdropDark(),
+                   "Test 3 (stale): appliedHostBackdropDark must update to false for 96-DPI light");
+            expect(!renderer.consumeNeedsBackdropFollowupRepaint(),
+                   "Test 3 (stale): resolved 96-DPI light render must clear follow-up repaint flag");
+
+            // Test 4 — put_Brush Binding Failure
+            const int dpiBeforePutFail = renderer.appliedHostBackdropDpi();
+            const bool darkBeforePutFail = renderer.appliedHostBackdropDark();
+            const std::uint32_t bindsBeforePutFail = renderer.hostBackdropBindCount();
+
+            renderer.setSimulateHostBackdropPutBrushFailureForTest(true);
+            renderUntilHostBackdropSettled(
+                renderer, darkVm, layout,
+                "Test 4: render with simulated put_Brush failure must still complete safely");
+            expect(renderer.isUsingWinRtComp(),
+                   "Test 4: simulated put_Brush failure must keep WinRT composition active");
+            expect(!renderer.isUsingFrostedHostBackdropEffect(),
+                   "Test 4: isUsingFrostedHostBackdropEffect must be false when put_Brush fails");
+            expect(!renderer.isUsingLuminosityGuardedHostBackdrop(),
+                   "Test 4: isUsingLuminosityGuardedHostBackdrop must be false when put_Brush fails");
+            expect(renderer.hostBackdropBindCount() == bindsBeforePutFail,
+                   "Test 4: hostBackdropBindCount must not increment when put_Brush fails");
+            expect(renderer.appliedHostBackdropDpi() == dpiBeforePutFail,
+                   "Test 4: appliedHostBackdropDpi must not change when put_Brush fails");
+            expect(renderer.appliedHostBackdropDark() == darkBeforePutFail,
+                   "Test 4: appliedHostBackdropDark must not falsely advance to dark when put_Brush fails");
+
+            renderer.setSimulateHostBackdropPutBrushFailureForTest(false);
+            renderUntilHostBackdropSettled(
+                renderer, darkVm, layout,
+                "Test 4: dark transparent recovery render failed after clearing put_Brush fault");
+            expect(renderer.isUsingFrostedHostBackdropEffect(),
+                   "Test 4: frosted host backdrop effect must recover after clearing put_Brush fault");
+            // Commit 1 keeps GammaTransfer inactive until Commit 2 activates both WinRT and HLSL atomically
+            expect(!renderer.isUsingLuminosityGuardedHostBackdrop(),
+                   "Test 4: Commit 1 must keep luminosity-guarded GammaTransfer inactive after recovery");
+            expect(renderer.appliedHostBackdropDark(),
+                   "Test 4: appliedHostBackdropDark must advance to true after put_Brush recovery");
+            expect(renderer.appliedHostBackdropDpi() == kWindowDpi,
+                   "Test 4: appliedHostBackdropDpi must remain 96 after put_Brush recovery");
+            expect(renderer.hostBackdropBindCount() > bindsBeforePutFail,
+                   "Test 4: hostBackdropBindCount must increment after put_Brush recovery");
+
+            // Test 5 — Degrade (none -> blurOnly -> rawHostBackdrop -> none) & Two-Phase Transition Order
+            renderer.setHostBackdropEffectDegradeModeForTest(HostBackdropEffectDegradeMode::blurOnly);
+            renderUntilHostBackdropSettled(
+                renderer, darkVm, layout, "Test 5: render failed in blurOnly degrade mode");
+            expect(renderer.isUsingFrostedHostBackdropEffect(),
+                   "Test 5: blurOnly degrade mode must keep frosted host backdrop effect active");
+            expect(!renderer.isUsingLuminosityGuardedHostBackdrop(),
+                   "Test 5: blurOnly degrade mode must disable luminosity-guarded clamp");
+
+            const std::uint32_t flushesBeforeRawDegrade = renderer.hostBackdropTransitionFlushCount();
+            renderer.setHostBackdropEffectDegradeModeForTest(HostBackdropEffectDegradeMode::rawHostBackdrop);
+            renderUntilHostBackdropSettled(
+                renderer, darkVm, layout, "Test 5: render failed in rawHostBackdrop degrade mode");
+            expect(!renderer.isUsingFrostedHostBackdropEffect(),
+                   "Test 5: rawHostBackdrop degrade mode must disable frosted host backdrop effect");
+            expect(!renderer.isUsingLuminosityGuardedHostBackdrop(),
+                   "Test 5: rawHostBackdrop degrade mode must disable luminosity-guarded host backdrop");
+            expect(renderer.lastHostBackdropTransitionOrder() == HostBackdropTransitionOrder::postPresentBind,
+                   "Test 5: downgrade to rawHostBackdrop must use postPresentBind ordering");
+            expect(renderer.hostBackdropTransitionFlushCount() > flushesBeforeRawDegrade,
+                   "Test 5: downgrade to rawHostBackdrop must perform a transition flush");
+
+            renderer.setHostBackdropEffectDegradeModeForTest(HostBackdropEffectDegradeMode::none);
+            renderUntilHostBackdropSettled(
+                renderer, darkVm, layout, "Test 5: render failed restoring default host backdrop degrade mode");
+            expect(renderer.isUsingFrostedHostBackdropEffect(),
+                   "Test 5: restoring degrade mode none must re-enable frosted host backdrop effect");
+            // Commit 1 keeps GammaTransfer inactive until Commit 2 activates both WinRT and HLSL atomically
+            expect(!renderer.isUsingLuminosityGuardedHostBackdrop(),
+                   "Test 5: Commit 1 must keep luminosity-guarded GammaTransfer inactive after restoring none");
+            expect(renderer.lastHostBackdropTransitionOrder() == HostBackdropTransitionOrder::prePresentBind,
+                   "Test 5: upgrade from rawHostBackdrop to frosted must use prePresentBind ordering");
+
+            // Test 6 — Transparency Off & High Contrast DWM Opt-Out Transition Ordering
+            const std::uint32_t flushesBeforeOpaqueOptOut = renderer.hostBackdropTransitionFlushCount();
+            expect(renderer.render(opaqueDarkVm, layout),
+                   "Test 6: opaque dark render (transparency off) failed");
+            expect(!renderer.appliedHostBackdropDwmEnabled(),
+                   "Test 6: appliedHostBackdropDwmEnabled must be false when transparency is off");
+            expect(renderer.lastHostBackdropTransitionOrder() == HostBackdropTransitionOrder::postPresentBind,
+                   "Test 6: transparency-off DWM opt-out must use postPresentBind ordering");
+            expect(renderer.hostBackdropTransitionFlushCount() > flushesBeforeOpaqueOptOut,
+                   "Test 6: transparency-off DWM opt-out must flush after opaque Present");
+
+            renderUntilHostBackdropSettled(
+                renderer, darkVm, layout, "Test 6: re-enabling transparency dark render failed");
+            expect(renderer.appliedHostBackdropDwmEnabled(),
+                   "Test 6: appliedHostBackdropDwmEnabled must be true after re-enabling transparency");
+            expect(renderer.isUsingFrostedHostBackdropEffect(),
+                   "Test 6: frosted host backdrop effect must be active after re-enabling transparency");
+
+            const std::uint32_t flushesBeforeHighContrastOptOut = renderer.hostBackdropTransitionFlushCount();
+            expect(renderer.render(highContrastDarkVm, layout),
+                   "Test 6: high-contrast dark render failed");
+            expect(!renderer.appliedHostBackdropDwmEnabled(),
+                   "Test 6: appliedHostBackdropDwmEnabled must be false in High Contrast mode");
+            expect(renderer.lastHostBackdropTransitionOrder() == HostBackdropTransitionOrder::postPresentBind,
+                   "Test 6: High Contrast DWM opt-out must use postPresentBind ordering");
+            expect(renderer.hostBackdropTransitionFlushCount() > flushesBeforeHighContrastOptOut,
+                   "Test 6: High Contrast DWM opt-out must flush after opaque Present");
+
+            renderUntilHostBackdropSettled(
+                renderer, darkVm, layout, "Test 6: restoring transparent dark render after High Contrast failed");
+            expect(renderer.appliedHostBackdropDwmEnabled(),
+                   "Test 6: appliedHostBackdropDwmEnabled must be true after restoring transparent dark mode");
+            expect(renderer.isUsingFrostedHostBackdropEffect(),
+                   "Test 6: frosted host backdrop effect must be active after restoring transparent dark mode");
+
+            // Test 7 — Simulated Present / Flush / Commit Failure Safety (isolated per-fault renderers)
+            verifySimulatedRenderFault(SimulatedRenderFault::present, "Present");
+            verifySimulatedRenderFault(SimulatedRenderFault::flush, "Flush");
+            verifySimulatedRenderFault(SimulatedRenderFault::commit, "Commit");
+
+            // Test 8 — clearPresentedFrame() -> render() Recovery
+            expect(renderer.isUsingWinRtComp(),
+                   "Test 8: main lifecycle renderer must stay in WinRT before clearPresentedFrame");
+            expect(SetWindowPos(hwnd, nullptr, 0, 0, 0, 0, kHideWindowFlags) != FALSE,
+                   "Test 8: SetWindowPos(SWP_HIDEWINDOW) failed");
+            pumpMessages();
+
+            expect(renderer.clearPresentedFrame(),
+                   "Test 8: clearPresentedFrame failed on hidden WinRT window");
+            expect(!renderer.hasPresentedFrame(),
+                   "Test 8: hasPresentedFrame must be false after clearPresentedFrame");
+            expect(renderer.presentedFrameClearCount() == kExpectedClearCount,
+                   "Test 8: presentedFrameClearCount must increment to 1");
+
+            expect(SetWindowPos(hwnd, nullptr, 0, 0, 0, 0, kShowWindowFlags) != FALSE,
+                   "Test 8: SetWindowPos(SWP_SHOWWINDOW) failed");
+            pumpMessages();
+
+            renderUntilHostBackdropSettled(
+                renderer, darkVm, layout,
+                "Test 8: dark transparent recovery render failed after clearPresentedFrame");
+            expect(renderer.hasPresentedFrame(),
+                   "Test 8: hasPresentedFrame must be true after clearPresentedFrame recovery");
+            expect(renderer.isUsingWinRtComp(),
+                   "Test 8: WinRT composition must remain active after clearPresentedFrame recovery");
+            expect(renderer.isUsingFrostedHostBackdropEffect(),
+                   "Test 8: frosted host backdrop effect must be active after clearPresentedFrame recovery");
+            expect(renderer.appliedHostBackdropDwmEnabled(),
+                   "Test 8: appliedHostBackdropDwmEnabled must be true after clearPresentedFrame recovery");
+
+            renderer.shutdown();
+            std::cout << "WinRT frosted host backdrop lifecycle test passed on active WinRT composition path.\n";
+        } catch (...) {
+            threadError = std::current_exception();
+        }
+    });
+    worker.join();
+    if (threadError) {
+        std::rethrow_exception(threadError);
+    }
+}
+
 } // namespace
 
 int main() {
     try {
         testGdiFallbackRetirementLifecycle();
         testWinRtCommitPreservesWmQuit();
+        testWinRtFrostedHostBackdropLifecycle();
         std::cout << "All GDI retirement tests passed.\n";
         return 0;
     } catch (const std::exception& ex) {

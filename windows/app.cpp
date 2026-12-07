@@ -37,12 +37,18 @@ namespace {
 constexpr UINT bluetoothNoticeMessage = WM_APP + 6;
 constexpr UINT trayCommandMessage = WM_APP + 7;
 constexpr UINT backdropFrameMessage = WM_APP + 12;
+// WM_APP + 13 is verifyHudForLockMessage (windows/input_worker.hpp).
+constexpr UINT backdropFollowupRepaintMessage = WM_APP + 14;
+static_assert(backdropFollowupRepaintMessage != verifyHudForLockMessage
+                  && backdropFollowupRepaintMessage != backdropFrameMessage,
+              "backdropFollowupRepaintMessage must not collide with existing window WM_APP IDs");
 constexpr UINT trayId = 1;
 constexpr UINT_PTR animTimerId = 1;
 constexpr UINT_PTR bluetoothNoticeTimerId = 2;
 constexpr UINT_PTR revealRetryTimerId = 3;
 constexpr UINT_PTR veilSettleTimerId = 4;
 constexpr UINT_PTR cancelRetryTimerId = 5;
+constexpr ULONGLONG kMaxPendingHostBackdropRecheckMs = 2000;
 constexpr DWORD kToolProbeExStyle =
     WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
 constexpr DWORD kStandardProbeExStyle = WS_EX_LAYERED | WS_EX_TRANSPARENT;
@@ -768,11 +774,13 @@ private:
 
     ULONGLONG lastSecondTick_ = 0;
     ULONGLONG lastAnimTick_ = 0;
+    ULONGLONG pendingBackdropRecheckStartTick_ = 0;
     int lastAnchorSeconds_ = 0;
     float pulsePhase_ = 0.0f;
     float urgencyMix_ = 0.0f;
     float togglePos_ = 0.0f;
     bool animTimerRunning_ = false;
+    bool backdropFollowupRepaintPosted_ = false;
     bool trackingMouse_ = false;
     bool isActive_ = false;
     bool destroying_ = false;
@@ -1437,7 +1445,18 @@ void App::syncAnimationTimer() {
     const bool toggleAnimating = !reducedMotion_ && page_ == AppPage::settings
                               && std::fabs(togglePos_ - targetToggle) > 0.01f;
     const bool lockedAnimating = !reducedMotion_ && (phase_ == Phase::locked || phase_ == Phase::preparing);
-    const bool needTimer = visible && allowed && !pendingReveal_.active && (lockedAnimating || toggleAnimating);
+    bool pendingBackdropRecheck = false;
+    if (visible && isRendererReady() && renderer_.hasPendingHostBackdropEffect()) {
+        const ULONGLONG now = GetTickCount64();
+        if (pendingBackdropRecheckStartTick_ == 0) {
+            pendingBackdropRecheckStartTick_ = now;
+        }
+        pendingBackdropRecheck = (now - pendingBackdropRecheckStartTick_) < kMaxPendingHostBackdropRecheckMs;
+    } else {
+        pendingBackdropRecheckStartTick_ = 0;
+    }
+    const bool needTimer = visible && allowed && !pendingReveal_.active
+                        && (lockedAnimating || toggleAnimating || pendingBackdropRecheck);
 
     if (needTimer && !animTimerRunning_) {
         lastAnimTick_ = GetTickCount64();
@@ -2489,6 +2508,7 @@ void App::show(WindowRevealMode revealMode, MonitorFollow follow, HMONITOR prefe
         // Always use SW_SHOWNOACTIVATE here so pre-positioning never activates or steals focus
         // before ensureRendererInitialized() and final live-snapshot revalidation.
         if (IsIconic(window_) || IsZoomed(window_)) {
+            pendingBackdropRecheckStartTick_ = 0;
             if (isRendererReady()) renderer_.invalidateWindowBackdrop();
             WINDOWPLACEMENT wp{sizeof(wp)};
             if (GetWindowPlacement(window_, &wp)) {
@@ -2504,12 +2524,14 @@ void App::show(WindowRevealMode revealMode, MonitorFollow follow, HMONITOR prefe
         }
 
         if (preserveVisiblePlacement) {
-            if (!wasVisible && isRendererReady()) {
-                renderer_.invalidateWindowBackdrop();
+            if (!wasVisible) {
+                pendingBackdropRecheckStartTick_ = 0;
+                if (isRendererReady()) renderer_.invalidateWindowBackdrop();
             }
             HMONITOR mon = MonitorFromWindow(window_, MONITOR_DEFAULTTONEAREST);
             clampWindowToMonitor(mon, nullptr, false);
         } else if (!wasVisible) {
+            pendingBackdropRecheckStartTick_ = 0;
             if (isRendererReady()) renderer_.invalidateWindowBackdrop();
             clampWindowToMonitor(targetMon, nullptr, true);
             if (wasIconic || wasZoomed) {
@@ -3636,6 +3658,8 @@ void App::hideWindowSurface() {
     hovered_ = HitTarget::none;
     pressed_ = HitTarget::none;
     trackingMouse_ = false;
+    pendingBackdropRecheckStartTick_ = 0;
+    backdropFollowupRepaintPosted_ = false;
     if (veil_) hideWindowNoActivate(veil_, false);
     if (window_) hideWindowNoActivate(window_, true);
     if (window_ && GetCapture() == window_) {
@@ -3929,6 +3953,29 @@ App::RenderFrameResult App::renderCurrentFrame(bool callerHandlesStashedVerify) 
         }
     }
 
+    const auto syncPostRenderBackdropFollowup = [&]() {
+        if (destroying_ || !window_ || !IsWindowVisible(window_) || !isRendererReady()) {
+            return;
+        }
+        if (renderer_.consumeNeedsBackdropFollowupRepaint()) {
+            if (!backdropFollowupRepaintPosted_) {
+                backdropFollowupRepaintPosted_ = true;
+                if (!PostMessageW(window_, backdropFollowupRepaintMessage, 0, 0)) {
+                    backdropFollowupRepaintPosted_ = false;
+                }
+            }
+        }
+        if (renderer_.hasPendingHostBackdropEffect()) {
+            if (pendingBackdropRecheckStartTick_ == 0) {
+                pendingBackdropRecheckStartTick_ = GetTickCount64();
+            }
+            syncAnimationTimer();
+        } else if (pendingBackdropRecheckStartTick_ != 0) {
+            pendingBackdropRecheckStartTick_ = 0;
+            syncAnimationTimer();
+        }
+    };
+
     if (deferredShow_.pending) {
         const DeferredShowRequest deferred = std::exchange(deferredShow_, {});
         deferredRenderRequested_ = false;
@@ -3955,7 +4002,9 @@ App::RenderFrameResult App::renderCurrentFrame(bool callerHandlesStashedVerify) 
             finishReveal(deferredReq);
             return RenderFrameResult::deferred;
         }
-        return failedInLoop ? RenderFrameResult::failed : RenderFrameResult::rendered;
+        if (failedInLoop) return RenderFrameResult::failed;
+        syncPostRenderBackdropFollowup();
+        return RenderFrameResult::rendered;
     }
 
     if (failedInLoop) {
@@ -3982,6 +4031,8 @@ App::RenderFrameResult App::renderCurrentFrame(bool callerHandlesStashedVerify) 
         && window_ && IsWindowVisible(window_)) {
         InvalidateRect(window_, nullptr, FALSE);
     }
+
+    syncPostRenderBackdropFollowup();
 
     if (!callerHandlesStashedVerify && !activeFinish_.active && !destroying_
         && !suppressingRender_ && !pendingReveal_.active
@@ -5530,6 +5581,7 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
     case WM_SETTINGCHANGE:
     case WM_THEMECHANGED:
         refreshSystemAppearance();
+        pendingBackdropRecheckStartTick_ = 0;
         if (isRendererReady()) renderer_.invalidateWindowBackdrop();
         if (rendererState_ != RendererState::initializing && IsWindowVisible(window_)) {
             if (isRenderSuppressed()) {
@@ -5538,6 +5590,7 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
                 renderCurrentFrame();
             }
         }
+        syncAnimationTimer();
         return 0;
 
     case inputStateMessage:
@@ -5671,6 +5724,13 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
 
     case backdropFrameMessage:
         if (isRendererReady() && !isRenderSuppressed() && IsWindowVisible(window_)) renderCurrentFrame();
+        return 0;
+
+    case backdropFollowupRepaintMessage:
+        backdropFollowupRepaintPosted_ = false;
+        if (isRendererReady() && !isRenderSuppressed() && IsWindowVisible(window_)) {
+            renderCurrentFrame();
+        }
         return 0;
 
     case diagnosticsChangedMessage:
@@ -5812,6 +5872,7 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
         return 0;
 
     case WM_WTSSESSION_CHANGE:
+        pendingBackdropRecheckStartTick_ = 0;
         if (isRendererReady()) {
             renderer_.invalidateBackdropCapture(true);
             renderer_.invalidateWindowBackdrop();
@@ -5823,6 +5884,7 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
         return 0;
 
     case WM_POWERBROADCAST:
+        pendingBackdropRecheckStartTick_ = 0;
         if (isRendererReady()) {
             renderer_.invalidateBackdropCapture(true);
             renderer_.invalidateWindowBackdrop();
@@ -5837,6 +5899,7 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
             pending.monitor = nullptr;
         }
         (void)worker_.cancel(Issue::displayChanged, 0);
+        pendingBackdropRecheckStartTick_ = 0;
         if (isRendererReady()) {
             renderer_.invalidateBackdropCapture(true);
             renderer_.invalidateWindowBackdrop();
@@ -5850,6 +5913,7 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
                 renderCurrentFrame();
             }
         }
+        syncAnimationTimer();
         return 0;
 
     case WM_QUERYENDSESSION:
@@ -5870,6 +5934,8 @@ LRESULT App::message(UINT code, WPARAM w, LPARAM l) {
         stashedVerify_.clear();
         clearHudSessionLifecycleState(/*preserveCloseCancelRetry=*/false);
         pendingTrayCommands_.clear();
+        pendingBackdropRecheckStartTick_ = 0;
+        backdropFollowupRepaintPosted_ = false;
         KillTimer(window_, bluetoothNoticeTimerId);
         uia_.detachAndDestroy();
         if (animTimerRunning_) {
