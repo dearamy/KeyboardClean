@@ -810,6 +810,101 @@ void testAutoStart() {
     cleanup();
 }
 
+struct Rgb8 {
+    std::uint8_t r = 0;
+    std::uint8_t g = 0;
+    std::uint8_t b = 0;
+
+    static constexpr Rgb8 fromHex(std::uint32_t rgb) noexcept {
+        return {
+            static_cast<std::uint8_t>((rgb >> 16) & 0xFFu),
+            static_cast<std::uint8_t>((rgb >> 8) & 0xFFu),
+            static_cast<std::uint8_t>(rgb & 0xFFu)
+        };
+    }
+
+    [[nodiscard]] constexpr std::uint32_t packedRgb() const noexcept {
+        return (static_cast<std::uint32_t>(r) << 16)
+             | (static_cast<std::uint32_t>(g) << 8)
+             | static_cast<std::uint32_t>(b);
+    }
+
+    [[nodiscard]] constexpr std::uint32_t packedBgraOpaque() const noexcept {
+        constexpr std::uint32_t kOpaqueAlphaMask = 0xFF000000u;
+        return kOpaqueAlphaMask
+             | (static_cast<std::uint32_t>(r) << 16)
+             | (static_cast<std::uint32_t>(g) << 8)
+             | static_cast<std::uint32_t>(b);
+    }
+
+    [[nodiscard]] constexpr ColorRgba toColorRgba() const noexcept {
+        constexpr float kChannelMax = 255.0f;
+        return {
+            static_cast<float>(r) / kChannelMax,
+            static_cast<float>(g) / kChannelMax,
+            static_cast<float>(b) / kChannelMax,
+            1.0f
+        };
+    }
+};
+
+struct ColorSweepResult {
+    std::size_t rawCount = 0;
+    std::vector<Rgb8> uniqueColors;
+};
+
+ColorSweepResult buildExhaustiveColorSweep() {
+    constexpr int kGrayscaleLevelCount = 256;
+    constexpr std::uint8_t kRgbCubeLevels[] = {0u, 64u, 128u, 192u, 255u};
+    constexpr std::size_t kExpectedRawSampleCount = 381u;
+    constexpr std::size_t kExpectedUniqueColorCount = 376u;
+
+    ColorSweepResult out{};
+    std::vector<std::uint32_t> seenPacked;
+    seenPacked.reserve(kExpectedUniqueColorCount);
+    out.uniqueColors.reserve(kExpectedUniqueColorCount);
+
+    const auto addSample = [&](std::uint8_t r, std::uint8_t g, std::uint8_t b) {
+        ++out.rawCount;
+        const Rgb8 color{r, g, b};
+        const std::uint32_t packed = color.packedRgb();
+        if (std::find(seenPacked.begin(), seenPacked.end(), packed) == seenPacked.end()) {
+            seenPacked.push_back(packed);
+            out.uniqueColors.push_back(color);
+        }
+    };
+
+    for (int level = 0; level < kGrayscaleLevelCount; ++level) {
+        const auto byteVal = static_cast<std::uint8_t>(level);
+        addSample(byteVal, byteVal, byteVal);
+    }
+    for (std::uint8_t r : kRgbCubeLevels) {
+        for (std::uint8_t g : kRgbCubeLevels) {
+            for (std::uint8_t b : kRgbCubeLevels) {
+                addSample(r, g, b);
+            }
+        }
+    }
+
+    expect(out.rawCount == kExpectedRawSampleCount && out.uniqueColors.size() == kExpectedUniqueColorCount,
+           "Exhaustive color sweep must produce 381 raw samples deduplicated to 376 unique colors");
+    return out;
+}
+
+[[nodiscard]] float sdRoundedBoxDip(float px, float py, const DipRect& rect, float radius) noexcept {
+    constexpr float kHalf = 0.5f;
+    const float cx = kHalf * (rect.left + rect.right);
+    const float cy = kHalf * (rect.top + rect.bottom);
+    const float bx = std::max(kHalf, kHalf * (rect.right - rect.left));
+    const float by = std::max(kHalf, kHalf * (rect.bottom - rect.top));
+    const float rr = std::min(radius, std::min(bx, by));
+    const float qx = std::fabs(px - cx) - (bx - rr);
+    const float qy = std::fabs(py - cy) - (by - rr);
+    const float ox = std::max(qx, 0.0f);
+    const float oy = std::max(qy, 0.0f);
+    return std::sqrt(ox * ox + oy * oy) + std::min(std::max(qx, qy), 0.0f) - rr;
+}
+
 void testLayoutAndContrast() {
     const auto s1080 = GlassLayout::windowSizeForWorkArea({0, 0, 1920, 1040}, 96);
     expect(s1080.width == 680.0f && s1080.height == 588.0f, "1080p@100% should use nominal 680x588");
@@ -914,80 +1009,179 @@ void testLayoutAndContrast() {
     auto L150 = GlassLayout::compute(sTiny.width, sTiny.height, Phase::locked, LockTargets::keyboardOnly(), AppPage::main, false, false);
     expect(std::fabs(L150.dialOuterRadius * 2.0f - 64.0f) < 1.0f, "150h micro sphere should be 64 DIP");
 
-    // Contrast & optical transparency verification
-    const auto dark = GlassPalette::make(true, true, false);
-    const auto light = GlassPalette::make(false, true, false);
-    const ColorRgba white{1, 1, 1, 1}, black{0, 0, 0, 1};
+    // Contrast & optical transparency verification (direct legibility, zero artificial textBackplate reliance)
+    constexpr double kMinCtaScrimStartContrast = 7.5;
+    constexpr double kMinCtaScrimEndContrast = 9.0;
+    constexpr double kMinDarkPrimaryContrast = 5.0;
+    constexpr double kMinLightPrimaryContrast = 7.0;
+    constexpr double kMinSecondaryContrast = 4.5;
+    constexpr double kMinOrbCountdownContrast = 6.0;
+    constexpr double kMinOrbSubtitleContrast = 4.5;
+    constexpr float kMinProgressArcAlpha = 0.90f;
+    constexpr float kMinGuardedSlabPassThrough = 0.70f;
+    constexpr float kOpaqueAlpha = 1.0f;
+    constexpr float kAlphaEpsilon = 1e-5f;
 
-    expect(contrastRatio(dark.textOnAccent, compositeOver(dark.ctaTextScrimStart, white)) >= 7.5,
-           "Dark CTA scrim start contrast below 7.5:1");
-    expect(contrastRatio(dark.textOnAccent, compositeOver(dark.ctaTextScrimEnd, white)) >= 9.0,
-           "Dark CTA scrim end contrast below 9.0:1");
-    expect(contrastRatio(light.textOnAccent, compositeOver(light.ctaTextScrimStart, white)) >= 7.5,
-           "Light CTA scrim start contrast below 7.5:1");
-    expect(contrastRatio(light.textOnAccent, compositeOver(light.ctaTextScrimEnd, white)) >= 9.0,
-           "Light CTA scrim end contrast below 9.0:1");
+    const auto darkGuarded = GlassPalette::make(true, true, false, true);
+    const auto lightGuarded = GlassPalette::make(false, true, false, true);
+    const auto darkFallback = GlassPalette::make(true, true, false, false);
+    const auto lightFallback = GlassPalette::make(false, true, false, false);
+    const auto darkOpaque = GlassPalette::make(true, false, false, false);
+    const auto lightOpaque = GlassPalette::make(false, false, false, false);
+    const ColorRgba white{1.0f, 1.0f, 1.0f, 1.0f};
+    const ColorRgba black{0.0f, 0.0f, 0.0f, 1.0f};
 
-    const ColorRgba backgrounds[] = {black, white};
-    for (const auto& bg : backgrounds) {
-        const auto lightSlab = compositeOver(light.slabWashMid, bg);
-        const auto darkSlab = compositeOver(dark.slabWashMid, bg);
+    expect(darkGuarded.luminosityGuarded && lightGuarded.luminosityGuarded,
+           "Guarded translucent palettes must set luminosityGuarded == true");
+    expect(!darkFallback.luminosityGuarded && !lightFallback.luminosityGuarded,
+           "Fail-closed unguarded palettes must set luminosityGuarded == false");
+    expect(!darkOpaque.transparent && !lightOpaque.transparent
+           && !darkOpaque.luminosityGuarded && !lightOpaque.luminosityGuarded,
+           "Opaque palettes must disable transparency and luminosityGuarded");
 
-        const auto lightCavity = compositeOver(light.sphereCavity, lightSlab);
-        const auto lightCavityBacking = compositeOver(light.textBackplate, lightCavity);
-        expect(contrastRatio(light.textPrimary, lightCavityBacking) >= 7.0,
-               "Light orb countdown backed contrast below 7.0:1");
-        expect(contrastRatio(light.textPrimary, lightCavity) >= 6.0,
-               "Light direct orb countdown contrast below 6.0:1");
-        expect(contrastRatio(light.textSecondary, lightCavity) >= 4.5,
-               "Light direct orb subtitle contrast below 4.5:1");
+    expect(std::fabs(darkGuarded.slabWashMid.a - kDarkSlabGuardedWashAlpha) < kAlphaEpsilon
+           && std::fabs(lightGuarded.slabWashMid.a - kLightSlabGuardedWashAlpha) < kAlphaEpsilon,
+           "Guarded translucent slab wash alpha must match kDarkSlabGuardedWashAlpha / kLightSlabGuardedWashAlpha");
+    expect(std::fabs(darkFallback.slabWashMid.a - kDarkSlabFallbackWashAlpha) < kAlphaEpsilon
+           && std::fabs(lightFallback.slabWashMid.a - kLightSlabFallbackWashAlpha) < kAlphaEpsilon,
+           "Fail-closed unguarded slab wash alpha must match kDarkSlabFallbackWashAlpha / kLightSlabFallbackWashAlpha");
+    expect((kOpaqueAlpha - darkGuarded.slabWashMid.a) >= kMinGuardedSlabPassThrough
+           && (kOpaqueAlpha - lightGuarded.slabWashMid.a) >= kMinGuardedSlabPassThrough,
+           "Guarded translucent slab must preserve >= 70% live frosted backdrop pass-through");
 
-        const auto darkCavity = compositeOver(dark.sphereCavity, darkSlab);
-        const auto darkCavityBacking = compositeOver(dark.textBackplate, darkCavity);
-        expect(contrastRatio(dark.textPrimary, darkCavityBacking) >= 7.0,
-               "Dark orb countdown backed contrast below 7.0:1");
-        expect(contrastRatio(dark.textPrimary, darkCavity) >= 6.0,
-               "Dark direct orb countdown contrast below 6.0:1");
-        expect(contrastRatio(dark.textSecondary, darkCavity) >= 4.5,
-               "Dark direct orb subtitle contrast below 4.5:1");
+    expect(std::fabs(darkOpaque.slabWashTopLeft.a - kOpaqueAlpha) < kAlphaEpsilon
+           && std::fabs(darkOpaque.slabWashMid.a - kOpaqueAlpha) < kAlphaEpsilon
+           && std::fabs(darkOpaque.slabWashBottomRight.a - kOpaqueAlpha) < kAlphaEpsilon
+           && std::fabs(lightOpaque.slabWashTopLeft.a - kOpaqueAlpha) < kAlphaEpsilon
+           && std::fabs(lightOpaque.slabWashMid.a - kOpaqueAlpha) < kAlphaEpsilon
+           && std::fabs(lightOpaque.slabWashBottomRight.a - kOpaqueAlpha) < kAlphaEpsilon,
+           "Opaque palettes must keep all slabWash*.a stops equal to 1.0");
+    expect(std::fabs(darkOpaque.veilTint.a - kDarkOpaqueVeilAlpha) < kAlphaEpsilon,
+           "Opaque dark palette veilTint.a must equal kDarkOpaqueVeilAlpha");
+    expect(std::fabs(darkGuarded.veilTint.a - kDarkTransparentVeilAlpha) < kAlphaEpsilon
+           && std::fabs(darkFallback.veilTint.a - kDarkTransparentVeilAlpha) < kAlphaEpsilon,
+           "Transparent dark palettes must use kDarkTransparentVeilAlpha for veilTint.a");
+    expect(std::fabs(lightGuarded.veilTint.a - kLightVeilAlpha) < kAlphaEpsilon
+           && std::fabs(lightFallback.veilTint.a - kLightVeilAlpha) < kAlphaEpsilon
+           && std::fabs(lightOpaque.veilTint.a - kLightVeilAlpha) < kAlphaEpsilon,
+           "Light palettes must use kLightVeilAlpha for veilTint.a");
 
-        expect(light.progressArcNormal.a >= 0.90f && light.progressArcUrgent.a >= 0.90f
-               && dark.progressArcNormal.a >= 0.90f && dark.progressArcUrgent.a >= 0.90f,
-               "Progress arc semantic tokens must remain crisp and opaque");
-
-        const auto lightSummaryBg = compositeOver(light.textBackplate, compositeOver(light.modeSelectedFill, lightSlab));
-        const auto darkSummaryBg = compositeOver(dark.textBackplate, compositeOver(dark.modeSelectedFill, darkSlab));
-        expect(contrastRatio(light.textPrimary, lightSummaryBg) >= 6.0, "Light summary primary text contrast below 6.0:1");
-        expect(contrastRatio(light.textSecondary, lightSummaryBg) >= 4.5, "Light summary secondary text contrast below 4.5:1");
-        expect(contrastRatio(dark.textPrimary, darkSummaryBg) >= 6.0, "Dark summary primary text contrast below 6.0:1");
-        expect(contrastRatio(dark.textSecondary, darkSummaryBg) >= 4.5, "Dark summary secondary text contrast below 4.5:1");
-        // Direct legibility on the frosted glass slab without relying on textBackplate
-        expect(contrastRatio(light.textPrimary, lightSlab) >= 7.0, "Light frosted slab direct primary text contrast below 7.0:1");
-        expect(contrastRatio(dark.textPrimary, darkSlab) >= 5.0, "Dark frosted slab direct primary text contrast below 5.0:1");
+    for (const auto* pal : {&darkGuarded, &lightGuarded, &darkFallback, &lightFallback}) {
+        expect(contrastRatio(pal->textOnAccent, compositeOver(pal->ctaTextScrimStart, white)) >= kMinCtaScrimStartContrast,
+               "CTA scrim start contrast below 7.5:1");
+        expect(contrastRatio(pal->textOnAccent, compositeOver(pal->ctaTextScrimEnd, white)) >= kMinCtaScrimEndContrast,
+               "CTA scrim end contrast below 9.0:1");
+        expect(pal->progressArcNormal.a >= kMinProgressArcAlpha && pal->progressArcUrgent.a >= kMinProgressArcAlpha,
+               "Progress arc semantic tokens must remain crisp and opaque (>= 0.90 alpha)");
     }
 
-    constexpr float kMinFrostedPanelPassThrough = 0.22f;
-    constexpr float kMaxFrostedPanelPassThrough = 0.42f;
-    constexpr float kMinFrostedSummaryPassThrough = 0.12f;
-    constexpr float kMaxFrostedSummaryPassThrough = 0.32f;
-    constexpr float kMinFrostedSphereCavityPassThrough = 0.16f;
-    constexpr float kMaxFrostedSphereCavityPassThrough = 0.36f;
+    struct CardStateCase {
+        bool hovered;
+        bool pressed;
+        bool accent;
+    };
+    constexpr CardStateCase kCardStates[] = {
+        {false, false, false}, // idle
+        {false, false, true},  // accent
+        {true,  false, false}, // control hover
+        {true,  false, true},  // accent hover
+        {false, true,  false}, // control pressed
+        {false, true,  true}   // accent pressed
+    };
 
-    const float lightPanelPassThrough = 1.0f - light.slabWashMid.a;
-    const float darkPanelPassThrough = 1.0f - dark.slabWashMid.a;
-    const float lightSummaryPassThrough = (1.0f - light.slabWashMid.a) * (1.0f - light.modeSelectedFill.a);
-    const float darkSummaryPassThrough = (1.0f - dark.slabWashMid.a) * (1.0f - dark.modeSelectedFill.a);
-    const float lightSphereEmptyPassThrough = (1.0f - light.slabWashMid.a) * (1.0f - light.sphereCavity.a);
-    const float darkSphereEmptyPassThrough = (1.0f - dark.slabWashMid.a) * (1.0f - dark.sphereCavity.a);
-    expect(lightPanelPassThrough >= kMinFrostedPanelPassThrough && lightPanelPassThrough <= kMaxFrostedPanelPassThrough
-           && darkPanelPassThrough >= kMinFrostedPanelPassThrough && darkPanelPassThrough <= kMaxFrostedPanelPassThrough,
-           "Frosted panel wash outside target translucent range (22%-42% pass-through)");
-    expect(lightSummaryPassThrough >= kMinFrostedSummaryPassThrough && lightSummaryPassThrough <= kMaxFrostedSummaryPassThrough
-           && darkSummaryPassThrough >= kMinFrostedSummaryPassThrough && darkSummaryPassThrough <= kMaxFrostedSummaryPassThrough,
-           "Frosted summary card outside target translucent range");
-    expect(lightSphereEmptyPassThrough >= kMinFrostedSphereCavityPassThrough && lightSphereEmptyPassThrough <= kMaxFrostedSphereCavityPassThrough
-           && darkSphereEmptyPassThrough >= kMinFrostedSphereCavityPassThrough && darkSphereEmptyPassThrough <= kMaxFrostedSphereCavityPassThrough,
-           "Frosted sphere cavity outside target translucent range");
+    // Exhaustive 376-unique-color sweep on guarded translucent palettes over applyFrostedBackdropTransfer
+    const ColorSweepResult sweep = buildExhaustiveColorSweep();
+    for (bool isDark : {true, false}) {
+        const auto& p = isDark ? darkGuarded : lightGuarded;
+        const double minPrimary = isDark ? kMinDarkPrimaryContrast : kMinLightPrimaryContrast;
+
+        for (const auto& sample : sweep.uniqueColors) {
+            const ColorRgba transferredBg = applyFrostedBackdropTransfer(sample.toColorRgba(), isDark);
+            const ColorRgba slab = compositeOver(p.slabWashMid, transferredBg);
+
+            expect(contrastRatio(p.textPrimary, slab) >= minPrimary,
+                   isDark ? "Guarded Dark slab direct primary contrast fell below 5.0:1 in 376-color sweep"
+                          : "Guarded Light slab direct primary contrast fell below 7.0:1 in 376-color sweep");
+            expect(contrastRatio(p.textSecondary, slab) >= kMinSecondaryContrast,
+                   isDark ? "Guarded Dark slab direct secondary contrast fell below 4.5:1 in 376-color sweep"
+                          : "Guarded Light slab direct secondary contrast fell below 4.5:1 in 376-color sweep");
+
+            for (const auto& cs : kCardStates) {
+                const ColorRgba cardBg = compositeOver(cardFillForState(p, cs.hovered, cs.pressed, cs.accent), slab);
+                expect(contrastRatio(p.textPrimary, cardBg) >= minPrimary,
+                       isDark ? "Guarded Dark card direct primary contrast fell below 5.0:1 in 376-color sweep"
+                              : "Guarded Light card direct primary contrast fell below 7.0:1 in 376-color sweep");
+                expect(contrastRatio(p.textSecondary, cardBg) >= kMinSecondaryContrast,
+                       isDark ? "Guarded Dark card direct secondary contrast fell below 4.5:1 in 376-color sweep"
+                              : "Guarded Light card direct secondary contrast fell below 4.5:1 in 376-color sweep");
+            }
+
+            // Stacked Hovered Summary Card + Nested Idle Duration Pill
+            const ColorRgba hoverCard = cardFillForState(p, true, false, true);
+            const ColorRgba idlePill = cardFillForState(p, false, false, false);
+            const ColorRgba stackedSummaryPillBg = compositeOver(idlePill, compositeOver(hoverCard, slab));
+            expect(contrastRatio(p.textPrimary, stackedSummaryPillBg) >= minPrimary,
+                   isDark ? "Guarded Dark hovered summary + idle duration pill primary contrast fell below 5.0:1"
+                          : "Guarded Light hovered summary + idle duration pill primary contrast fell below 7.0:1");
+            expect(contrastRatio(p.textSecondary, stackedSummaryPillBg) >= kMinSecondaryContrast,
+                   isDark ? "Guarded Dark hovered summary + idle duration pill secondary contrast fell below 4.5:1"
+                          : "Guarded Light hovered summary + idle duration pill secondary contrast fell below 4.5:1");
+
+            // 3-Layer Settings Shortcut Stack: idle card -> hovered shortcut well -> D2D keycap
+            const ColorRgba idleCard = cardFillForState(p, false, false, false);
+            const ColorRgba hoverWell = cardFillForState(p, true, false, false);
+            const ColorRgba settingsKeycapBg =
+                compositeOver(p.keycapFill, compositeOver(hoverWell, compositeOver(idleCard, slab)));
+            expect(contrastRatio(p.textPrimary, settingsKeycapBg) >= minPrimary,
+                   isDark ? "Guarded Dark 3-layer Settings shortcut keycap contrast fell below 5.0:1"
+                          : "Guarded Light 3-layer Settings shortcut keycap contrast fell below 7.0:1");
+
+            // Orb direct contrast without textBackplate
+            const ColorRgba cavity = compositeOver(p.sphereCavity, slab);
+            expect(contrastRatio(p.textPrimary, cavity) >= kMinOrbCountdownContrast,
+                   isDark ? "Guarded Dark direct orb countdown contrast fell below 6.0:1"
+                          : "Guarded Light direct orb countdown contrast fell below 6.0:1");
+            expect(contrastRatio(p.textSecondary, cavity) >= kMinOrbSubtitleContrast,
+                   isDark ? "Guarded Dark direct orb subtitle contrast fell below 4.5:1"
+                          : "Guarded Light direct orb subtitle contrast fell below 4.5:1");
+        }
+    }
+
+    // Fail-closed unguarded palettes over raw black & white without textBackplate
+    const ColorRgba rawExtremes[] = {black, white};
+    for (bool isDark : {true, false}) {
+        const auto& p = isDark ? darkFallback : lightFallback;
+        const double minPrimary = isDark ? kMinDarkPrimaryContrast : kMinLightPrimaryContrast;
+        for (const auto& bg : rawExtremes) {
+            const ColorRgba slab = compositeOver(p.slabWashMid, bg);
+            expect(contrastRatio(p.textPrimary, slab) >= minPrimary,
+                   isDark ? "Fail-closed Dark slab direct primary contrast fell below 5.0:1"
+                          : "Fail-closed Light slab direct primary contrast fell below 7.0:1");
+
+            for (const auto& cs : kCardStates) {
+                const ColorRgba cardBg = compositeOver(cardFillForState(p, cs.hovered, cs.pressed, cs.accent), slab);
+                expect(contrastRatio(p.textPrimary, cardBg) >= minPrimary,
+                       isDark ? "Fail-closed Dark card direct primary contrast fell below 5.0:1"
+                              : "Fail-closed Light card direct primary contrast fell below 7.0:1");
+            }
+
+            const ColorRgba idleCard = cardFillForState(p, false, false, false);
+            const ColorRgba hoverWell = cardFillForState(p, true, false, false);
+            const ColorRgba settingsKeycapBg =
+                compositeOver(p.keycapFill, compositeOver(hoverWell, compositeOver(idleCard, slab)));
+            expect(contrastRatio(p.textPrimary, settingsKeycapBg) >= minPrimary,
+                   isDark ? "Fail-closed Dark 3-layer Settings keycap contrast fell below 5.0:1"
+                          : "Fail-closed Light 3-layer Settings keycap contrast fell below 7.0:1");
+
+            const ColorRgba cavity = compositeOver(p.sphereCavity, slab);
+            expect(contrastRatio(p.textPrimary, cavity) >= kMinOrbCountdownContrast,
+                   isDark ? "Fail-closed Dark direct orb countdown contrast fell below 6.0:1"
+                          : "Fail-closed Light direct orb countdown contrast fell below 6.0:1");
+            expect(contrastRatio(p.textSecondary, cavity) >= kMinOrbSubtitleContrast,
+                   isDark ? "Fail-closed Dark direct orb subtitle contrast fell below 4.5:1"
+                          : "Fail-closed Light direct orb subtitle contrast fell below 4.5:1");
+        }
+    }
 }
 
 void testRenderedShaderCtaContrast() {
@@ -1281,8 +1475,10 @@ void testRenderedShaderOrbAndFrostedBlur() {
         // 1. Countdown orb direct contrast in Dark (over pure white) & Light (over pure black),
         //    checking EVERY pixel (stride 1, no inset) inside BOTH countdownTextRect and dialSubtitleRect
         //    across BOTH normal (0:47, urgencyMix = 0.0) and urgent (0:07, urgencyMix = 1.0) states,
-        //    covering both shader-sampled backdrop (hasBackdropTex = 1) and premultiplied WinRT
-        //    HostBackdropBrush pass-through (hasBackdropTex = 0).
+        //    covering ALL THREE shader modes:
+        //    (a) shader-sampled backdrop (hasBackdropTex = true)
+        //    (b) guarded WinRT pass-through (hasBackdropTex = false, winRtGuarded = true) over applyFrostedBackdropTransfer
+        //    (c) fail-closed unguarded WinRT pass-through (hasBackdropTex = false, winRtGuarded = false) over raw white/black
         struct OrbSampleCase {
             float remainingQ;
             float urgencyMix;
@@ -1291,8 +1487,21 @@ void testRenderedShaderOrbAndFrostedBlur() {
             {47.0f / 60.0f, 0.0f},
             {7.0f / 60.0f,  1.0f}
         };
+        struct OrbShaderMode {
+            bool hasBackdropTex;
+            bool winRtGuarded;
+        };
+        constexpr OrbShaderMode kOrbShaderModes[] = {
+            {true,  false},
+            {false, true},
+            {false, false}
+        };
         constexpr double kMinOrbCountdownContrast = 6.0;
         constexpr double kMinOrbSubtitleContrast = 4.5;
+        constexpr double kInitialMinContrast = 999.0;
+        constexpr float kChannelMax = 255.0f;
+        constexpr std::uint32_t kBlackHex = 0x000000u;
+        constexpr std::uint32_t kWhiteHex = 0xFFFFFFu;
 
         const auto layoutLocked = GlassLayout::compute(static_cast<float>(kTestWidth), static_cast<float>(kTestHeight),
                                                        Phase::locked, LockTargets::both(), AppPage::main, false, true);
@@ -1300,24 +1509,24 @@ void testRenderedShaderOrbAndFrostedBlur() {
                "Nominal locked orb must expose both countdown and subtitle rects");
 
         const auto minRectContrast = [&](const std::vector<std::uint8_t>& frame, const DipRect& rect,
-                                         ColorRgba fg, float bgVal) -> double {
+                                         ColorRgba fg, ColorRgba bgColor) -> double {
             const int x0 = std::max(0, static_cast<int>(std::ceil(rect.left)));
             const int x1 = std::min(kTestWidth - 1, static_cast<int>(std::floor(rect.right)));
             const int y0 = std::max(0, static_cast<int>(std::ceil(rect.top)));
             const int y1 = std::min(kTestHeight - 1, static_cast<int>(std::floor(rect.bottom)));
             expect(x0 <= x1 && y0 <= y1, "Empty pixel footprint in rendered orb contrast check");
-            double minRatio = 999.0;
+            double minRatio = kInitialMinContrast;
             for (int y = y0; y <= y1; ++y) {
                 for (int x = x0; x <= x1; ++x) {
                     const std::uint8_t* px =
                         &frame[(static_cast<std::size_t>(y) * static_cast<std::size_t>(kTestWidth)
                                 + static_cast<std::size_t>(x)) * kBgraBytesPerPixel];
-                    const float a = static_cast<float>(px[3]) / 255.0f;
+                    const float a = static_cast<float>(px[3]) / kChannelMax;
                     const float invA = 1.0f - a;
                     const ColorRgba rendered{
-                        std::clamp(static_cast<float>(px[2]) / 255.0f + invA * bgVal, 0.0f, 1.0f),
-                        std::clamp(static_cast<float>(px[1]) / 255.0f + invA * bgVal, 0.0f, 1.0f),
-                        std::clamp(static_cast<float>(px[0]) / 255.0f + invA * bgVal, 0.0f, 1.0f),
+                        std::clamp(static_cast<float>(px[2]) / kChannelMax + invA * bgColor.r, 0.0f, 1.0f),
+                        std::clamp(static_cast<float>(px[1]) / kChannelMax + invA * bgColor.g, 0.0f, 1.0f),
+                        std::clamp(static_cast<float>(px[0]) / kChannelMax + invA * bgColor.b, 0.0f, 1.0f),
                         1.0f
                     };
                     minRatio = std::min(minRatio, contrastRatio(fg, rendered));
@@ -1327,8 +1536,11 @@ void testRenderedShaderOrbAndFrostedBlur() {
         };
 
         for (bool isDark : {true, false}) {
-            const std::uint32_t bgPixel = isDark ? 0xFFFFFFFFu : 0xFF000000u;
-            const float bgVal = isDark ? 1.0f : 0.0f;
+            const Rgb8 worstRgb = isDark ? Rgb8::fromHex(kWhiteHex) : Rgb8::fromHex(kBlackHex);
+            const std::uint32_t bgPixel = worstRgb.packedBgraOpaque();
+            const ColorRgba rawBg = worstRgb.toColorRgba();
+            const ColorRgba transferredBg = applyFrostedBackdropTransfer(rawBg, isDark);
+
             ID3D11Texture2D* bgTex = nullptr;
             ID3D11ShaderResourceView* bgSrv = nullptr;
             D3D11_TEXTURE2D_DESC td{};
@@ -1344,10 +1556,12 @@ void testRenderedShaderOrbAndFrostedBlur() {
             expect(SUCCEEDED(dev->CreateTexture2D(&td, &init, &bgTex))
                    && SUCCEEDED(dev->CreateShaderResourceView(bgTex, nullptr, &bgSrv)), "Solid bg creation failed");
 
-            const auto pal = GlassPalette::make(isDark, true, false);
             try {
                 for (const auto& orbCase : kOrbCases) {
-                    for (bool hasBackdropTex : {true, false}) {
+                    for (const auto& mode : kOrbShaderModes) {
+                        const auto pal = GlassPalette::make(isDark, true, false, mode.winRtGuarded);
+                        const ColorRgba compositeBg = mode.winRtGuarded ? transferredBg : rawBg;
+
                         LiquidGlassCB cb{};
                         cb.windowMetrics[0] = static_cast<float>(kTestWidth);
                         cb.windowMetrics[1] = static_cast<float>(kTestHeight);
@@ -1362,8 +1576,8 @@ void testRenderedShaderOrbAndFrostedBlur() {
                         const OrbRingMetrics orbRing = computeOrbRingMetrics(layoutLocked.dialOuterRadius, layoutLocked.micro);
                         cb.slabParams[0] = layoutLocked.slabRadius;
                         cb.slabParams[1] = isDark ? 1.0f : 0.0f;
-                        cb.slabParams[2] = hasBackdropTex ? 1.0f : 0.0f;
-                        cb.slabParams[3] = 0.0f;
+                        cb.slabParams[2] = mode.hasBackdropTex ? 1.0f : 0.0f;
+                        cb.slabParams[3] = mode.winRtGuarded ? 1.0f : 0.0f;
                         cb.orbGeom[0] = layoutLocked.dialCenterX;
                         cb.orbGeom[1] = layoutLocked.dialCenterY;
                         cb.orbGeom[2] = layoutLocked.dialOuterRadius;
@@ -1374,16 +1588,16 @@ void testRenderedShaderOrbAndFrostedBlur() {
                         cb.orbState[3] = 0.0f; // holdFrac = 0
 
                         std::vector<std::uint8_t> frame;
-                        renderWithSrv(cb, hasBackdropTex ? bgSrv : nullptr, frame);
+                        renderWithSrv(cb, mode.hasBackdropTex ? bgSrv : nullptr, frame);
 
                         const double minCountdownRatio = minRectContrast(
-                            frame, layoutLocked.countdownTextRect, pal.textPrimary, bgVal);
+                            frame, layoutLocked.countdownTextRect, pal.textPrimary, compositeBg);
                         expect(minCountdownRatio >= kMinOrbCountdownContrast,
                                isDark ? "Rendered Dark orb countdown contrast over white fell below 6.0:1"
                                       : "Rendered Light orb countdown contrast over black fell below 6.0:1");
 
                         const double minSubtitleRatio = minRectContrast(
-                            frame, layoutLocked.dialSubtitleRect, pal.textSecondary, bgVal);
+                            frame, layoutLocked.dialSubtitleRect, pal.textSecondary, compositeBg);
                         expect(minSubtitleRatio >= kMinOrbSubtitleContrast,
                                isDark ? "Rendered Dark orb subtitle contrast over white fell below 4.5:1"
                                       : "Rendered Light orb subtitle contrast over black fell below 4.5:1");
@@ -1536,11 +1750,763 @@ void testRenderedShaderOrbAndFrostedBlur() {
             srv->Release();
             tex->Release();
         }
+
+        // 3. Large color block step-edge preservation (680x588 mipmapped vertical split in Dark Mode):
+        //    Verifies far-field plateaus (>= 50 DIP from seam) retain >= 95% of their steady-state color delta
+        //    and the 10%-90% transition width across x = 340 lies strictly inside [14, 52] px.
+        {
+            constexpr int kSplitSeamX = 340;
+            constexpr int kSplitCenterRowY = 294;
+            constexpr std::uint32_t kSplitLeftHex = 0x181C19u;
+            constexpr std::uint32_t kSplitRightHex = 0xE09050u;
+            constexpr int kSplitSteadyLeftStartX = 100;
+            constexpr int kSplitSteadyLeftEndX = 180;
+            constexpr int kSplitSteadyRightStartX = 500;
+            constexpr int kSplitSteadyRightEndX = 580;
+            constexpr int kSplitFarFieldLeftStartX = 280;
+            constexpr int kSplitFarFieldLeftEndX = 290;
+            constexpr int kSplitFarFieldRightStartX = 390;
+            constexpr int kSplitFarFieldRightEndX = 400;
+            constexpr int kSplitTransitionScanStartX = 200;
+            constexpr int kSplitTransitionScanEndX = 480;
+            constexpr double kSplitMinSteadyDeltaNorm = 0.08;
+            constexpr double kSplitMinPlateauRetention = 0.95;
+            constexpr double kSplitLowTransitionThreshold = 0.10;
+            constexpr double kSplitHighTransitionThreshold = 0.90;
+            constexpr int kSplitMinTransitionWidthPx = 14;
+            constexpr int kSplitMaxTransitionWidthPx = 52;
+
+            const Rgb8 leftRgb = Rgb8::fromHex(kSplitLeftHex);
+            const Rgb8 rightRgb = Rgb8::fromHex(kSplitRightHex);
+            std::vector<std::uint8_t> splitBg(
+                static_cast<std::size_t>(kTestWidth) * static_cast<std::size_t>(kTestHeight) * kBgraBytesPerPixel,
+                kOpaqueAlphaByte);
+            for (int y = 0; y < kTestHeight; ++y) {
+                for (int x = 0; x < kTestWidth; ++x) {
+                    const Rgb8 c = (x < kSplitSeamX) ? leftRgb : rightRgb;
+                    const std::size_t idx =
+                        (static_cast<std::size_t>(y) * static_cast<std::size_t>(kTestWidth)
+                         + static_cast<std::size_t>(x)) * kBgraBytesPerPixel;
+                    splitBg[idx + 0] = c.b;
+                    splitBg[idx + 1] = c.g;
+                    splitBg[idx + 2] = c.r;
+                    splitBg[idx + 3] = kOpaqueAlphaByte;
+                }
+            }
+
+            ID3D11Texture2D* tex = nullptr;
+            ID3D11ShaderResourceView* srv = nullptr;
+            D3D11_TEXTURE2D_DESC td{};
+            td.Width = static_cast<UINT>(kTestWidth);
+            td.Height = static_cast<UINT>(kTestHeight);
+            td.MipLevels = 0;
+            td.ArraySize = 1;
+            td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            td.SampleDesc.Count = 1;
+            td.Usage = D3D11_USAGE_DEFAULT;
+            td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+            td.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
+            expect(SUCCEEDED(dev->CreateTexture2D(&td, nullptr, &tex))
+                   && SUCCEEDED(dev->CreateShaderResourceView(tex, nullptr, &srv)),
+                   "Split-edge mipmap test texture creation failed");
+            ctx->UpdateSubresource(tex, 0, nullptr, splitBg.data(),
+                                   static_cast<UINT>(static_cast<std::size_t>(kTestWidth) * kBgraBytesPerPixel), 0);
+            ctx->GenerateMips(srv);
+
+            std::vector<std::uint8_t> frame;
+            try {
+                renderWithSrv(slabCb, srv, frame);
+            } catch (...) {
+                srv->Release();
+                tex->Release();
+                throw;
+            }
+            srv->Release();
+            tex->Release();
+
+            struct RgbD {
+                double r = 0.0;
+                double g = 0.0;
+                double b = 0.0;
+            };
+            const auto sampleRowRgb = [&](int x) -> RgbD {
+                const std::size_t idx =
+                    (static_cast<std::size_t>(kSplitCenterRowY) * static_cast<std::size_t>(kTestWidth)
+                     + static_cast<std::size_t>(x)) * kBgraBytesPerPixel;
+                return {
+                    static_cast<double>(frame[idx + 2]) / static_cast<double>(kChannelMax),
+                    static_cast<double>(frame[idx + 1]) / static_cast<double>(kChannelMax),
+                    static_cast<double>(frame[idx + 0]) / static_cast<double>(kChannelMax)
+                };
+            };
+            const auto meanRowRgb = [&](int xStart, int xEndInclusive) -> RgbD {
+                RgbD acc{};
+                const int count = xEndInclusive - xStart + 1;
+                expect(count > 0, "Invalid row range in split-edge test");
+                for (int x = xStart; x <= xEndInclusive; ++x) {
+                    const RgbD px = sampleRowRgb(x);
+                    acc.r += px.r;
+                    acc.g += px.g;
+                    acc.b += px.b;
+                }
+                const double invCount = 1.0 / static_cast<double>(count);
+                return {acc.r * invCount, acc.g * invCount, acc.b * invCount};
+            };
+
+            const RgbD steadyLeft = meanRowRgb(kSplitSteadyLeftStartX, kSplitSteadyLeftEndX);
+            const RgbD steadyRight = meanRowRgb(kSplitSteadyRightStartX, kSplitSteadyRightEndX);
+            const RgbD diff{
+                steadyRight.r - steadyLeft.r,
+                steadyRight.g - steadyLeft.g,
+                steadyRight.b - steadyLeft.b
+            };
+            const double diffNormSq = diff.r * diff.r + diff.g * diff.g + diff.b * diff.b;
+            expect(std::sqrt(diffNormSq) >= kSplitMinSteadyDeltaNorm,
+                   "Split-edge steady-state color delta between #181C19 and #E09050 is unexpectedly collapsed");
+
+            const auto normalizedProgress = [&](const RgbD& c) -> double {
+                return ((c.r - steadyLeft.r) * diff.r
+                      + (c.g - steadyLeft.g) * diff.g
+                      + (c.b - steadyLeft.b) * diff.b) / diffNormSq;
+            };
+
+            const RgbD farFieldLeft = meanRowRgb(kSplitFarFieldLeftStartX, kSplitFarFieldLeftEndX);
+            const RgbD farFieldRight = meanRowRgb(kSplitFarFieldRightStartX, kSplitFarFieldRightEndX);
+            const double retainedFraction =
+                normalizedProgress(farFieldRight) - normalizedProgress(farFieldLeft);
+            expect(retainedFraction >= kSplitMinPlateauRetention,
+                   "Far-field plateaus (>= 50 DIP from split seam) retained less than 95% of steady-state color delta");
+
+            int x10 = -1;
+            int x90 = -1;
+            for (int x = kSplitTransitionScanStartX; x <= kSplitTransitionScanEndX; ++x) {
+                const double t = normalizedProgress(sampleRowRgb(x));
+                if (x10 < 0 && t >= kSplitLowTransitionThreshold) {
+                    x10 = x;
+                }
+                if (x90 < 0 && t >= kSplitHighTransitionThreshold) {
+                    x90 = x;
+                }
+            }
+            expect(x10 > kSplitFarFieldLeftEndX && x90 > x10 && x90 < kSplitFarFieldRightStartX,
+                   "Split-edge 10%-90% transition crossings must sit cleanly inside the seam band");
+            const int transitionWidthPx = x90 - x10;
+            expect(transitionWidthPx >= kSplitMinTransitionWidthPx
+                   && transitionWidthPx <= kSplitMaxTransitionWidthPx,
+                   "Split-edge 10%-90% transition width fell outside [14, 52] px");
+        }
     } catch (...) {
         cleanupBase();
         throw;
     }
     cleanupBase();
+}
+
+void testRenderedShaderFrostedTranslucencyAndParity() {
+    // Verify via WARP D3D11 against the ACTUAL precompiled HLSL pixel shader:
+    // 1. 376-unique-color + adversarial WARP contrast sweep across slab, hovered summary card,
+    //    stacked hovered summary card + nested idle duration pill, and 3-layer Settings shortcut stack.
+    // 2. WinRT (hasBg=false, winRtGuarded=true over applyFrostedBackdropTransfer) <-> Capture (hasBg=true)
+    //    pixel-for-pixel brightness parity (<= 2/255 max RGB delta across entire slab interior)
+    //    plus output alpha translucency (<= 0.30 guarded) and fail-closed unguarded safety (>= 0.60).
+    // 3. Per-theme & per-layer differential pixel response over dual solid backdrops.
+    constexpr int kTestWidth = 680;
+    constexpr int kTestHeight = 588;
+    constexpr float kDefaultDpiScale = 1.0f;
+    constexpr float kFullUvScale = 1.0f;
+    constexpr float kChannelMax = 255.0f;
+    constexpr float kPixelCenterOffset = 0.5f;
+    constexpr float kSummaryCardRadiusDip = 26.0f;
+    constexpr float kSummaryPadXDip = 26.0f;
+    constexpr float kSummaryPadTopDip = 22.0f;
+    constexpr float kDurationPillWidthDip = 134.0f;
+    constexpr float kDurationPillTopOffsetDip = 1.0f;
+    constexpr float kDurationPillBottomOffsetDip = 23.0f;
+    constexpr float kDurationPillRadiusDip = 11.0f;
+    constexpr float kSettingsCardRadiusDip = 16.0f;
+    constexpr float kSettingsPillRadiusDip = 10.0f;
+    constexpr float kSlabInteriorInsetDip = 4.0f;
+    constexpr int kRegionInsetPx = 4;
+    constexpr int kCardInteriorInsetPx = 28;
+    constexpr int kCardBelowPillGapPx = 12;
+    constexpr int kPillInteriorInsetPx = 4;
+    constexpr int kWellInteriorInsetPx = 6;
+    constexpr int kSweepPatchMaxWidthPx = 16;
+    constexpr int kSweepPatchMaxHeightPx = 16;
+    constexpr double kMinDarkPrimaryContrast = 5.0;
+    constexpr double kMinLightPrimaryContrast = 7.0;
+    constexpr double kMinSecondaryContrast = 4.5;
+    constexpr float kMaxParityChannelDelta = 2.0f / kChannelMax;
+    constexpr float kMaxGuardedSlabOutputAlpha = 0.30f;
+    constexpr float kMinFailClosedSlabOutputAlpha = 0.60f;
+    constexpr double kMinDarkSlabDiffResponse = 0.45;
+    constexpr double kMinDarkSummaryCardDiffResponse = 0.42;
+    constexpr double kMinLightSlabDiffResponse = 0.36;
+    constexpr double kMinLightSummaryCardDiffResponse = 0.29;
+    constexpr double kRgbChannelCount = 3.0;
+
+    constexpr std::uint32_t kBlackHex = 0x000000u;
+    constexpr std::uint32_t kRedHex = 0xFF0000u;
+    constexpr std::uint32_t kGreenHex = 0x00FF00u;
+    constexpr std::uint32_t kBlueHex = 0x0000FFu;
+    constexpr std::uint32_t kYellowHex = 0xFFFF00u;
+    constexpr std::uint32_t kCyanHex = 0x00FFFFu;
+    constexpr std::uint32_t kMagentaHex = 0xFF00FFu;
+    constexpr std::uint32_t kWhiteHex = 0xFFFFFFu;
+    constexpr std::uint32_t kDarkGrayHex = 0x404040u;
+    constexpr std::uint32_t kMidGrayHex = 0x808080u;
+    constexpr std::uint32_t kDeepPineHex = 0x181C19u;
+    constexpr std::uint32_t kDustyRoseHex = 0xA0838Cu;
+    constexpr std::uint32_t kCobaltBlueHex = 0x3C82D2u;
+    constexpr std::uint32_t kWarmGoldHex = 0xE5C530u;
+
+    constexpr std::uint32_t kAdversarialHexes[] = {
+        kBlackHex, kRedHex, kGreenHex, kBlueHex, kYellowHex, kCyanHex, kMagentaHex, kWhiteHex,
+        kDarkGrayHex, kMidGrayHex, kDeepPineHex, kDustyRoseHex, kCobaltBlueHex, kWarmGoldHex
+    };
+    constexpr std::uint32_t kParityHexes[] = {
+        kBlackHex, kDarkGrayHex, kBlueHex, kGreenHex, kYellowHex, kDustyRoseHex, kWhiteHex
+    };
+
+    ID3D11Device* dev = nullptr;
+    ID3D11DeviceContext* ctx = nullptr;
+    const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_0};
+    expect(SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                                       levels, 1, D3D11_SDK_VERSION, &dev, nullptr, &ctx)) && dev && ctx,
+           "WARP D3D11 device creation failed for frosted translucency/parity test");
+
+    ID3D11VertexShader* vs = nullptr;
+    ID3D11PixelShader* ps = nullptr;
+    ID3D11SamplerState* samp = nullptr;
+    ID3D11BlendState* blend = nullptr;
+    ID3D11RasterizerState* scissorRs = nullptr;
+    ID3D11Texture2D* rtTex = nullptr;
+    ID3D11RenderTargetView* rtv = nullptr;
+    ID3D11Texture2D* staging = nullptr;
+    ID3D11Buffer* dynCb = nullptr;
+    ID3D11Texture2D* dynBgTex = nullptr;
+    ID3D11ShaderResourceView* dynBgSrv = nullptr;
+
+    const auto cleanup = [&]() {
+        if (dynBgSrv) dynBgSrv->Release();
+        if (dynBgTex) dynBgTex->Release();
+        if (dynCb) dynCb->Release();
+        if (staging) staging->Release();
+        if (rtv) rtv->Release();
+        if (rtTex) rtTex->Release();
+        if (scissorRs) scissorRs->Release();
+        if (blend) blend->Release();
+        if (samp) samp->Release();
+        if (ps) ps->Release();
+        if (vs) vs->Release();
+        if (ctx) ctx->Release();
+        if (dev) dev->Release();
+    };
+
+    try {
+        expect(SUCCEEDED(dev->CreateVertexShader(kLiquidGlassVSBytecode, sizeof(kLiquidGlassVSBytecode), nullptr, &vs))
+               && SUCCEEDED(dev->CreatePixelShader(kLiquidGlassPSBytecode, sizeof(kLiquidGlassPSBytecode), nullptr, &ps)),
+               "Precompiled HLSL shader creation failed for frosted translucency/parity test");
+
+        D3D11_SAMPLER_DESC sd{};
+        sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+        sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+        sd.MaxLOD = D3D11_FLOAT32_MAX;
+        expect(SUCCEEDED(dev->CreateSamplerState(&sd, &samp)), "Sampler creation failed");
+
+        D3D11_BLEND_DESC bd{};
+        bd.RenderTarget[0].BlendEnable = FALSE;
+        bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+        expect(SUCCEEDED(dev->CreateBlendState(&bd, &blend)), "BlendState creation failed");
+
+        D3D11_RASTERIZER_DESC rsd{};
+        rsd.FillMode = D3D11_FILL_SOLID;
+        rsd.CullMode = D3D11_CULL_NONE;
+        rsd.DepthClipEnable = TRUE;
+        rsd.ScissorEnable = TRUE;
+        expect(SUCCEEDED(dev->CreateRasterizerState(&rsd, &scissorRs)), "Scissor RasterizerState creation failed");
+
+        D3D11_TEXTURE2D_DESC rtd{};
+        rtd.Width = static_cast<UINT>(kTestWidth);
+        rtd.Height = static_cast<UINT>(kTestHeight);
+        rtd.MipLevels = 1;
+        rtd.ArraySize = 1;
+        rtd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        rtd.SampleDesc.Count = 1;
+        rtd.Usage = D3D11_USAGE_DEFAULT;
+        rtd.BindFlags = D3D11_BIND_RENDER_TARGET;
+        expect(SUCCEEDED(dev->CreateTexture2D(&rtd, nullptr, &rtTex))
+               && SUCCEEDED(dev->CreateRenderTargetView(rtTex, nullptr, &rtv)),
+               "Render target creation failed");
+
+        D3D11_TEXTURE2D_DESC stdDesc = rtd;
+        stdDesc.Usage = D3D11_USAGE_STAGING;
+        stdDesc.BindFlags = 0;
+        stdDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        expect(SUCCEEDED(dev->CreateTexture2D(&stdDesc, nullptr, &staging)), "Staging texture creation failed");
+
+        D3D11_BUFFER_DESC cbd{};
+        cbd.ByteWidth = static_cast<UINT>((sizeof(LiquidGlassCB) + 15u) & ~15u);
+        cbd.Usage = D3D11_USAGE_DYNAMIC;
+        cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        expect(SUCCEEDED(dev->CreateBuffer(&cbd, nullptr, &dynCb)), "Dynamic CB creation failed");
+
+        D3D11_TEXTURE2D_DESC bgDesc{};
+        bgDesc.Width = 1;
+        bgDesc.Height = 1;
+        bgDesc.MipLevels = 1;
+        bgDesc.ArraySize = 1;
+        bgDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        bgDesc.SampleDesc.Count = 1;
+        bgDesc.Usage = D3D11_USAGE_DYNAMIC;
+        bgDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        bgDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        expect(SUCCEEDED(dev->CreateTexture2D(&bgDesc, nullptr, &dynBgTex))
+               && SUCCEEDED(dev->CreateShaderResourceView(dynBgTex, nullptr, &dynBgSrv)),
+               "Dynamic 1x1 backdrop texture creation failed");
+
+        constexpr float kClearZero[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        const D3D11_VIEWPORT fullVp{
+            0.0f, 0.0f, static_cast<float>(kTestWidth), static_cast<float>(kTestHeight), 0.0f, 1.0f
+        };
+        ctx->OMSetRenderTargets(1, &rtv, nullptr);
+        ctx->OMSetBlendState(blend, kClearZero, 0xFFFFFFFFu);
+        ctx->RSSetViewports(1, &fullVp);
+        ctx->RSSetState(scissorRs);
+        ctx->IASetInputLayout(nullptr);
+        ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ctx->VSSetShader(vs, nullptr, 0);
+        ctx->PSSetShader(ps, nullptr, 0);
+        ctx->PSSetConstantBuffers(0, 1, &dynCb);
+        ctx->PSSetSamplers(0, 1, &samp);
+
+        struct PixelRect {
+            int left = 0;
+            int top = 0;
+            int right = 0;
+            int bottom = 0;
+
+            [[nodiscard]] int width() const noexcept { return right - left; }
+            [[nodiscard]] int height() const noexcept { return bottom - top; }
+        };
+
+        const auto makeInsetPixelRect = [&](const DipRect& r, int insetPx) -> PixelRect {
+            PixelRect out{
+                std::max(0, static_cast<int>(std::ceil(r.left)) + insetPx),
+                std::max(0, static_cast<int>(std::ceil(r.top)) + insetPx),
+                std::min(kTestWidth, static_cast<int>(std::floor(r.right)) - insetPx),
+                std::min(kTestHeight, static_cast<int>(std::floor(r.bottom)) - insetPx)
+            };
+            expect(out.width() > 0 && out.height() > 0, "Inset pixel rect is empty");
+            return out;
+        };
+
+        const auto centeredSubRect = [](const PixelRect& full, int maxW, int maxH) -> PixelRect {
+            const int w = std::min(full.width(), maxW);
+            const int h = std::min(full.height(), maxH);
+            const int x0 = full.left + (full.width() - w) / 2;
+            const int y0 = full.top + (full.height() - h) / 2;
+            PixelRect out{x0, y0, x0 + w, y0 + h};
+            expect(out.width() > 0 && out.height() > 0, "Centered sub-rect is empty");
+            return out;
+        };
+
+        const auto uploadUniformBackdrop = [&](Rgb8 color) {
+            D3D11_MAPPED_SUBRESOURCE bgMap{};
+            expect(SUCCEEDED(ctx->Map(dynBgTex, 0, D3D11_MAP_WRITE_DISCARD, 0, &bgMap)),
+                   "Dynamic backdrop map failed");
+            const std::uint32_t bgra = color.packedBgraOpaque();
+            std::memcpy(bgMap.pData, &bgra, sizeof(bgra));
+            ctx->Unmap(dynBgTex, 0);
+        };
+
+        const auto uploadCb = [&](const LiquidGlassCB& data) {
+            D3D11_MAPPED_SUBRESOURCE cbMap{};
+            expect(SUCCEEDED(ctx->Map(dynCb, 0, D3D11_MAP_WRITE_DISCARD, 0, &cbMap)),
+                   "Dynamic CB map failed");
+            std::memcpy(cbMap.pData, &data, sizeof(data));
+            ctx->Unmap(dynCb, 0);
+        };
+
+        const auto renderPatch = [&](const LiquidGlassCB& data, bool bindBg, const PixelRect& rect,
+                                     std::vector<std::uint8_t>& outPatchBgra) {
+            uploadCb(data);
+            ID3D11ShaderResourceView* srv = bindBg ? dynBgSrv : nullptr;
+            ctx->PSSetShaderResources(0, 1, &srv);
+            const D3D11_RECT scissor{rect.left, rect.top, rect.right, rect.bottom};
+            ctx->RSSetScissorRects(1, &scissor);
+            ctx->Draw(3, 0);
+            ID3D11ShaderResourceView* nullSrv = nullptr;
+            ctx->PSSetShaderResources(0, 1, &nullSrv);
+
+            const D3D11_BOX srcBox{
+                static_cast<UINT>(rect.left), static_cast<UINT>(rect.top), 0u,
+                static_cast<UINT>(rect.right), static_cast<UINT>(rect.bottom), 1u
+            };
+            ctx->CopySubresourceRegion(staging, 0, 0u, 0u, 0u, rtTex, 0, &srcBox);
+
+            D3D11_MAPPED_SUBRESOURCE map{};
+            expect(SUCCEEDED(ctx->Map(staging, 0, D3D11_MAP_READ, 0, &map)), "Staging map failed");
+            const int w = rect.width();
+            const int h = rect.height();
+            const std::size_t rowBytes = static_cast<std::size_t>(w) * kBgraBytesPerPixel;
+            outPatchBgra.resize(static_cast<std::size_t>(h) * rowBytes);
+            const auto* base = static_cast<const std::uint8_t*>(map.pData);
+            for (int y = 0; y < h; ++y) {
+                std::memcpy(&outPatchBgra[static_cast<std::size_t>(y) * rowBytes],
+                            base + static_cast<std::size_t>(y) * map.RowPitch,
+                            rowBytes);
+            }
+            ctx->Unmap(staging, 0);
+        };
+
+        const auto makeBaseCb = [&](const GlassLayout& layout, bool isDark, bool hasBg, bool winRtGuarded) {
+            LiquidGlassCB cb{};
+            cb.windowMetrics[0] = static_cast<float>(kTestWidth);
+            cb.windowMetrics[1] = static_cast<float>(kTestHeight);
+            cb.windowMetrics[2] = kDefaultDpiScale;
+            cb.backdropUV[2] = kFullUvScale;
+            cb.backdropUV[3] = kFullUvScale;
+            cb.slabRect[0] = layout.slabRect.left;
+            cb.slabRect[1] = layout.slabRect.top;
+            cb.slabRect[2] = layout.slabRect.right;
+            cb.slabRect[3] = layout.slabRect.bottom;
+            cb.slabParams[0] = layout.slabRadius;
+            cb.slabParams[1] = isDark ? 1.0f : 0.0f;
+            cb.slabParams[2] = hasBg ? 1.0f : 0.0f;
+            cb.slabParams[3] = winRtGuarded ? 1.0f : 0.0f;
+            return cb;
+        };
+
+        const auto layoutReady = GlassLayout::compute(
+            static_cast<float>(kTestWidth), static_cast<float>(kTestHeight),
+            Phase::ready, LockTargets::both(), AppPage::main, false, true);
+        const auto layoutSettings = GlassLayout::compute(
+            static_cast<float>(kTestWidth), static_cast<float>(kTestHeight),
+            Phase::ready, LockTargets::both(), AppPage::settings, true, true);
+
+        const DipRect durPillRect{
+            layoutReady.lockSummaryRect.right - kSummaryPadXDip - kDurationPillWidthDip,
+            layoutReady.lockSummaryRect.top + kSummaryPadTopDip + kDurationPillTopOffsetDip,
+            layoutReady.lockSummaryRect.right - kSummaryPadXDip,
+            layoutReady.lockSummaryRect.top + kSummaryPadTopDip + kDurationPillBottomOffsetDip
+        };
+        const DipRect summaryCardBodyRect{
+            layoutReady.lockSummaryRect.left + static_cast<float>(kCardInteriorInsetPx),
+            durPillRect.bottom + static_cast<float>(kCardBelowPillGapPx),
+            layoutReady.lockSummaryRect.right - static_cast<float>(kCardInteriorInsetPx),
+            layoutReady.lockSummaryRect.bottom - static_cast<float>(kCardInteriorInsetPx)
+        };
+
+        const PixelRect fullFrameRect{0, 0, kTestWidth, kTestHeight};
+        const PixelRect slabPatchFull = makeInsetPixelRect(layoutReady.statusStripRect, kRegionInsetPx);
+        const PixelRect cardPatchFull = makeInsetPixelRect(summaryCardBodyRect, 0);
+        const PixelRect durPillPatchFull = makeInsetPixelRect(durPillRect, kPillInteriorInsetPx);
+        const PixelRect settingsWellPatchFull = makeInsetPixelRect(layoutSettings.shortcutWellRect, kWellInteriorInsetPx);
+
+        const PixelRect slabPatchSweep = centeredSubRect(slabPatchFull, kSweepPatchMaxWidthPx, kSweepPatchMaxHeightPx);
+        const PixelRect cardPatchSweep = centeredSubRect(cardPatchFull, kSweepPatchMaxWidthPx, kSweepPatchMaxHeightPx);
+        const PixelRect durPillPatchSweep = centeredSubRect(durPillPatchFull, kSweepPatchMaxWidthPx, kSweepPatchMaxHeightPx);
+        const PixelRect settingsWellPatchSweep =
+            centeredSubRect(settingsWellPatchFull, kSweepPatchMaxWidthPx, kSweepPatchMaxHeightPx);
+
+        const auto checkOpaquePatchContrast = [&](const std::vector<std::uint8_t>& patch,
+                                                  const PixelRect& rect,
+                                                  ColorRgba fg,
+                                                  double minRatio,
+                                                  const char* errMsg,
+                                                  const ColorRgba* topOverlay = nullptr) {
+            const std::size_t pixelCount = static_cast<std::size_t>(rect.width()) * static_cast<std::size_t>(rect.height());
+            expect(patch.size() == pixelCount * kBgraBytesPerPixel && pixelCount > 0u,
+                   "Unexpected WARP patch buffer size");
+            for (std::size_t i = 0; i < pixelCount; ++i) {
+                const std::uint8_t* px = &patch[i * kBgraBytesPerPixel];
+                expect(px[3] == kOpaqueAlphaByte,
+                       "Capture-backdrop WARP slab interior pixel must output full alpha == 255");
+                ColorRgba surface{
+                    static_cast<float>(px[2]) / kChannelMax,
+                    static_cast<float>(px[1]) / kChannelMax,
+                    static_cast<float>(px[0]) / kChannelMax,
+                    1.0f
+                };
+                if (topOverlay != nullptr) {
+                    surface = compositeOver(*topOverlay, surface);
+                }
+                expect(contrastRatio(fg, surface) >= minRatio, errMsg);
+            }
+        };
+
+        // 1. 376-unique-color + adversarial WARP contrast sweep (hasBg = true)
+        const ColorSweepResult sweep = buildExhaustiveColorSweep();
+        std::vector<Rgb8> sweepColors = sweep.uniqueColors;
+        std::vector<std::uint32_t> adversarialSet;
+        for (std::uint32_t hex : kAdversarialHexes) {
+            adversarialSet.push_back(hex);
+            const Rgb8 adv = Rgb8::fromHex(hex);
+            const auto it = std::find_if(sweepColors.begin(), sweepColors.end(),
+                                         [&](const Rgb8& c) { return c.packedRgb() == adv.packedRgb(); });
+            if (it == sweepColors.end()) {
+                sweepColors.push_back(adv);
+            }
+        }
+
+        std::vector<std::uint8_t> patchBuf;
+        for (bool isDark : {true, false}) {
+            const auto pal = GlassPalette::make(isDark, true, false, true);
+            const double minPrimary = isDark ? kMinDarkPrimaryContrast : kMinLightPrimaryContrast;
+
+            LiquidGlassCB cbReady = makeBaseCb(layoutReady, isDark, true, false);
+            cbReady.glassCards[0][0] = layoutReady.lockSummaryRect.left;
+            cbReady.glassCards[0][1] = layoutReady.lockSummaryRect.top;
+            cbReady.glassCards[0][2] = layoutReady.lockSummaryRect.right;
+            cbReady.glassCards[0][3] = layoutReady.lockSummaryRect.bottom;
+            cbReady.glassCardMeta[0][0] = kSummaryCardRadiusDip;
+            cbReady.glassCardMeta[0][1] = 1.0f; // hovered
+            cbReady.glassCardMeta[0][2] = 0.0f; // not pressed
+            cbReady.glassCardMeta[0][3] = 1.0f; // accent
+            cbReady.extraPills[0][0] = durPillRect.left;
+            cbReady.extraPills[0][1] = durPillRect.top;
+            cbReady.extraPills[0][2] = durPillRect.right;
+            cbReady.extraPills[0][3] = durPillRect.bottom;
+            cbReady.extraPillMeta[0][0] = kDurationPillRadiusDip;
+            cbReady.extraPillMeta[0][1] = 0.0f; // idle
+            cbReady.extraPillMeta[0][2] = 0.0f;
+            cbReady.extraPillMeta[0][3] = 0.0f;
+
+            LiquidGlassCB cbSettings = makeBaseCb(layoutSettings, isDark, true, false);
+            cbSettings.glassCards[1][0] = layoutSettings.shortcutCardRect.left;
+            cbSettings.glassCards[1][1] = layoutSettings.shortcutCardRect.top;
+            cbSettings.glassCards[1][2] = layoutSettings.shortcutCardRect.right;
+            cbSettings.glassCards[1][3] = layoutSettings.shortcutCardRect.bottom;
+            cbSettings.glassCardMeta[1][0] = kSettingsCardRadiusDip;
+            cbSettings.glassCardMeta[1][1] = 0.0f; // idle card
+            cbSettings.glassCardMeta[1][2] = 0.0f;
+            cbSettings.glassCardMeta[1][3] = 0.0f;
+            cbSettings.extraPills[0][0] = layoutSettings.shortcutWellRect.left;
+            cbSettings.extraPills[0][1] = layoutSettings.shortcutWellRect.top;
+            cbSettings.extraPills[0][2] = layoutSettings.shortcutWellRect.right;
+            cbSettings.extraPills[0][3] = layoutSettings.shortcutWellRect.bottom;
+            cbSettings.extraPillMeta[0][0] = kSettingsPillRadiusDip;
+            cbSettings.extraPillMeta[0][1] = 1.0f; // hovered shortcut well
+            cbSettings.extraPillMeta[0][2] = 0.0f;
+            cbSettings.extraPillMeta[0][3] = 0.0f;
+
+            for (const Rgb8& bg : sweepColors) {
+                uploadUniformBackdrop(bg);
+                const bool useFullFootprint =
+                    std::find(adversarialSet.begin(), adversarialSet.end(), bg.packedRgb()) != adversarialSet.end();
+                const PixelRect& slabRect = useFullFootprint ? slabPatchFull : slabPatchSweep;
+                const PixelRect& cardRect = useFullFootprint ? cardPatchFull : cardPatchSweep;
+                const PixelRect& pillRect = useFullFootprint ? durPillPatchFull : durPillPatchSweep;
+                const PixelRect& wellRect = useFullFootprint ? settingsWellPatchFull : settingsWellPatchSweep;
+
+                renderPatch(cbReady, true, slabRect, patchBuf);
+                checkOpaquePatchContrast(
+                    patchBuf, slabRect, pal.textPrimary, minPrimary,
+                    isDark ? "WARP Dark slab primary contrast fell below 5.0:1"
+                           : "WARP Light slab primary contrast fell below 7.0:1");
+                checkOpaquePatchContrast(
+                    patchBuf, slabRect, pal.textSecondary, kMinSecondaryContrast,
+                    isDark ? "WARP Dark slab secondary contrast fell below 4.5:1"
+                           : "WARP Light slab secondary contrast fell below 4.5:1");
+
+                renderPatch(cbReady, true, cardRect, patchBuf);
+                checkOpaquePatchContrast(
+                    patchBuf, cardRect, pal.textPrimary, minPrimary,
+                    isDark ? "WARP Dark hovered summary card primary contrast fell below 5.0:1"
+                           : "WARP Light hovered summary card primary contrast fell below 7.0:1");
+                checkOpaquePatchContrast(
+                    patchBuf, cardRect, pal.textSecondary, kMinSecondaryContrast,
+                    isDark ? "WARP Dark hovered summary card secondary contrast fell below 4.5:1"
+                           : "WARP Light hovered summary card secondary contrast fell below 4.5:1");
+
+                renderPatch(cbReady, true, pillRect, patchBuf);
+                checkOpaquePatchContrast(
+                    patchBuf, pillRect, pal.textPrimary, minPrimary,
+                    isDark ? "WARP Dark stacked hovered card + idle duration pill primary contrast fell below 5.0:1"
+                           : "WARP Light stacked hovered card + idle duration pill primary contrast fell below 7.0:1");
+                checkOpaquePatchContrast(
+                    patchBuf, pillRect, pal.textSecondary, kMinSecondaryContrast,
+                    isDark ? "WARP Dark stacked hovered card + idle duration pill secondary contrast fell below 4.5:1"
+                           : "WARP Light stacked hovered card + idle duration pill secondary contrast fell below 4.5:1");
+
+                renderPatch(cbSettings, true, wellRect, patchBuf);
+                checkOpaquePatchContrast(
+                    patchBuf, wellRect, pal.textPrimary, minPrimary,
+                    isDark ? "WARP Dark 3-layer Settings shortcut stack primary contrast fell below 5.0:1"
+                           : "WARP Light 3-layer Settings shortcut stack primary contrast fell below 7.0:1",
+                    &pal.keycapFill);
+            }
+        }
+
+        // 2. WinRT <-> Capture brightness parity & output alpha bounds across entire slab interior
+        std::vector<std::uint8_t> guardedFrame;
+        std::vector<std::uint8_t> failClosedFrame;
+        std::vector<std::uint8_t> captureFrame;
+        const ColorRgba rawExtremes[] = {
+            Rgb8::fromHex(kBlackHex).toColorRgba(),
+            Rgb8::fromHex(kWhiteHex).toColorRgba()
+        };
+
+        for (bool isDark : {true, false}) {
+            const auto fallbackPal = GlassPalette::make(isDark, true, false, false);
+            const double minPrimary = isDark ? kMinDarkPrimaryContrast : kMinLightPrimaryContrast;
+
+            const LiquidGlassCB cbGuarded = makeBaseCb(layoutReady, isDark, false, true);
+            const LiquidGlassCB cbFailClosed = makeBaseCb(layoutReady, isDark, false, false);
+            const LiquidGlassCB cbCapture = makeBaseCb(layoutReady, isDark, true, false);
+
+            renderPatch(cbGuarded, false, fullFrameRect, guardedFrame);
+            renderPatch(cbFailClosed, false, fullFrameRect, failClosedFrame);
+
+            // Check output alpha bounds and fail-closed direct contrast across entire slab interior
+            std::size_t interiorPixelCount = 0;
+            for (int y = 0; y < kTestHeight; ++y) {
+                const float py = static_cast<float>(y) + kPixelCenterOffset;
+                for (int x = 0; x < kTestWidth; ++x) {
+                    const float px = static_cast<float>(x) + kPixelCenterOffset;
+                    if (sdRoundedBoxDip(px, py, layoutReady.slabRect, layoutReady.slabRadius) > -kSlabInteriorInsetDip) {
+                        continue;
+                    }
+                    ++interiorPixelCount;
+                    const std::size_t off =
+                        (static_cast<std::size_t>(y) * static_cast<std::size_t>(kTestWidth)
+                         + static_cast<std::size_t>(x)) * kBgraBytesPerPixel;
+                    const float guardedA = static_cast<float>(guardedFrame[off + 3]) / kChannelMax;
+                    expect(guardedA <= kMaxGuardedSlabOutputAlpha,
+                           "WinRT guarded slab output alpha exceeded 0.30 (< 70% live backdrop pass-through)");
+
+                    const float failClosedA = static_cast<float>(failClosedFrame[off + 3]) / kChannelMax;
+                    expect(failClosedA >= kMinFailClosedSlabOutputAlpha,
+                           "WinRT fail-closed unguarded slab output alpha fell below 0.60");
+                    const float invFailA = 1.0f - failClosedA;
+                    for (const ColorRgba& rawBg : rawExtremes) {
+                        const ColorRgba composited{
+                            std::clamp(static_cast<float>(failClosedFrame[off + 2]) / kChannelMax + invFailA * rawBg.r, 0.0f, 1.0f),
+                            std::clamp(static_cast<float>(failClosedFrame[off + 1]) / kChannelMax + invFailA * rawBg.g, 0.0f, 1.0f),
+                            std::clamp(static_cast<float>(failClosedFrame[off + 0]) / kChannelMax + invFailA * rawBg.b, 0.0f, 1.0f),
+                            1.0f
+                        };
+                        expect(contrastRatio(fallbackPal.textPrimary, composited) >= minPrimary,
+                               isDark ? "Fail-closed WARP Dark slab contrast over raw white/black fell below 5.0:1"
+                                      : "Fail-closed WARP Light slab contrast over raw white/black fell below 7.0:1");
+                    }
+                }
+            }
+            expect(interiorPixelCount > 0u, "Slab interior pixel scan found zero pixels");
+
+            // Pixel-for-pixel WinRT <-> Capture parity across entire slab interior
+            for (std::uint32_t hex : kParityHexes) {
+                const Rgb8 bg = Rgb8::fromHex(hex);
+                const ColorRgba transferred = applyFrostedBackdropTransfer(bg.toColorRgba(), isDark);
+                uploadUniformBackdrop(bg);
+                renderPatch(cbCapture, true, fullFrameRect, captureFrame);
+
+                float maxChannelDelta = 0.0f;
+                for (int y = 0; y < kTestHeight; ++y) {
+                    const float py = static_cast<float>(y) + kPixelCenterOffset;
+                    for (int x = 0; x < kTestWidth; ++x) {
+                        const float px = static_cast<float>(x) + kPixelCenterOffset;
+                        if (sdRoundedBoxDip(px, py, layoutReady.slabRect, layoutReady.slabRadius) > -kSlabInteriorInsetDip) {
+                            continue;
+                        }
+                        const std::size_t off =
+                            (static_cast<std::size_t>(y) * static_cast<std::size_t>(kTestWidth)
+                             + static_cast<std::size_t>(x)) * kBgraBytesPerPixel;
+                        const float aG = static_cast<float>(guardedFrame[off + 3]) / kChannelMax;
+                        const float invAG = 1.0f - aG;
+                        const float rG = std::clamp(static_cast<float>(guardedFrame[off + 2]) / kChannelMax + invAG * transferred.r, 0.0f, 1.0f);
+                        const float gG = std::clamp(static_cast<float>(guardedFrame[off + 1]) / kChannelMax + invAG * transferred.g, 0.0f, 1.0f);
+                        const float bG = std::clamp(static_cast<float>(guardedFrame[off + 0]) / kChannelMax + invAG * transferred.b, 0.0f, 1.0f);
+
+                        const float rC = static_cast<float>(captureFrame[off + 2]) / kChannelMax;
+                        const float gC = static_cast<float>(captureFrame[off + 1]) / kChannelMax;
+                        const float bC = static_cast<float>(captureFrame[off + 0]) / kChannelMax;
+
+                        maxChannelDelta = std::max(maxChannelDelta, std::fabs(rC - rG));
+                        maxChannelDelta = std::max(maxChannelDelta, std::fabs(gC - gG));
+                        maxChannelDelta = std::max(maxChannelDelta, std::fabs(bC - bG));
+                    }
+                }
+                expect(maxChannelDelta <= kMaxParityChannelDelta,
+                       isDark ? "Dark WinRT <-> Capture slab interior parity exceeded 2/255"
+                              : "Light WinRT <-> Capture slab interior parity exceeded 2/255");
+            }
+        }
+
+        // 3. Per-theme & per-layer differential pixel response (same pixel region, dual solid backdrops)
+        const auto meanPatchRgb = [&](const std::vector<std::uint8_t>& patch, const PixelRect& rect) -> double {
+            const std::size_t count = static_cast<std::size_t>(rect.width()) * static_cast<std::size_t>(rect.height());
+            expect(patch.size() == count * kBgraBytesPerPixel && count > 0u,
+                   "Unexpected patch buffer size in differential response check");
+            double sum = 0.0;
+            for (std::size_t i = 0; i < count; ++i) {
+                const std::uint8_t* px = &patch[i * kBgraBytesPerPixel];
+                sum += (static_cast<double>(px[2]) + static_cast<double>(px[1]) + static_cast<double>(px[0]))
+                     / (kRgbChannelCount * static_cast<double>(kChannelMax));
+            }
+            return sum / static_cast<double>(count);
+        };
+
+        struct DiffResponseCase {
+            bool isDark;
+            std::uint32_t bgLoHex;
+            std::uint32_t bgHiHex;
+            double minSlabResponse;
+            double minCardResponse;
+        };
+        constexpr DiffResponseCase kDiffCases[] = {
+            {true,  kBlackHex,   kDarkGrayHex, kMinDarkSlabDiffResponse,  kMinDarkSummaryCardDiffResponse},
+            {false, kMidGrayHex, kWhiteHex,    kMinLightSlabDiffResponse, kMinLightSummaryCardDiffResponse}
+        };
+
+        std::vector<std::uint8_t> loPatch;
+        std::vector<std::uint8_t> hiPatch;
+        for (const auto& dc : kDiffCases) {
+            LiquidGlassCB cbDiff = makeBaseCb(layoutReady, dc.isDark, true, false);
+            cbDiff.glassCards[0][0] = layoutReady.lockSummaryRect.left;
+            cbDiff.glassCards[0][1] = layoutReady.lockSummaryRect.top;
+            cbDiff.glassCards[0][2] = layoutReady.lockSummaryRect.right;
+            cbDiff.glassCards[0][3] = layoutReady.lockSummaryRect.bottom;
+            cbDiff.glassCardMeta[0][0] = kSummaryCardRadiusDip;
+            cbDiff.glassCardMeta[0][1] = 0.0f; // idle accent summary card
+            cbDiff.glassCardMeta[0][2] = 0.0f;
+            cbDiff.glassCardMeta[0][3] = 1.0f; // accent
+
+            const Rgb8 loRgb = Rgb8::fromHex(dc.bgLoHex);
+            const Rgb8 hiRgb = Rgb8::fromHex(dc.bgHiHex);
+            const double deltaBg =
+                static_cast<double>(static_cast<int>(hiRgb.r) - static_cast<int>(loRgb.r))
+                / static_cast<double>(kChannelMax);
+            expect(deltaBg > 0.0, "Differential response backdrop delta must be positive");
+
+            uploadUniformBackdrop(loRgb);
+            renderPatch(cbDiff, true, slabPatchFull, loPatch);
+            const double slabLo = meanPatchRgb(loPatch, slabPatchFull);
+            renderPatch(cbDiff, true, cardPatchFull, loPatch);
+            const double cardLo = meanPatchRgb(loPatch, cardPatchFull);
+
+            uploadUniformBackdrop(hiRgb);
+            renderPatch(cbDiff, true, slabPatchFull, hiPatch);
+            const double slabHi = meanPatchRgb(hiPatch, slabPatchFull);
+            renderPatch(cbDiff, true, cardPatchFull, hiPatch);
+            const double cardHi = meanPatchRgb(hiPatch, cardPatchFull);
+
+            const double slabResponse = (slabHi - slabLo) / deltaBg;
+            const double cardResponse = (cardHi - cardLo) / deltaBg;
+            expect(slabResponse >= dc.minSlabResponse,
+                   dc.isDark ? "Dark slab differential pixel response fell below 0.45"
+                             : "Light slab differential pixel response fell below 0.36");
+            expect(cardResponse >= dc.minCardResponse,
+                   dc.isDark ? "Dark accent summary card differential pixel response fell below 0.42"
+                             : "Light accent summary card differential pixel response fell below 0.29");
+        }
+    } catch (...) {
+        cleanup();
+        throw;
+    }
+    cleanup();
 }
 
 void testWindowPlacementAndVirtualDesktopHelpers() {
@@ -4008,11 +4974,12 @@ int main() {
         testLayoutAndContrast();
         testRenderedShaderCtaContrast();
         testRenderedShaderOrbAndFrostedBlur();
+        testRenderedShaderFrostedTranslucencyAndParity();
         testWindowPlacementAndVirtualDesktopHelpers();
         testVirtualDesktopRevealVeilAndCancelPayload();
         testFinishResumeAndHudPlacementDiagnostics();
         testProductionTextFitAndHighContrast();
-        std::cout << "All KeyboardClean unit checks passed (session, settings, close-gate, autostart, layout, contrast, rendered-shader, frosted-orb, placement, reveal-veil-cancel, finish-resume-diag, text-fit-hc)\n";
+        std::cout << "All KeyboardClean unit checks passed (session, settings, close-gate, autostart, layout, contrast, rendered-shader, frosted-orb, frosted-translucency-parity, placement, reveal-veil-cancel, finish-resume-diag, text-fit-hc)\n";
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';
         return 1;

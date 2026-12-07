@@ -75,13 +75,97 @@ inline double contrastRatio(ColorRgba a, ColorRgba b) {
     return (hi + 0.05) / (lo + 0.05);
 }
 
+// Optical frosted-glass material constants shared across WinRT HostBackdropBrush,
+// HLSL LiquidGlassPS, D2D/GDI fallback, and contrast verification tests.
+inline constexpr float kRec709LumaR = 0.2126f;
+inline constexpr float kRec709LumaG = 0.7152f;
+inline constexpr float kRec709LumaB = 0.0722f;
+
+// Blur calibration (DIP)
+inline constexpr float kHostBackdropBlurDip = 10.2f;
+inline constexpr float kPanelFrostedBlurDip = 11.0f;
+
+// Dark luminosity-guarded backdrop transfer & frosted wash/layer alphas
+inline constexpr float kDarkTransferAmplitude = 0.395f;
+inline constexpr float kDarkTransferExponent = 0.58f;
+inline constexpr float kDarkTransferOffset = 0.025f;
+inline constexpr float kDarkBackdropSaturation = 1.28f;
+inline constexpr float kDarkSlabGuardedWashAlpha = 0.26f;
+inline constexpr float kDarkSlabFallbackWashAlpha = 0.63f;
+inline constexpr float kDarkCardPressedAlpha = 0.040f;
+inline constexpr float kDarkCardIdleAlpha = 0.050f;
+inline constexpr float kDarkCardAccentAlpha = 0.060f;
+inline constexpr float kDarkCardHoverAlpha = 0.072f;
+inline constexpr float kDarkCardFallbackPressedAlpha = 0.16f;
+inline constexpr float kDarkCardFallbackIdleAlpha = 0.18f;
+inline constexpr float kDarkCardFallbackAccentAlpha = 0.20f;
+inline constexpr float kDarkCardFallbackHoverAlpha = 0.24f;
+inline constexpr float kDarkKeycapFillAlpha = 0.30f;
+inline constexpr float kDarkOrbGuardedCavityAlpha = 0.18f;
+inline constexpr float kDarkOrbFallbackCavityAlpha = 0.22f;
+inline constexpr float kDarkTransparentVeilAlpha = 0.10f;
+inline constexpr float kDarkOpaqueVeilAlpha = 0.16f;
+inline constexpr float kDarkOpaqueCardIdleAlpha = 0.92f;
+inline constexpr float kDarkOpaqueCardAccentAlpha = 0.94f;
+inline constexpr float kDarkOpaqueCardHoverAlpha = 0.96f;
+inline constexpr float kDarkOpaqueKeycapFillAlpha = 0.92f;
+inline constexpr float kDarkOpaqueOrbCavityAlpha = 0.92f;
+
+// Light luminosity-guarded backdrop transfer & frosted wash/layer alphas
+inline constexpr float kLightTransferAmplitude = 0.50f;
+inline constexpr float kLightTransferExponent = 1.15f;
+inline constexpr float kLightTransferOffset = 0.50f;
+inline constexpr float kLightBackdropSaturation = 1.24f;
+inline constexpr float kLightSlabGuardedWashAlpha = 0.26f;
+inline constexpr float kLightSlabFallbackWashAlpha = 0.64f;
+inline constexpr float kLightCardPressedAlpha = 0.14f;
+inline constexpr float kLightCardIdleAlpha = 0.16f;
+inline constexpr float kLightCardAccentAlpha = 0.18f;
+inline constexpr float kLightCardHoverAlpha = 0.30f;
+inline constexpr float kLightCardFallbackPressedAlpha = 0.18f;
+inline constexpr float kLightCardFallbackIdleAlpha = 0.20f;
+inline constexpr float kLightCardFallbackAccentAlpha = 0.22f;
+inline constexpr float kLightCardFallbackHoverAlpha = 0.34f;
+inline constexpr float kLightKeycapFillAlpha = 0.24f;
+inline constexpr float kLightOrbGuardedCavityAlpha = 0.16f;
+inline constexpr float kLightOrbFallbackCavityAlpha = 0.18f;
+inline constexpr float kLightVeilAlpha = 0.06f;
+inline constexpr float kLightOpaqueCardIdleAlpha = 0.88f;
+inline constexpr float kLightOpaqueCardAccentAlpha = 0.92f;
+inline constexpr float kLightOpaqueCardHoverAlpha = 0.96f;
+inline constexpr float kLightOpaqueKeycapFillAlpha = 0.90f;
+inline constexpr float kLightOpaqueOrbCavityAlpha = 0.92f;
+
+inline constexpr float kOpaqueSlabWashAlpha = 1.0f;
+
+// Exact Rec.709 saturation + GammaTransfer with [0, 1] clamping matching both WinRT
+// (CLSID_D2D1ColorMatrix + CLSID_D2D1GammaTransfer, ClampOutput=TRUE) and HLSL.
+[[nodiscard]] inline ColorRgba applyFrostedBackdropTransfer(ColorRgba bg, bool isDark) noexcept {
+    const float sat = isDark ? kDarkBackdropSaturation : kLightBackdropSaturation;
+    const float luma = kRec709LumaR * bg.r + kRec709LumaG * bg.g + kRec709LumaB * bg.b;
+    const float sr = std::clamp(luma + (bg.r - luma) * sat, 0.0f, 1.0f);
+    const float sg = std::clamp(luma + (bg.g - luma) * sat, 0.0f, 1.0f);
+    const float sb = std::clamp(luma + (bg.b - luma) * sat, 0.0f, 1.0f);
+
+    const float amp = isDark ? kDarkTransferAmplitude : kLightTransferAmplitude;
+    const float exp = isDark ? kDarkTransferExponent : kLightTransferExponent;
+    const float off = isDark ? kDarkTransferOffset : kLightTransferOffset;
+    return {
+        std::clamp(amp * std::pow(sr, exp) + off, 0.0f, 1.0f),
+        std::clamp(amp * std::pow(sg, exp) + off, 0.0f, 1.0f),
+        std::clamp(amp * std::pow(sb, exp) + off, 0.0f, 1.0f),
+        1.0f
+    };
+}
+
 // Single-layer Optical Liquid-Crystal Palette matching the live HostBackdropBrush crystal slab & liquid countdown sphere.
 struct GlassPalette {
     bool isDark = false;
     bool transparent = true;
     bool highContrast = false;
+    bool luminosityGuarded = false;
 
-    // Single-layer satin frosted glass slab wash (~38-39% blurred desktop pass-through)
+    // Single-layer satin frosted glass slab wash (guarded translucent wash or fail-closed fallback)
     ColorRgba slabWashTopLeft;
     ColorRgba slabWashMid;
     ColorRgba slabWashBottomRight;
@@ -130,11 +214,13 @@ struct GlassPalette {
     ColorRgba focusRing;
     ColorRgba veilTint;
 
-    static GlassPalette make(bool dark, bool transparent, bool highContrast) {
+    static GlassPalette make(bool dark, bool transparent, bool highContrast,
+                             bool winRtLuminosityGuarded = false) {
         GlassPalette p{};
         p.isDark = dark;
         p.transparent = transparent && !highContrast;
         p.highContrast = highContrast;
+        p.luminosityGuarded = p.transparent && winRtLuminosityGuarded;
 
         if (highContrast) {
             const auto winBg = ColorRgba::fromColorRef(GetSysColor(COLOR_WINDOW));
@@ -178,24 +264,37 @@ struct GlassPalette {
         }
 
         if (!dark) {
-            // Airy native macOS .hudWindow frosted pearl-white HUD (38% blurred desktop pass-through; 100% opaque when off)
-            p.slabWashTopLeft = ColorRgba::fromHex(0xFDFEFF, p.transparent ? 0.63f : 1.0f);
-            p.slabWashMid = ColorRgba::fromHex(0xFCFDFF, p.transparent ? 0.62f : 1.0f);
-            p.slabWashBottomRight = ColorRgba::fromHex(0xF7F8FB, p.transparent ? 0.63f : 1.0f);
+            // Luminosity-guarded pearl-white frosted HUD (or fail-closed fallback wash when unguarded)
+            const float slabAlpha = !p.transparent
+                ? kOpaqueSlabWashAlpha
+                : (p.luminosityGuarded ? kLightSlabGuardedWashAlpha : kLightSlabFallbackWashAlpha);
+            p.slabWashTopLeft = ColorRgba::fromHex(0xFAFCFF, slabAlpha);
+            p.slabWashMid = ColorRgba::fromHex(0xF7FAFF, slabAlpha);
+            p.slabWashBottomRight = ColorRgba::fromHex(0xF2F6FC, slabAlpha);
             p.slabShadow = ColorRgba::fromHex(0x000000, 0.16f);
             p.litEdge = ColorRgba::fromHex(0xFFFFFF, 0.85f);
             p.backBevel = ColorRgba::fromHex(0x000000, 0.10f);
 
             p.hairlineBorder = ColorRgba::fromHex(0x000000, p.transparent ? 0.11f : 0.16f);
 
-            p.modeIdleFill = ColorRgba::fromHex(0xFFFFFF, p.transparent ? 0.24f : 0.88f);
-            p.modeSelectedFill = ColorRgba::fromHex(0xFFFFFF, p.transparent ? 0.26f : 0.92f);
-            p.modeHoverFill = ColorRgba::fromHex(0xFFFFFF, p.transparent ? 0.42f : 0.96f);
+            p.modeIdleFill = ColorRgba::fromHex(
+                0xFFFFFF,
+                !p.transparent ? kLightOpaqueCardIdleAlpha
+                               : (p.luminosityGuarded ? kLightCardIdleAlpha : kLightCardFallbackIdleAlpha));
+            p.modeSelectedFill = ColorRgba::fromHex(
+                0xFFFFFF,
+                !p.transparent ? kLightOpaqueCardAccentAlpha
+                               : (p.luminosityGuarded ? kLightCardAccentAlpha : kLightCardFallbackAccentAlpha));
+            p.modeHoverFill = ColorRgba::fromHex(
+                0xFFFFFF,
+                !p.transparent ? kLightOpaqueCardHoverAlpha
+                               : (p.luminosityGuarded ? kLightCardHoverAlpha : kLightCardFallbackHoverAlpha));
             p.innerSelectedRim = ColorRgba::fromHex(0x007AFF, 0.45f);
 
-            p.controlFill = ColorRgba::fromHex(0xFFFFFF, p.transparent ? 0.24f : 0.90f);
-            p.controlHoverFill = ColorRgba::fromHex(0xFFFFFF, p.transparent ? 0.42f : 0.96f);
-            p.keycapFill = p.controlFill;
+            p.controlFill = p.modeIdleFill;
+            p.controlHoverFill = p.modeHoverFill;
+            p.keycapFill = ColorRgba::fromHex(
+                0xFFFFFF, p.transparent ? kLightKeycapFillAlpha : kLightOpaqueKeycapFillAlpha);
 
             // Clean macOS accent pill button + verified contrast tokens
             p.ctaGlassFill = ColorRgba::fromHex(0x0942A0, p.transparent ? 0.96f : 0.98f);
@@ -211,7 +310,10 @@ struct GlassPalette {
             p.textOnAccent = ColorRgba::fromHex(0xFFFFFF, 1.0f);
             p.textBackplate = ColorRgba::fromHex(0xF8FAFC, 0.88f);
 
-            p.sphereCavity = ColorRgba::fromHex(0xFFFFFF, p.transparent ? 0.18f : 0.92f);
+            p.sphereCavity = ColorRgba::fromHex(
+                0xFFFFFF,
+                !p.transparent ? kLightOpaqueOrbCavityAlpha
+                               : (p.luminosityGuarded ? kLightOrbGuardedCavityAlpha : kLightOrbFallbackCavityAlpha));
             p.sphereFresnelEdge = ColorRgba::fromHex(0x000000, 0.08f);
             p.progressArcNormal = ColorRgba::fromHex(0x007AFF, p.transparent ? 0.94f : 0.96f);
             p.progressArcUrgent = ColorRgba::fromHex(0xFF9500, p.transparent ? 0.94f : 0.96f);
@@ -221,27 +323,53 @@ struct GlassPalette {
             p.accentIcon = ColorRgba::fromHex(0x007AFF, 1.0f);
             p.warningAccent = ColorRgba::fromHex(0xB45309, 1.0f);
             p.focusRing = ColorRgba::fromHex(0x007AFF, 0.92f);
-            p.veilTint = ColorRgba::fromHex(0x000000, 0.06f);
+            p.veilTint = ColorRgba::fromHex(0x000000, kLightVeilAlpha);
         } else {
-            // Airy native macOS .hudWindow frosted dark-smoke HUD (39% blurred desktop pass-through; 100% opaque when off)
-            p.slabWashTopLeft = ColorRgba::fromHex(0x0E1015, p.transparent ? 0.62f : 1.0f);
-            p.slabWashMid = ColorRgba::fromHex(0x0C0E13, p.transparent ? 0.61f : 1.0f);
-            p.slabWashBottomRight = ColorRgba::fromHex(0x0B0D12, p.transparent ? 0.62f : 1.0f);
+            // Luminosity-guarded smoked dark-glass HUD (with fail-closed unguarded fallback & opaque mode)
+            if (p.luminosityGuarded) {
+                p.slabWashTopLeft = ColorRgba::fromHex(0x161C28, kDarkSlabGuardedWashAlpha);
+                p.slabWashMid = ColorRgba::fromHex(0x121722, kDarkSlabGuardedWashAlpha);
+                p.slabWashBottomRight = ColorRgba::fromHex(0x101520, kDarkSlabGuardedWashAlpha);
+
+                p.modeIdleFill = ColorRgba::fromHex(0xFFFFFF, kDarkCardIdleAlpha);
+                p.modeSelectedFill = ColorRgba::fromHex(0xFFFFFF, kDarkCardAccentAlpha);
+                p.modeHoverFill = ColorRgba::fromHex(0xFFFFFF, kDarkCardHoverAlpha);
+                p.controlFill = p.modeIdleFill;
+                p.controlHoverFill = p.modeHoverFill;
+                p.sphereCavity = ColorRgba::fromHex(0x0C1019, kDarkOrbGuardedCavityAlpha);
+            } else if (p.transparent) {
+                p.slabWashTopLeft = ColorRgba::fromHex(0x0E1015, kDarkSlabFallbackWashAlpha);
+                p.slabWashMid = ColorRgba::fromHex(0x0C0E13, kDarkSlabFallbackWashAlpha);
+                p.slabWashBottomRight = ColorRgba::fromHex(0x0B0D12, kDarkSlabFallbackWashAlpha);
+
+                p.modeIdleFill = ColorRgba::fromHex(0x191D26, kDarkCardFallbackIdleAlpha);
+                p.modeSelectedFill = ColorRgba::fromHex(0x191D26, kDarkCardFallbackAccentAlpha);
+                p.modeHoverFill = ColorRgba::fromHex(0x252A36, kDarkCardFallbackHoverAlpha);
+                p.controlFill = p.modeIdleFill;
+                p.controlHoverFill = p.modeHoverFill;
+                p.sphereCavity = ColorRgba::fromHex(0x0C0E14, kDarkOrbFallbackCavityAlpha);
+            } else {
+                p.slabWashTopLeft = ColorRgba::fromHex(0x0E1015, kOpaqueSlabWashAlpha);
+                p.slabWashMid = ColorRgba::fromHex(0x0C0E13, kOpaqueSlabWashAlpha);
+                p.slabWashBottomRight = ColorRgba::fromHex(0x0B0D12, kOpaqueSlabWashAlpha);
+
+                p.modeIdleFill = ColorRgba::fromHex(0x191D26, kDarkOpaqueCardIdleAlpha);
+                p.modeSelectedFill = ColorRgba::fromHex(0x191D26, kDarkOpaqueCardAccentAlpha);
+                p.modeHoverFill = ColorRgba::fromHex(0x252A36, kDarkOpaqueCardHoverAlpha);
+                p.controlFill = ColorRgba::fromHex(0x191D26, kDarkOpaqueCardIdleAlpha);
+                p.controlHoverFill = ColorRgba::fromHex(0x252A36, kDarkOpaqueCardHoverAlpha);
+                p.sphereCavity = ColorRgba::fromHex(0x0C0E14, kDarkOpaqueOrbCavityAlpha);
+            }
+
             p.slabShadow = ColorRgba::fromHex(0x000000, 0.42f);
             p.litEdge = ColorRgba::fromHex(0xFFFFFF, 0.24f);
             p.backBevel = ColorRgba::fromHex(0xFFFFFF, 0.10f);
 
             p.hairlineBorder = ColorRgba::fromHex(0xFFFFFF, p.transparent ? 0.14f : 0.18f);
-
-            // Airy dark-graphite card material (~30% combined pass-through, >= 5.5:1 secondary text over white)
-            p.modeIdleFill = ColorRgba::fromHex(0x191D26, p.transparent ? 0.22f : 0.92f);
-            p.modeSelectedFill = ColorRgba::fromHex(0x191D26, p.transparent ? 0.24f : 0.94f);
-            p.modeHoverFill = ColorRgba::fromHex(0x252A36, p.transparent ? 0.30f : 0.96f);
             p.innerSelectedRim = ColorRgba::fromHex(0x0A84FF, 0.55f);
 
-            p.controlFill = ColorRgba::fromHex(0x191D26, p.transparent ? 0.22f : 0.92f);
-            p.controlHoverFill = ColorRgba::fromHex(0x252A36, p.transparent ? 0.30f : 0.96f);
-            p.keycapFill = p.controlFill;
+            p.keycapFill = ColorRgba::fromHex(
+                0x101520, p.transparent ? kDarkKeycapFillAlpha : kDarkOpaqueKeycapFillAlpha);
 
             p.ctaGlassFill = ColorRgba::fromHex(0x0942A0, p.transparent ? 0.96f : 0.96f);
             p.ctaGlassHoverFill = ColorRgba::fromHex(0x0D4BAE, p.transparent ? 0.96f : 0.98f);
@@ -249,14 +377,13 @@ struct GlassPalette {
             p.ctaTextScrimEnd = ColorRgba::fromHex(0x06286E, p.transparent ? 0.96f : 1.00f);
 
             p.textPrimary = ColorRgba::fromHex(0xFAFCFF, 1.0f);
-            p.textSecondary = ColorRgba::fromHex(0xE2E8F0, 1.0f);
+            p.textSecondary = ColorRgba::fromHex(0xEAF0F8, 1.0f);
             p.textOnControl = p.textPrimary;
             p.textSecondaryOnControl = p.textSecondary;
             p.textMuted = ColorRgba::fromHex(0xA8B3C4, 1.0f);
             p.textOnAccent = ColorRgba::fromHex(0xFFFFFF, 1.0f);
             p.textBackplate = ColorRgba::fromHex(0x0E1016, 0.88f);
 
-            p.sphereCavity = ColorRgba::fromHex(0x0C0E14, p.transparent ? 0.22f : 0.92f);
             p.sphereFresnelEdge = ColorRgba::fromHex(0xFFFFFF, 0.12f);
             p.progressArcNormal = ColorRgba::fromHex(0x0A84FF, p.transparent ? 0.94f : 0.96f);
             p.progressArcUrgent = ColorRgba::fromHex(0xFF9F0A, p.transparent ? 0.94f : 0.96f);
@@ -266,7 +393,8 @@ struct GlassPalette {
             p.accentIcon = ColorRgba::fromHex(0x389BFF, 1.0f);
             p.warningAccent = ColorRgba::fromHex(0xFBBF24, 1.0f);
             p.focusRing = ColorRgba::fromHex(0x389BFF, 0.92f);
-            p.veilTint = ColorRgba::fromHex(0x000000, 0.16f);
+            p.veilTint = ColorRgba::fromHex(
+                0x000000, p.transparent ? kDarkTransparentVeilAlpha : kDarkOpaqueVeilAlpha);
         }
 
         return p;
@@ -285,10 +413,6 @@ struct GlassPalette {
     return p.highContrast ? p.textOnAccent : (secondary ? p.textSecondary : p.textPrimary);
 }
 
-inline constexpr float kPressedCardDarkAlphaScale = 0.85f;
-inline constexpr float kPressedCardLightAlphaScale = 0.82f;
-inline constexpr float kPressedCardMinAlpha = 0.04f;
-
 [[nodiscard]] inline ColorRgba cardFillForState(
     const GlassPalette& p, bool hovered, bool pressed, bool accent) noexcept {
     if (p.highContrast) {
@@ -297,8 +421,11 @@ inline constexpr float kPressedCardMinAlpha = 0.04f;
     if (pressed) {
         ColorRgba base = accent ? p.modeSelectedFill : p.controlFill;
         if (p.transparent) {
-            base.a = std::max(kPressedCardMinAlpha,
-                              base.a * (p.isDark ? kPressedCardDarkAlphaScale : kPressedCardLightAlphaScale));
+            if (p.isDark) {
+                base.a = p.luminosityGuarded ? kDarkCardPressedAlpha : kDarkCardFallbackPressedAlpha;
+            } else {
+                base.a = p.luminosityGuarded ? kLightCardPressedAlpha : kLightCardFallbackPressedAlpha;
+            }
         }
         return base;
     }

@@ -8,7 +8,7 @@ struct alignas(16) LiquidGlassCB {
     float windowMetrics[4];     // (winW_dip, winH_dip, dpiScale, timeSec)
     float backdropUV[4];        // (winOriginX_norm, winOriginY_norm, winScaleX_norm, winScaleY_norm)
     float slabRect[4];          // (left, top, right, bottom) in DIP
-    float slabParams[4];        // (radius, isDark, hasBackdropTex, reserved0)
+    float slabParams[4];        // (radius, isDark, hasBackdropTex, winRtLuminosityGuarded)
     float orbGeom[4];           // (cx, cy, outerR, ringStrokeW) in DIP (outerR <= 0 when not locked/preparing)
     float orbState[4];          // (isPreparing, remainingQ, urgencyMix, holdFrac)
     float holdRect[4];          // (left, top, right, bottom) in DIP (right <= left when hidden)
@@ -46,7 +46,7 @@ cbuffer LiquidCB : register(b0) {
     float4 windowMetrics;      // winW, winH, dpiScale, timeSec
     float4 backdropUV;         // originX, originY, scaleX, scaleY
     float4 slabRect;           // l, t, r, b
-    float4 slabParams;         // radius, isDark, hasBackdropTex, reserved0
+    float4 slabParams;         // radius, isDark, hasBackdropTex, winRtLuminosityGuarded
     float4 orbGeom;            // cx, cy, outerR, ringStrokeW
     float4 orbState;           // isPreparing, q, urgencyMix, holdFrac
     float4 holdRect;           // l, t, r, b
@@ -62,9 +62,80 @@ cbuffer LiquidCB : register(b0) {
 };
 
 static const float PI = 3.14159265359;
-static const float kPanelFrostedBlurDip = 18.5;
-static const float kPanelFrostedSatDark = 1.26;
-static const float kPanelFrostedSatLight = 1.20;
+static const float3 kRec709Luma = float3(0.2126, 0.7152, 0.0722);
+
+// Blur calibration (synchronized with windows/glass_theme.hpp & WinRT HostBackdropBrush)
+static const float kPanelFrostedBlurDip = 11.0;
+static const float kPanelFrostedSatDark = 1.28;
+static const float kPanelFrostedSatLight = 1.24;
+static const float kBlurInnerRingScale = 0.88;
+static const float kBlurOuterRingScale = 1.65;
+static const float kBlurLodScale = 0.72;
+static const float kBlurMaxLod = 5.2;
+static const float kBlurInnerLodDelta = 0.45;
+
+// Luminosity-guarded GammaTransfer parameters (synchronized with windows/glass_theme.hpp)
+static const float kDarkTransferAmp = 0.395;
+static const float kDarkTransferExp = 0.58;
+static const float kDarkTransferOff = 0.025;
+static const float kLightTransferAmp = 0.50;
+static const float kLightTransferExp = 1.15;
+static const float kLightTransferOff = 0.50;
+
+// Slab wash, grain & inner rim constants (synchronized with windows/glass_theme.hpp)
+static const float3 kDarkSlabGuardedTop = float3(0.08627, 0.10980, 0.15686);  // #161C28
+static const float3 kDarkSlabGuardedBot = float3(0.06275, 0.08235, 0.12549);  // #101520
+static const float3 kDarkSlabFallbackTop = float3(0.05490, 0.06275, 0.08235); // #0E1015
+static const float3 kDarkSlabFallbackBot = float3(0.04314, 0.05098, 0.07059); // #0B0D12
+static const float3 kLightSlabTop = float3(0.98039, 0.98824, 1.00000);        // #FAFCFF
+static const float3 kLightSlabBot = float3(0.94902, 0.96471, 0.98824);        // #F2F6FC
+static const float kDarkSlabGuardedWashAlpha = 0.26;
+static const float kDarkSlabFallbackWashAlpha = 0.63;
+static const float kLightSlabGuardedWashAlpha = 0.26;
+static const float kLightSlabFallbackWashAlpha = 0.64;
+static const float kSlabGrainDark = 0.015;
+static const float kSlabGrainLight = 0.011;
+static const float kSlabInnerRimDarkBase = 0.16;
+static const float kSlabInnerRimDarkTop = 0.16;
+static const float kSlabInnerRimLightBase = 0.56;
+static const float kSlabInnerRimLightTop = 0.32;
+
+// Frosted card & pill layer constants (synchronized with windows/glass_theme.hpp)
+static const float3 kDarkCardFallbackIdleCol = float3(0.098, 0.114, 0.149);
+static const float3 kDarkCardFallbackHoverCol = float3(0.145, 0.165, 0.212);
+static const float kDarkCardPressedAlpha = 0.040;
+static const float kDarkCardIdleAlpha = 0.050;
+static const float kDarkCardAccentAlpha = 0.060;
+static const float kDarkCardHoverAlpha = 0.072;
+static const float kDarkCardFallbackPressedAlpha = 0.16;
+static const float kDarkCardFallbackIdleAlpha = 0.18;
+static const float kDarkCardFallbackAccentAlpha = 0.20;
+static const float kDarkCardFallbackHoverAlpha = 0.24;
+static const float kDarkCardGuardedBorderTopHover = 0.26;
+static const float kDarkCardGuardedBorderTop = 0.20;
+static const float kDarkCardGuardedBorderBot = 0.06;
+static const float kDarkCardFallbackBorderHover = 0.18;
+static const float kDarkCardFallbackBorderAccent = 0.13;
+static const float kDarkCardFallbackBorderIdle = 0.10;
+static const float kLightCardPressedAlpha = 0.14;
+static const float kLightCardIdleAlpha = 0.16;
+static const float kLightCardAccentAlpha = 0.18;
+static const float kLightCardHoverAlpha = 0.30;
+static const float kLightCardFallbackPressedAlpha = 0.18;
+static const float kLightCardFallbackIdleAlpha = 0.20;
+static const float kLightCardFallbackAccentAlpha = 0.22;
+static const float kLightCardFallbackHoverAlpha = 0.34;
+static const float kLightCardBorderHover = 0.12;
+static const float kLightCardBorderIdle = 0.075;
+static const float kLightCardTopCatchAlpha = 0.46;
+
+// Countdown orb face constants (synchronized with windows/glass_theme.hpp)
+static const float3 kDarkOrbGuardedCol = float3(0.04706, 0.06275, 0.09804);   // #0C1019
+static const float3 kDarkOrbFallbackCol = float3(0.04706, 0.05490, 0.07843);  // #0C0E14
+static const float kDarkOrbGuardedCavityAlpha = 0.18;
+static const float kDarkOrbFallbackCavityAlpha = 0.22;
+static const float kLightOrbGuardedCavityAlpha = 0.16;
+static const float kLightOrbFallbackCavityAlpha = 0.18;
 static const float ORB_STROKE_RADIUS_FACTOR = 0.064;
 static const float ORB_STROKE_MIN = 5.0;
 static const float ORB_STROKE_MAX = 10.5;
@@ -105,8 +176,15 @@ float sdRoundedBox(float2 p, float4 rect, float r) {
 }
 
 float3 adjustSaturation(float3 col, float sat) {
-    float luma = dot(col, float3(0.2126, 0.7152, 0.0722));
+    float luma = dot(col, kRec709Luma);
     return saturate(lerp(luma.xxx, col, sat));
+}
+
+float3 applyFrostedTransfer(float3 col, bool isDark) {
+    float amp = isDark ? kDarkTransferAmp : kLightTransferAmp;
+    float expv = isDark ? kDarkTransferExp : kLightTransferExp;
+    float off = isDark ? kDarkTransferOff : kLightTransferOff;
+    return saturate(amp * pow(max(col, 0.0), expv) + off);
 }
 
 // 13-tap staggered 2-ring mip-aware Gaussian frosted blur (uniform, distortion-free, zero banding).
@@ -116,12 +194,12 @@ float3 sampleFrostedBackdrop(float2 pDip, float blurDip, float sat) {
     float2 uv      = saturate(backdropUV.xy + (pDip / winSize) * backdropUV.zw);
     float2 bUv     = (blurDip / winSize) * backdropUV.zw;
     float blurPx   = blurDip * max(1.0, windowMetrics.z);
-    float lod      = clamp(log2(max(1.0, blurPx * 0.85)), 0.0, 5.8);
-    float lodInner = max(0.0, lod - 0.45);
+    float lod      = clamp(log2(max(1.0, blurPx * kBlurLodScale)), 0.0, kBlurMaxLod);
+    float lodInner = max(0.0, lod - kBlurInnerLodDelta);
 
     float3 sum = gBackdrop.SampleLevel(gLinearClamp, uv, lodInner).rgb * 0.12;
 
-    float2 r1 = bUv * 0.88;
+    float2 r1 = bUv * kBlurInnerRingScale;
     float2 iA = float2(0.9238795, 0.3826834) * r1;
     float2 iB = float2(-0.3826834, 0.9238795) * r1;
     sum += (gBackdrop.SampleLevel(gLinearClamp, saturate(uv + iA), lodInner).rgb
@@ -129,7 +207,7 @@ float3 sampleFrostedBackdrop(float2 pDip, float blurDip, float sat) {
           + gBackdrop.SampleLevel(gLinearClamp, saturate(uv + iB), lodInner).rgb
           + gBackdrop.SampleLevel(gLinearClamp, saturate(uv - iB), lodInner).rgb) * 0.10;
 
-    float2 r2 = bUv * 1.90;
+    float2 r2 = bUv * kBlurOuterRingScale;
     float2 oA = float2(0.9807853, 0.1950903) * r2;
     float2 oB = float2(0.5555702, 0.8314696) * r2;
     float2 oC = float2(-0.1950903, 0.9807853) * r2;
@@ -158,7 +236,7 @@ float4 alphaOver(float4 dst, float4 src) {
 // Clean restrained macOS translucent card / secondary pill surface
 void applyFrostedCard(
     float2 p, float4 rect, float radius,
-    bool hovered, bool pressed, bool accent, bool isDark,
+    bool hovered, bool pressed, bool accent, bool isDark, bool useGuarded,
     inout float4 col)
 {
     if (rect.z <= rect.x + 1.0 || rect.w <= rect.y + 1.0) return;
@@ -177,29 +255,54 @@ void applyFrostedCard(
     float mask = smoothstep(0.75, -0.75, sd);
     if (mask > 0.001) {
         float dIn = max(0.0, -sd);
-        // Airy macOS translucent card layers (~28-30% combined backdrop pass-through while keeping >= 5.5:1 text)
-        float3 fillCol = isDark
-            ? (pressed ? float3(0.085, 0.098, 0.130)
-                       : (hovered ? float3(0.145, 0.165, 0.212) : float3(0.098, 0.114, 0.149)))
-            : float3(1.0, 1.0, 1.0);
-        float fillA = isDark
-            ? (pressed ? 0.22 : (hovered ? 0.30 : (accent ? 0.24 : 0.22)))
-            : (pressed ? 0.22 : (hovered ? 0.42 : (accent ? 0.26 : 0.24)));
+        float3 fillCol;
+        float fillA;
+        if (isDark) {
+            if (useGuarded) {
+                fillCol = float3(1.0, 1.0, 1.0);
+                fillA = pressed ? kDarkCardPressedAlpha
+                                : (hovered ? kDarkCardHoverAlpha
+                                           : (accent ? kDarkCardAccentAlpha : kDarkCardIdleAlpha));
+            } else {
+                fillCol = (hovered && !pressed) ? kDarkCardFallbackHoverCol : kDarkCardFallbackIdleCol;
+                fillA = pressed ? kDarkCardFallbackPressedAlpha
+                                : (hovered ? kDarkCardFallbackHoverAlpha
+                                           : (accent ? kDarkCardFallbackAccentAlpha : kDarkCardFallbackIdleAlpha));
+            }
+        } else {
+            fillCol = float3(1.0, 1.0, 1.0);
+            fillA = useGuarded
+                ? (pressed ? kLightCardPressedAlpha
+                           : (hovered ? kLightCardHoverAlpha
+                                      : (accent ? kLightCardAccentAlpha : kLightCardIdleAlpha)))
+                : (pressed ? kLightCardFallbackPressedAlpha
+                           : (hovered ? kLightCardFallbackHoverAlpha
+                                      : (accent ? kLightCardFallbackAccentAlpha : kLightCardFallbackIdleAlpha)));
+        }
         col = alphaOver(col, float4(fillCol, fillA * mask));
 
         // Crisp 1px macOS hairline border
         float border = smoothstep(1.35, 0.35, dIn);
         float3 borderCol = isDark ? float3(1.0, 1.0, 1.0) : float3(0.0, 0.0, 0.0);
-        float borderA = isDark
-            ? (hovered ? 0.18 : (accent ? 0.13 : 0.10))
-            : (hovered ? 0.12 : 0.075);
+        float borderA;
+        if (isDark && useGuarded) {
+            // Luminous macOS top-leading glass border gradient from top to bottom
+            float topEdge = saturate((rr.w - p.y) / max(1.0, rr.w - rr.y));
+            float topA = hovered ? kDarkCardGuardedBorderTopHover : kDarkCardGuardedBorderTop;
+            borderA = lerp(kDarkCardGuardedBorderBot, topA, topEdge);
+        } else if (isDark) {
+            borderA = hovered ? kDarkCardFallbackBorderHover
+                              : (accent ? kDarkCardFallbackBorderAccent : kDarkCardFallbackBorderIdle);
+        } else {
+            borderA = hovered ? kLightCardBorderHover : kLightCardBorderIdle;
+        }
         col = alphaOver(col, float4(borderCol, border * borderA * mask));
 
         // Subtle inner top catchlight in light mode for crisp card separation
         if (!isDark) {
             float topEdge = smoothstep(rr.y + 18.0, rr.y, p.y);
             float topRim = smoothstep(1.6, 0.6, dIn) * topEdge;
-            col = alphaOver(col, float4(1.0, 1.0, 1.0, topRim * 0.42 * mask));
+            col = alphaOver(col, float4(1.0, 1.0, 1.0, topRim * kLightCardTopCatchAlpha * mask));
         }
     }
 }
@@ -207,8 +310,10 @@ void applyFrostedCard(
 float4 PSMain(float4 svPos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
     float2 winSize = windowMetrics.xy;
     float2 p = uv * winSize;
-    bool isDark = (slabParams.y > 0.5);
-    bool hasBg  = (slabParams.z > 0.5);
+    bool isDark       = (slabParams.y > 0.5);
+    bool hasBg        = (slabParams.z > 0.5);
+    bool winRtGuarded = (slabParams.w > 0.5);
+    bool useGuarded   = hasBg || winRtGuarded;
     float grain = frostedGrain(svPos.xy);
 
     float4 col = float4(0.0, 0.0, 0.0, 0.0);
@@ -240,19 +345,24 @@ float4 PSMain(float4 svPos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
         float dIn = max(0.0, -sdSlab);
 
         if (hasBg) {
-            // Crisp macOS .hudWindow frosted blur + gentle Vibrancy saturation so wallpaper colors glow through
-            float3 blurred = sampleFrostedBackdrop(p, kPanelFrostedBlurDip,
-                                                   isDark ? kPanelFrostedSatDark : kPanelFrostedSatLight);
+            // Crisp macOS .hudWindow frosted blur + Vibrancy saturation + luminosity-guarded transfer curve
+            float3 blurred = applyFrostedTransfer(
+                sampleFrostedBackdrop(p, kPanelFrostedBlurDip,
+                                      isDark ? kPanelFrostedSatDark : kPanelFrostedSatLight),
+                isDark);
             col = float4(lerp(col.rgb, blurred, slabMask), max(col.a, slabMask));
         }
 
-        // Airy native macOS HUD frosted tint (~38-39% blurred desktop pass-through) + delicate 1px satin micro-grain
+        // Guarded frosted tint (or fail-closed fallback wash when unguarded) + delicate 1px satin micro-grain
         float ty = saturate((p.y - slabRect.y) / max(1.0, slabRect.w - slabRect.y));
         float3 washCol = isDark
-            ? lerp(float3(0.055, 0.063, 0.082), float3(0.043, 0.051, 0.070), ty)
-            : lerp(float3(0.992, 0.994, 1.000), float3(0.968, 0.974, 0.986), ty);
-        washCol = saturate(washCol + grain * (isDark ? 0.015 : 0.011));
-        float washA = isDark ? 0.61 : 0.62;
+            ? (useGuarded ? lerp(kDarkSlabGuardedTop, kDarkSlabGuardedBot, ty)
+                          : lerp(kDarkSlabFallbackTop, kDarkSlabFallbackBot, ty))
+            : lerp(kLightSlabTop, kLightSlabBot, ty);
+        washCol = saturate(washCol + grain * (isDark ? kSlabGrainDark : kSlabGrainLight));
+        float washA = isDark
+            ? (useGuarded ? kDarkSlabGuardedWashAlpha : kDarkSlabFallbackWashAlpha)
+            : (useGuarded ? kLightSlabGuardedWashAlpha : kLightSlabFallbackWashAlpha);
         col = alphaOver(col, float4(washCol, washA * slabMask));
 
         // Crisp 1px outer separator + subtle luminous inner hairline rim
@@ -261,7 +371,9 @@ float4 PSMain(float4 svPos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
 
         float innerRim = exp(-pow((dIn - 1.05) / 0.55, 2.0));
         float topCatch = smoothstep(slabRect.y + 48.0, slabRect.y, p.y);
-        float rimA = isDark ? (0.12 + 0.12 * topCatch) : (0.52 + 0.34 * topCatch);
+        float rimA = isDark
+            ? (kSlabInnerRimDarkBase + kSlabInnerRimDarkTop * topCatch)
+            : (kSlabInnerRimLightBase + kSlabInnerRimLightTop * topCatch);
         col = alphaOver(col, float4(1.0, 1.0, 1.0, innerRim * rimA * slabMask));
     }
 
@@ -272,14 +384,14 @@ float4 PSMain(float4 svPos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
     for (int i = 0; i < 4; ++i) {
         applyFrostedCard(p, glassCards[i], glassCardMeta[i].x,
                          glassCardMeta[i].y > 0.5, glassCardMeta[i].z > 0.5,
-                         glassCardMeta[i].w > 0.5, isDark, col);
+                         glassCardMeta[i].w > 0.5, isDark, useGuarded, col);
     }
 
     [unroll]
     for (int k = 0; k < 6; ++k) {
         applyFrostedCard(p, extraPills[k], extraPillMeta[k].x,
                          extraPillMeta[k].y > 0.5, extraPillMeta[k].z > 0.5,
-                         extraPillMeta[k].w > 0.5, isDark, col);
+                         extraPillMeta[k].w > 0.5, isDark, useGuarded, col);
     }
 
     [unroll]
@@ -330,11 +442,15 @@ float4 PSMain(float4 svPos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
         float urg = saturate(orbState.z);
         float urgMix = smoothstep(0.0, ORB_URGENCY_BLEND_END, urg);
 
-        // Subtle frosted dial face inside the ring (~30% combined pass-through, crisp readability)
+        // Subtle frosted dial face inside the ring (guarded translucent cavity or fail-closed fallback)
         float faceMask = smoothstep(R + 0.75, R - 0.75, dist);
         if (faceMask > 0.001) {
-            float3 faceCol = isDark ? float3(0.047, 0.055, 0.078) : float3(1.0, 1.0, 1.0);
-            float faceA = isDark ? 0.22 : 0.18;
+            float3 faceCol = isDark
+                ? (useGuarded ? kDarkOrbGuardedCol : kDarkOrbFallbackCol)
+                : float3(1.0, 1.0, 1.0);
+            float faceA = isDark
+                ? (useGuarded ? kDarkOrbGuardedCavityAlpha : kDarkOrbFallbackCavityAlpha)
+                : (useGuarded ? kLightOrbGuardedCavityAlpha : kLightOrbFallbackCavityAlpha);
             col = alphaOver(col, float4(faceCol, faceA * faceMask));
 
             // macOS-aligned subtle ambient inner radial orb glow (cool cyan/blue -> warm amber/red on urgency)

@@ -723,9 +723,8 @@ void verifySimulatedRenderFault(SimulatedRenderFault fault, const char* faultLab
                    faultMsg("WinRT composition must be active after recovery").c_str());
             expect(faultRenderer.isUsingFrostedHostBackdropEffect(),
                    faultMsg("frosted host backdrop effect must recover after clearing fault").c_str());
-            // Commit 1 keeps GammaTransfer inactive until Commit 2 activates both WinRT and HLSL atomically
-            expect(!faultRenderer.isUsingLuminosityGuardedHostBackdrop(),
-                   faultMsg("Commit 1 must keep luminosity-guarded GammaTransfer inactive after recovery").c_str());
+            expect(faultRenderer.isUsingLuminosityGuardedHostBackdrop(),
+                   faultMsg("luminosity-guarded host backdrop effect must recover after clearing fault").c_str());
             expect(faultRenderer.appliedHostBackdropDwmEnabled(),
                    faultMsg("appliedHostBackdropDwmEnabled must be true after recovery").c_str());
 
@@ -792,9 +791,8 @@ void testWinRtFrostedHostBackdropLifecycle() {
                    "Test 1: initial transparent render must not leave pending host backdrop effect");
             expect(renderer.isUsingFrostedHostBackdropEffect(),
                    "Test 1: frosted HostBackdropBrush effect must be active after initial render");
-            // Commit 1 keeps GammaTransfer inactive until Commit 2 activates both WinRT and HLSL atomically
-            expect(!renderer.isUsingLuminosityGuardedHostBackdrop(),
-                   "Test 1: Commit 1 must keep luminosity-guarded GammaTransfer inactive");
+            expect(renderer.isUsingLuminosityGuardedHostBackdrop(),
+                   "Test 1: luminosity-guarded GammaTransfer host backdrop effect must be active after initial render");
             expect(renderer.appliedHostBackdropDpi() == kWindowDpi,
                    "Test 1: appliedHostBackdropDpi must equal initial 96 DPI");
             expect(renderer.appliedHostBackdropDark(),
@@ -816,6 +814,8 @@ void testWinRtFrostedHostBackdropLifecycle() {
                    "Test 2: appliedHostBackdropDpi must update to 144 after DPI resize");
             expect(renderer.isUsingFrostedHostBackdropEffect(),
                    "Test 2: frosted host backdrop effect must remain active after 144 DPI resize");
+            expect(renderer.isUsingLuminosityGuardedHostBackdrop(),
+                   "Test 2: luminosity-guarded host backdrop effect must remain active after 144 DPI resize");
             expect(renderer.hostBackdropBindCount() > bindsBeforeDpiResize,
                    "Test 2: DPI resize must rebuild and rebind host backdrop brush");
 
@@ -829,12 +829,22 @@ void testWinRtFrostedHostBackdropLifecycle() {
                    "Test 2: appliedHostBackdropDpi must remain 144 across theme toggle");
             expect(renderer.isUsingFrostedHostBackdropEffect(),
                    "Test 2: frosted host backdrop effect must remain active in light theme");
+            expect(renderer.isUsingLuminosityGuardedHostBackdrop(),
+                   "Test 2: luminosity-guarded host backdrop effect must be active in light theme");
             expect(renderer.hostBackdropBindCount() > bindsBeforeLightToggle,
                    "Test 2: dark-to-light theme toggle must rebind host backdrop brush");
             expect(renderer.lastHostBackdropTransitionOrder() == HostBackdropTransitionOrder::postPresentBind,
                    "Test 2: visible theme swap must use postPresentBind ordering");
             expect(renderer.hostBackdropTransitionFlushCount() > flushesBeforeLightToggle,
                    "Test 2: visible theme swap must perform a transition flush");
+            expect(renderer.consumeNeedsBackdropFollowupRepaint(),
+                   "Test 2: visible Dark->Light theme swap must request a follow-up repaint for guarded translucent frame");
+            expect(renderer.render(lightVm, layout),
+                   "Test 2: follow-up light transparent render failed");
+            expect(!renderer.consumeNeedsBackdropFollowupRepaint(),
+                   "Test 2: follow-up light render must clear needsBackdropFollowupRepaint");
+            expect(renderer.isUsingLuminosityGuardedHostBackdrop(),
+                   "Test 2: luminosity-guarded host backdrop effect must remain active after follow-up light render");
 
             // Test 3 — Pending -> Success Bounded Recheck & Stale Pending Discard
             renderer.setHostBackdropPendingPollsForTest(kPendingSuccessPolls);
@@ -865,10 +875,20 @@ void testWinRtFrostedHostBackdropLifecycle() {
                    "Test 3: settled render must resolve pending host backdrop effect to success");
             expect(renderer.isUsingFrostedHostBackdropEffect(),
                    "Test 3: frosted host backdrop effect must be active once pending resolves");
+            expect(renderer.isUsingLuminosityGuardedHostBackdrop(),
+                   "Test 3: luminosity-guarded host backdrop effect must be active once pending resolves");
             expect(renderer.appliedHostBackdropDark(),
                    "Test 3: appliedHostBackdropDark must promote to true once pending resolves");
+            expect(renderer.lastHostBackdropTransitionOrder() == HostBackdropTransitionOrder::postPresentBind,
+                   "Test 3: pending Light->Dark resolution must use postPresentBind ordering");
+            expect(renderer.consumeNeedsBackdropFollowupRepaint(),
+                   "Test 3: resolved Light->Dark theme swap must request one follow-up repaint");
+            expect(renderer.render(darkVm, layout),
+                   "Test 3: follow-up dark render after pending resolution failed");
             expect(!renderer.consumeNeedsBackdropFollowupRepaint(),
-                   "Test 3: resolved host backdrop effect must not request a follow-up repaint");
+                   "Test 3: follow-up dark render must clear needsBackdropFollowupRepaint");
+            expect(renderer.isUsingLuminosityGuardedHostBackdrop(),
+                   "Test 3: luminosity-guarded host backdrop effect must remain active after follow-up dark render");
 
             // Stale Pending discard on DPI change (144 -> 96)
             renderer.setHostBackdropPendingPollsForTest(kStalePendingPolls);
@@ -891,12 +911,20 @@ void testWinRtFrostedHostBackdropLifecycle() {
                    "Test 3 (stale): stale 144-DPI pending factory must be discarded on 96-DPI render");
             expect(renderer.isUsingFrostedHostBackdropEffect(),
                    "Test 3 (stale): frosted host backdrop effect must be active at 96 DPI");
+            expect(renderer.isUsingLuminosityGuardedHostBackdrop(),
+                   "Test 3 (stale): luminosity-guarded host backdrop effect must be active at 96 DPI");
             expect(renderer.appliedHostBackdropDpi() == kWindowDpi,
                    "Test 3 (stale): appliedHostBackdropDpi must update to 96 after stale discard");
             expect(!renderer.appliedHostBackdropDark(),
                    "Test 3 (stale): appliedHostBackdropDark must update to false for 96-DPI light");
+            expect(renderer.consumeNeedsBackdropFollowupRepaint(),
+                   "Test 3 (stale): resolved 96-DPI Dark->Light theme swap must request one follow-up repaint");
+            expect(renderer.render(lightVm, layout),
+                   "Test 3 (stale): follow-up 96-DPI light render failed");
             expect(!renderer.consumeNeedsBackdropFollowupRepaint(),
-                   "Test 3 (stale): resolved 96-DPI light render must clear follow-up repaint flag");
+                   "Test 3 (stale): follow-up 96-DPI light render must clear follow-up repaint flag");
+            expect(renderer.isUsingLuminosityGuardedHostBackdrop(),
+                   "Test 3 (stale): luminosity-guarded host backdrop effect must remain active after follow-up 96-DPI light render");
 
             // Test 4 — put_Brush Binding Failure
             const int dpiBeforePutFail = renderer.appliedHostBackdropDpi();
@@ -926,9 +954,8 @@ void testWinRtFrostedHostBackdropLifecycle() {
                 "Test 4: dark transparent recovery render failed after clearing put_Brush fault");
             expect(renderer.isUsingFrostedHostBackdropEffect(),
                    "Test 4: frosted host backdrop effect must recover after clearing put_Brush fault");
-            // Commit 1 keeps GammaTransfer inactive until Commit 2 activates both WinRT and HLSL atomically
-            expect(!renderer.isUsingLuminosityGuardedHostBackdrop(),
-                   "Test 4: Commit 1 must keep luminosity-guarded GammaTransfer inactive after recovery");
+            expect(renderer.isUsingLuminosityGuardedHostBackdrop(),
+                   "Test 4: luminosity-guarded GammaTransfer host backdrop effect must recover after clearing put_Brush fault");
             expect(renderer.appliedHostBackdropDark(),
                    "Test 4: appliedHostBackdropDark must advance to true after put_Brush recovery");
             expect(renderer.appliedHostBackdropDpi() == kWindowDpi,
@@ -963,9 +990,8 @@ void testWinRtFrostedHostBackdropLifecycle() {
                 renderer, darkVm, layout, "Test 5: render failed restoring default host backdrop degrade mode");
             expect(renderer.isUsingFrostedHostBackdropEffect(),
                    "Test 5: restoring degrade mode none must re-enable frosted host backdrop effect");
-            // Commit 1 keeps GammaTransfer inactive until Commit 2 activates both WinRT and HLSL atomically
-            expect(!renderer.isUsingLuminosityGuardedHostBackdrop(),
-                   "Test 5: Commit 1 must keep luminosity-guarded GammaTransfer inactive after restoring none");
+            expect(renderer.isUsingLuminosityGuardedHostBackdrop(),
+                   "Test 5: restoring degrade mode none must re-enable luminosity-guarded GammaTransfer host backdrop");
             expect(renderer.lastHostBackdropTransitionOrder() == HostBackdropTransitionOrder::prePresentBind,
                    "Test 5: upgrade from rawHostBackdrop to frosted must use prePresentBind ordering");
 

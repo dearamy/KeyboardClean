@@ -63,15 +63,17 @@ constexpr DWORD kDwmWindowCornerDoNotRound = 1; // DWMWCP_DONOTROUND
 constexpr DWORD kWinRtCommitTimeoutMs = 500;
 constexpr DWORD kWinRtCommitPollMs = 5;
 constexpr float kDpiBase = 96.0f;
-constexpr float kHostBackdropBlurDip = 10.2f;
 constexpr float kHostBackdropMinBlurPx = 0.05f;
-constexpr float kHostBackdropSaturation = 1.24f;
-constexpr float kRec709LumaR = 0.2126f;
-constexpr float kRec709LumaG = 0.7152f;
-constexpr float kRec709LumaB = 0.0722f;
 constexpr UINT32 kColorMatrixElementCount = 20u;
+constexpr float kGammaIdentityAmplitude = 1.0f;
+constexpr float kGammaIdentityExponent = 1.0f;
+constexpr float kGammaIdentityOffset = 0.0f;
 constexpr float kBlurDipEpsilon = 0.001f;
 constexpr float kMiniKeycapRadiusDip = 7.5f;
+constexpr float kMiniKeycapDarkRimAlpha = 0.14f;
+constexpr float kMiniKeycapLightRimAlpha = 0.10f;
+constexpr float kMiniKeycapStrokeDip = 1.0f;
+constexpr float kMiniKeycapHighContrastStrokeDip = 1.8f;
 constexpr float kTransparentClearColor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 
 static_assert(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION == 0);
@@ -80,6 +82,23 @@ static_assert(D2D1_GAUSSIANBLUR_PROP_BORDER_MODE == 2);
 static_assert(D2D1_COLORMATRIX_PROP_COLOR_MATRIX == 0);
 static_assert(D2D1_COLORMATRIX_PROP_ALPHA_MODE == 1);
 static_assert(D2D1_COLORMATRIX_PROP_CLAMP_OUTPUT == 2);
+static_assert(D2D1_GAMMATRANSFER_PROP_RED_AMPLITUDE == 0);
+static_assert(D2D1_GAMMATRANSFER_PROP_RED_EXPONENT == 1);
+static_assert(D2D1_GAMMATRANSFER_PROP_RED_OFFSET == 2);
+static_assert(D2D1_GAMMATRANSFER_PROP_RED_DISABLE == 3);
+static_assert(D2D1_GAMMATRANSFER_PROP_GREEN_AMPLITUDE == 4);
+static_assert(D2D1_GAMMATRANSFER_PROP_GREEN_EXPONENT == 5);
+static_assert(D2D1_GAMMATRANSFER_PROP_GREEN_OFFSET == 6);
+static_assert(D2D1_GAMMATRANSFER_PROP_GREEN_DISABLE == 7);
+static_assert(D2D1_GAMMATRANSFER_PROP_BLUE_AMPLITUDE == 8);
+static_assert(D2D1_GAMMATRANSFER_PROP_BLUE_EXPONENT == 9);
+static_assert(D2D1_GAMMATRANSFER_PROP_BLUE_OFFSET == 10);
+static_assert(D2D1_GAMMATRANSFER_PROP_BLUE_DISABLE == 11);
+static_assert(D2D1_GAMMATRANSFER_PROP_ALPHA_AMPLITUDE == 12);
+static_assert(D2D1_GAMMATRANSFER_PROP_ALPHA_EXPONENT == 13);
+static_assert(D2D1_GAMMATRANSFER_PROP_ALPHA_OFFSET == 14);
+static_assert(D2D1_GAMMATRANSFER_PROP_ALPHA_DISABLE == 15);
+static_assert(D2D1_GAMMATRANSFER_PROP_CLAMP_OUTPUT == 16);
 constexpr BYTE kGdiHiddenAlpha = 0;
 constexpr BYTE kGdiOpaqueAlpha = 255;
 constexpr float kGdiArcRayLength = 1000.0f;
@@ -397,18 +416,20 @@ struct FrostedBackdropEffectResult {
     int remainingTestPolls = 0;
 };
 
-// Creates a live WinRT Composition effect brush over HostBackdropBrush with GaussianBlur and optional Rec.709
-// saturation + clamped ColorMatrix, validating factory LoadStatus & ExtendedError cleanly.
+// Creates a live WinRT Composition effect brush over HostBackdropBrush with GaussianBlur, optional Rec.709
+// saturation + clamped ColorMatrix, and optional GammaTransfer luminosity guard, validating factory
+// LoadStatus & ExtendedError cleanly.
 FrostedBackdropEffectResult createFrostedHostBackdropEffect(
     WUC::ICompositor* comp,
     WUC::ICompositionBrush* hostBase,
     float blurSigmaPx,
-    float saturation,
     bool includeSatColorMatrix,
+    bool includeGammaTransfer,
+    bool isDark,
     int simulatedPendingPolls) {
     FrostedBackdropEffectResult out{};
     const bool includeBlur = (blurSigmaPx > kHostBackdropMinBlurPx);
-    if (!comp || !hostBase || (!includeBlur && !includeSatColorMatrix)) {
+    if (!comp || !hostBase || (!includeBlur && !includeSatColorMatrix && !includeGammaTransfer)) {
         return out;
     }
 
@@ -423,6 +444,7 @@ FrostedBackdropEffectResult createFrostedHostBackdropEffect(
 
     ComPtr<OpticsFxNode> blurNode;
     ComPtr<OpticsFxNode> satNode;
+    ComPtr<OpticsFxNode> gammaNode;
     WGE::IGraphicsEffect* rootEffect = nullptr;
 
     if (includeBlur) {
@@ -442,8 +464,9 @@ FrostedBackdropEffectResult createFrostedHostBackdropEffect(
     }
 
     if (includeSatColorMatrix) {
+        const float sat = isDark ? kDarkBackdropSaturation : kLightBackdropSaturation;
         float satMatrix[kColorMatrixElementCount]{};
-        makeRec709SaturationMatrix(saturation, satMatrix);
+        makeRec709SaturationMatrix(sat, satMatrix);
         satNode.reset(new (std::nothrow) OpticsFxNode(
             CLSID_D2D1ColorMatrix,
             L"SatMatrix",
@@ -454,7 +477,40 @@ FrostedBackdropEffectResult createFrostedHostBackdropEffect(
                 OpticsProp::makeBool(true)
             }));
         if (!satNode) return out;
+        currentSource.reset();
+        if (FAILED(satNode->QueryInterface(IID_PPV_ARGS(currentSource.put()))) || !currentSource) return out;
         rootEffect = static_cast<WGE::IGraphicsEffect*>(satNode.get());
+    }
+
+    if (includeGammaTransfer) {
+        const float amp = isDark ? kDarkTransferAmplitude : kLightTransferAmplitude;
+        const float exp = isDark ? kDarkTransferExponent : kLightTransferExponent;
+        const float off = isDark ? kDarkTransferOffset : kLightTransferOffset;
+        gammaNode.reset(new (std::nothrow) OpticsFxNode(
+            CLSID_D2D1GammaTransfer,
+            L"LuminosityGuard",
+            {currentSource.get()},
+            {
+                OpticsProp::makeFloat(amp),
+                OpticsProp::makeFloat(exp),
+                OpticsProp::makeFloat(off),
+                OpticsProp::makeBool(false),
+                OpticsProp::makeFloat(amp),
+                OpticsProp::makeFloat(exp),
+                OpticsProp::makeFloat(off),
+                OpticsProp::makeBool(false),
+                OpticsProp::makeFloat(amp),
+                OpticsProp::makeFloat(exp),
+                OpticsProp::makeFloat(off),
+                OpticsProp::makeBool(false),
+                OpticsProp::makeFloat(kGammaIdentityAmplitude),
+                OpticsProp::makeFloat(kGammaIdentityExponent),
+                OpticsProp::makeFloat(kGammaIdentityOffset),
+                OpticsProp::makeBool(true),
+                OpticsProp::makeBool(true)
+            }));
+        if (!gammaNode) return out;
+        rootEffect = static_cast<WGE::IGraphicsEffect*>(gammaNode.get());
     }
 
     if (!rootEffect) return out;
@@ -1240,16 +1296,17 @@ GlassRenderer::StagedWinRtBackdropBrush GlassRenderer::prepareWinRtBackdropBrush
         return readyOut;
     };
 
-    // Tier 1: GaussianBlur + ColorMatrix(Rec.709 Saturation + ClampOutput)
+    // Tier 1: GaussianBlur + ColorMatrix(Rec.709 Saturation + ClampOutput) + GammaTransfer(Luminosity Guard)
     if (startMode == HostBackdropEffectDegradeMode::none) {
         auto res = createFrostedHostBackdropEffect(
             compositor_.get(), hostBackdropBase_.get(), blurSigmaPx,
-            kHostBackdropSaturation, true, hostBackdropPendingPollsForTest_);
+            /*includeSatColorMatrix=*/true, /*includeGammaTransfer=*/true,
+            isDark, hostBackdropPendingPollsForTest_);
         if (res.status == FrostedBackdropEffectStatus::ready && res.brush) {
-            return makeReadyStaged(std::move(res.brush), blurActive, false);
+            return makeReadyStaged(std::move(res.brush), blurActive, true);
         }
         if (res.status == FrostedBackdropEffectStatus::pending && res.factory && res.brush) {
-            return recordPendingAndReturn(res, blurActive, false, true);
+            return recordPendingAndReturn(res, blurActive, true, true);
         }
     }
 
@@ -1258,7 +1315,8 @@ GlassRenderer::StagedWinRtBackdropBrush GlassRenderer::prepareWinRtBackdropBrush
         && blurActive) {
         auto res = createFrostedHostBackdropEffect(
             compositor_.get(), hostBackdropBase_.get(), blurSigmaPx,
-            kHostBackdropSaturation, false, hostBackdropPendingPollsForTest_);
+            /*includeSatColorMatrix=*/false, /*includeGammaTransfer=*/false,
+            isDark, hostBackdropPendingPollsForTest_);
         if (res.status == FrostedBackdropEffectStatus::ready && res.brush) {
             return makeReadyStaged(std::move(res.brush), true, false);
         }
@@ -2367,7 +2425,8 @@ bool GlassRenderer::consumeLatestCapturedBackdrop() {
 
 bool GlassRenderer::renderLiquidGlassPass(const GlassViewModel& vm, const GlassLayout& layout,
                                           ID3D11ShaderResourceView* bgSrv,
-                                          int bgOriginX, int bgOriginY, int bgW, int bgH) {
+                                          int bgOriginX, int bgOriginY, int bgW, int bgH,
+                                          bool winRtLuminosityGuarded) {
     if (!d3dContext_ || !backBufferRTV_ || !liquidVS_ || !liquidPS_ || !liquidCB_
         || !liquidSampler_ || !liquidBlend_) {
         return false;
@@ -2404,7 +2463,7 @@ bool GlassRenderer::renderLiquidGlassPass(const GlassViewModel& vm, const GlassL
     cb.slabParams[0] = layout.slabRadius;
     cb.slabParams[1] = vm.isDark ? 1.0f : 0.0f;
     cb.slabParams[2] = (bgSrv && bgW > 0 && bgH > 0) ? 1.0f : 0.0f;
-    cb.slabParams[3] = 0.0f;
+    cb.slabParams[3] = winRtLuminosityGuarded ? 1.0f : 0.0f;
 
     const bool isLocked = (vm.phase == Phase::locked);
     const bool isPreparing = (vm.phase == Phase::preparing);
@@ -4033,16 +4092,32 @@ void GlassRenderer::drawMiniKeycapRow(float x, float y, float h, const std::vect
     std::vector<float> widths;
     const float totalW = computeMiniKeycapWidths(keys, widths);
     float curX = rightAlign ? (x - totalW) : x;
-    ComPtr<ID2D1SolidColorBrush> txtB;
-    d2dContext_->CreateSolidColorBrush(toD2D(keycapForegroundColor(p, glowing)), txtB.put());
 
-    GlassPalette keycapPalette = p;
-    keycapPalette.controlFill = p.keycapFill;
+    const ColorRgba fillCol = (p.highContrast && glowing) ? p.modeSelectedFill : p.keycapFill;
+    const ColorRgba rimCol = p.highContrast
+        ? p.hairlineBorder
+        : (glowing
+            ? p.innerSelectedRim
+            : (p.isDark
+                ? ColorRgba{1.0f, 1.0f, 1.0f, kMiniKeycapDarkRimAlpha}
+                : ColorRgba{0.0f, 0.0f, 0.0f, kMiniKeycapLightRimAlpha}));
+    const float rimStroke = p.highContrast ? kMiniKeycapHighContrastStrokeDip : kMiniKeycapStrokeDip;
+
+    ComPtr<ID2D1SolidColorBrush> fillB, rimB, txtB;
+    d2dContext_->CreateSolidColorBrush(toD2D(fillCol), fillB.put());
+    d2dContext_->CreateSolidColorBrush(toD2D(rimCol), rimB.put());
+    d2dContext_->CreateSolidColorBrush(toD2D(keycapForegroundColor(p, glowing)), txtB.put());
 
     for (std::size_t i = 0; i < keys.size(); ++i) {
         const float w = widths[i];
-        DipRect kr{curX, y, curX + w, y + h};
-        drawThickGlassPanel(kr, kMiniKeycapRadiusDip, false, false, glowing, keycapPalette);
+        const DipRect kr{curX, y, curX + w, y + h};
+        const auto rr = toRounded(kr, kMiniKeycapRadiusDip);
+        if (fillB) {
+            d2dContext_->FillRoundedRectangle(rr, fillB.get());
+        }
+        if (rimB) {
+            d2dContext_->DrawRoundedRectangle(rr, rimB.get(), rimStroke);
+        }
         drawOpticalText(keys[i].c_str(), fmtKeycap_.get(), kr, txtB.get(), p);
         curX += w + kMiniKeycapGapDip;
     }
@@ -4104,7 +4179,6 @@ bool GlassRenderer::renderGpuFrame(const GlassViewModel& vm, const GlassLayout& 
 
     const bool effectiveTransparent = useWinRtComp_ && vm.transparencyEnabled && !vm.highContrast;
     const bool wantHostBackdropDwm = effectiveTransparent;
-    const auto p = GlassPalette::make(vm.isDark, effectiveTransparent, vm.highContrast);
 
     const bool isLocked = (vm.phase == Phase::locked);
     const bool isPreparing = (vm.phase == Phase::preparing);
@@ -4182,12 +4256,30 @@ bool GlassRenderer::renderGpuFrame(const GlassViewModel& vm, const GlassLayout& 
         }
     }
 
+    const bool boundGuardMatchesTheme = frostedBackdropLuminosityGuarded_
+        && (cachedOpticsDpi_ != 0) && (cachedOpticsDark_ == vm.isDark);
+    bool activeWinRtGuard = false;
+    if (!wantWinRtBackdropInitial || needPostPresentTransition) {
+        activeWinRtGuard = false;
+    } else if (prePresentCommitted) {
+        activeWinRtGuard = boundGuardMatchesTheme;
+    } else if (needPrePresentTransition && (surfaceVisualHidden_ || pendingFirstFrameCommit_)) {
+        activeWinRtGuard = stagedBrushApplied
+            ? (stagedBrushPutSucceeded && staged.hasGuard)
+            : (boundGuardMatchesTheme && !staged.isPending);
+    } else {
+        activeWinRtGuard = boundGuardMatchesTheme;
+    }
+
+    const auto p = GlassPalette::make(vm.isDark, effectiveTransparent, vm.highContrast,
+                                      activeWinRtGuard || expectShaderLiveBg);
+
     // Pass 1: Real-Time D3D11 HLSL Frosted Glass Shader
     // Only hides WinRT HostBackdropBrush AFTER renderLiquidGlassPass actually succeeds with a valid live backdrop.
     shaderBacked_ = false;
     bool shaderHasLiveBg = false;
     if (effectiveTransparent && !layout.micro && isLiquidShaderReady()) {
-        shaderBacked_ = renderLiquidGlassPass(vm, layout, activeSrv, bgOx, bgOy, bgW, bgH);
+        shaderBacked_ = renderLiquidGlassPass(vm, layout, activeSrv, bgOx, bgOy, bgW, bgH, activeWinRtGuard);
         shaderHasLiveBg = shaderBacked_ && (activeSrv != nullptr);
     }
 

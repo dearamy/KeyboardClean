@@ -216,7 +216,8 @@ private:
     void captureWorkerLoop();
     bool consumeLatestCapturedBackdrop();
     bool renderLiquidGlassPass(const GlassViewModel& vm, const GlassLayout& layout,
-                               ID3D11ShaderResourceView* bgSrv, int bgOriginX, int bgOriginY, int bgW, int bgH);
+                               ID3D11ShaderResourceView* bgSrv, int bgOriginX, int bgOriginY, int bgW, int bgH,
+                               bool winRtLuminosityGuarded);
     void loadIconBitmaps();
     void teardownGpuResources();
     void enterGdiFallback();
