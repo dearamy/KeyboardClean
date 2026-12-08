@@ -13,7 +13,7 @@ Native macOS Liquid Glass & frameless Windows 11 glass utility — lightweight, 
 [![Windows](https://img.shields.io/badge/Windows-11%20x64-0078D4?style=flat-square&logo=windows&logoColor=white)](https://github.com/dearamy/KeyboardClean/releases/latest)
 [![License: MIT](https://img.shields.io/github/license/dearamy/KeyboardClean?style=flat-square&color=5856D6)](LICENSE)
 
-[Product Page](https://dearamy.github.io/KeyboardClean/) · [Support](https://dearamy.github.io/KeyboardClean/support.html) · [Download](#download) · [Screenshots](#screenshots) · [Features](#features) · [macOS](#macos) · [Windows](#windows) · [Build from Source](#build-from-source)
+[Product Page](https://dearamy.github.io/KeyboardClean/) · [Promo Video](#promo-video) · [Support](https://dearamy.github.io/KeyboardClean/support.html) · [Download](#download) · [Screenshots](#screenshots) · [Features](#features) · [macOS](#macos) · [Windows](#windows) · [Build from Source](#build-from-source)
 
 <br />
 
@@ -23,6 +23,22 @@ Native macOS Liquid Glass & frameless Windows 11 glass utility — lightweight, 
   <img src="assets/screenshots/macos-ready-dark.png" alt="KeyboardClean on macOS" width="680" />
 </picture>
 
+</div>
+
+---
+
+## Promo Video
+
+<div align="center">
+  <a href="https://dearamy.github.io/KeyboardClean/#promo">
+    <img src="docs/media/keyboardclean-promo-card.jpg" alt="Watch the 15-second KeyboardClean promo video" width="680" />
+  </a>
+  <br />
+  <sub>
+    <strong>15s Product Promo (English Voiceover &amp; Native Sound)</strong> —
+    <a href="https://dearamy.github.io/KeyboardClean/#promo">Play on Product Page</a> ·
+    <a href="https://dearamy.github.io/KeyboardClean/media/keyboardclean-promo.mp4">Direct MP4 (720p)</a>
+  </sub>
 </div>
 
 ---

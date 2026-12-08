@@ -64,6 +64,21 @@
     ul { margin: 0; padding-left: 20px; }
     li { margin-bottom: 8px; }
     .muted { color: var(--muted); font-size: 0.94rem; }
+    .video-shell {
+      border-radius: 16px;
+      overflow: hidden;
+      background: #04060b;
+      border: 1px solid var(--border);
+      box-shadow: 0 18px 44px rgba(2, 6, 23, 0.22);
+      margin: 12px 0 14px;
+    }
+    .video-shell video {
+      display: block;
+      width: 100%;
+      height: auto;
+      aspect-ratio: 16 / 9;
+      background: #04060b;
+    }
     footer { text-align: center; color: var(--muted); font-size: 0.88rem; margin-top: 28px; }
     footer a { color: var(--accent); text-decoration: none; }
   </style>
@@ -79,6 +94,7 @@
         锁定输入，安心擦拭键盘；或用屏幕清洁版检查灰尘、污渍与像素。免费、开源、离线运行。
       </p>
       <nav aria-label="Product navigation">
+        <a href="#promo">Promo Video / 宣传片</a>
         <a href="#direct">Keyboard &amp; Pointer / 键盘与指针</a>
         <a href="#screen-care">Screen Care / 屏幕清洁</a>
         <a href="support.html">Support / 帮助与支持</a>
@@ -86,6 +102,21 @@
         <a href="https://github.com/dearamy/KeyboardClean">GitHub Source (MIT)</a>
       </nav>
     </header>
+
+    <section id="promo">
+      <h2>15s Promo Video / 15 秒产品宣传片</h2>
+      <p class="muted">One shortcut locks your keyboard, trackpad, and mouse with a Liquid Glass countdown while you wipe clean. / 一键锁定键盘、触控板与鼠标，液态玻璃悬浮倒计时，安心擦拭不误触。</p>
+      <div class="video-shell">
+        <video controls playsinline preload="metadata" poster="media/keyboardclean-promo-poster.jpg">
+          <source src="media/keyboardclean-promo.mp4" type="video/mp4" />
+          Your browser does not support HTML5 video. <a href="media/keyboardclean-promo.mp4">Download the 15s promo video (MP4)</a>.
+        </video>
+      </div>
+      <p class="muted">
+        15 seconds · 16:9 · English voiceover with native sound ·
+        <a href="media/keyboardclean-promo.mp4">Direct MP4 (720p)</a>
+      </p>
+    </section>
 
     <section id="direct">
       <h2>KeyboardClean Direct / 键盘与指针清洁</h2>
