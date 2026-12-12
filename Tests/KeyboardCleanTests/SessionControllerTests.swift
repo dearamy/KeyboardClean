@@ -1,11 +1,33 @@
 import AppKit
 import Carbon.HIToolbox
 import CoreGraphics
+import SwiftUI
 import XCTest
 @testable import KeyboardClean
 
 @MainActor
 final class SessionControllerTests: XCTestCase {
+    func testTrackpadSettingsFitPanelWithNativeDragAndPermissionWarnings() {
+        let harness = SessionHarness(targets: .both)
+        defer { harness.cleanup() }
+        let controller = harness.controller
+        controller.setMiddleClick(true)
+        controller.setTapDrag(true)
+        let size = CleaningView.size
+        let availableHeight = size.height - 18 - 32 - 16 - 18
+        for issue in [nil, InputAccess.TapDragIssue.systemDragging, .tapToClickOff, .access] {
+            harness.tapDragIssue = issue
+            harness.hasAccess = issue != .access
+            controller.refreshTrackpad()
+            let content = TrackpadSettingsView(controller: controller)
+                .frame(width: size.width - 44)
+                .fixedSize(horizontal: false, vertical: true)
+            let height = NSHostingView(rootView: content).fittingSize.height
+            XCTAssertGreaterThan(height, 0)
+            XCTAssertLessThanOrEqual(height, availableHeight, "Trackpad settings overflow for \(String(describing: issue))")
+        }
+    }
+
     func testActivationDuringRecorderFocusCannotRestartTrackpadMonitoring() {
         let harness = SessionHarness(targets: .both)
         defer { harness.cleanup() }
