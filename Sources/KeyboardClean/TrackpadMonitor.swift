@@ -109,7 +109,9 @@ final class TrackpadMonitor: TrackpadMonitoring {
         guard let port else { return true }
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             resetGestures()
-            CGEvent.tapEnable(tap: port, enable: true)
+            if InputAccess.canControlInput {
+                CGEvent.tapEnable(tap: port, enable: true)
+            }
             return true
         }
         if type == .leftMouseUp, event.getIntegerValueField(.eventSourceUserData) == Self.releaseTag {

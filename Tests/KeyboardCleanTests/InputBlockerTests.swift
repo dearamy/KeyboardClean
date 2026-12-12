@@ -5,6 +5,25 @@ import XCTest
 @testable import KeyboardClean
 
 final class InputBlockerTests: XCTestCase {
+    func testStandbyGestureTapsCannotSatisfyCleaningOrRecordingCoverage() {
+        for options in [CGEventTapOptions.listenOnly, .defaultTap] {
+            var tap = CGEventTapInformation()
+            tap.tappingProcess = getpid()
+            tap.tapPoint = .cgSessionEventTap
+            tap.options = options
+            tap.enabled = true
+            let mask = options == .listenOnly ? TrackpadMonitor.eventMask : TrackpadMonitor.dragMask
+            tap.eventsOfInterest = mask
+            XCTAssertTrue(InputBlocker.hasRequiredCoverage(tap, events: mask, at: .cgSessionEventTap, options: options))
+            let recording = CGEventMask(1) << CGEventType.keyDown.rawValue
+            XCTAssertFalse(InputBlocker.hasRequiredCoverage(tap, events: recording, at: .cgSessionEventTap))
+            for targets in [LockTargets.both, .keyboardOnly, .pointerOnly] {
+                let required = InputBlocker.requiredMask(for: targets)
+                XCTAssertFalse(InputBlocker.hasRequiredCoverage(tap, events: required, at: .cghidEventTap))
+            }
+        }
+    }
+
     func testTrackpadAndMouseEventsAreRequestedOnlyWhenPointerLocked() {
         let keyboardOnly = InputBlocker.eventMask(for: .keyboardOnly)
         let pointerOnly = InputBlocker.eventMask(for: .pointerOnly)

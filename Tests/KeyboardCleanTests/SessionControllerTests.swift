@@ -6,6 +6,93 @@ import XCTest
 
 @MainActor
 final class SessionControllerTests: XCTestCase {
+    func testActivationDuringRecorderFocusCannotRestartTrackpadMonitoring() {
+        let harness = SessionHarness(targets: .both)
+        defer { harness.cleanup() }
+        let controller = harness.controller
+        controller.setMiddleClick(true)
+        controller.setTapDrag(true)
+        controller.openSettings()
+        controller.focusWindowForRecording = { [weak controller] in
+            // Bringing the panel forward can synchronously deliver applicationDidBecomeActive.
+            controller?.refreshTrackpad()
+        }
+        controller.beginShortcutRecording()
+        XCTAssertTrue(controller.isRecordingShortcut)
+        XCTAssertFalse(harness.trackpad.running)
+        controller.cancelShortcutRecording()
+        XCTAssertTrue(harness.trackpad.middleClick)
+        XCTAssertEqual(harness.trackpad.drag, .standard)
+    }
+
+    func testSessionInterruptionDuringRecorderFocusCancelsAcquisition() {
+        let harness = SessionHarness(targets: .both)
+        defer { harness.cleanup() }
+        let controller = harness.controller
+        controller.setTapDrag(true)
+        controller.openSettings()
+        controller.focusWindowForRecording = { [weak controller] in
+            controller?.endForSessionChange(.screenLock)
+        }
+        controller.beginShortcutRecording()
+        XCTAssertFalse(controller.isRecordingShortcut)
+        XCTAssertFalse(harness.hotKey.isRecording)
+        XCTAssertFalse(harness.trackpad.running)
+        controller.resumeAfterSessionChange(.screenLock)
+        XCTAssertTrue(harness.trackpad.running)
+    }
+
+    func testGestureTapWaitsForRecorderToDrainEscapeRelease() {
+        let harness = SessionHarness(targets: .both)
+        defer { harness.cleanup() }
+        let controller = harness.controller
+        harness.blocker.recordingSucceeds = true
+        controller.setTapDrag(true)
+        controller.openSettings()
+        controller.beginShortcutRecording()
+        XCTAssertTrue(controller.usesEventTapForRecording)
+        let escape = CGKeyCode(kVK_Escape)
+        XCTAssertTrue(harness.blocker.send(.down(escape, flags: [], repeated: false)))
+        XCTAssertFalse(controller.isRecordingShortcut)
+        controller.refreshTrackpad()
+        XCTAssertFalse(harness.trackpad.running)
+        XCTAssertTrue(harness.blocker.send(.up(escape)))
+        XCTAssertFalse(harness.blocker.isActive)
+        XCTAssertFalse(controller.usesEventTapForRecording)
+        XCTAssertEqual(harness.trackpad.drag, .standard)
+    }
+
+    func testDeniedCleaningStartTearsDownExistingGestureTap() {
+        let harness = SessionHarness(targets: .both)
+        defer { harness.cleanup() }
+        let controller = harness.controller
+        controller.setTapDrag(true)
+        controller.setMiddleClick(true)
+        XCTAssertTrue(harness.trackpad.running)
+        harness.hasAccess = false
+        controller.startCleaning()
+        XCTAssertEqual(controller.notice, .accessRequired)
+        XCTAssertTrue(controller.middleClickUnavailable)
+        XCTAssertEqual(controller.tapDragIssue, .access)
+        XCTAssertFalse(harness.trackpad.running)
+        XCTAssertTrue(harness.blocker.startedTargets.isEmpty)
+        harness.hasAccess = true
+        controller.refreshTrackpad()
+        XCTAssertTrue(harness.trackpad.middleClick)
+        XCTAssertNotNil(harness.trackpad.drag)
+    }
+
+    func testLateWakeAfterStopCannotReinstallGestures() {
+        let harness = SessionHarness(targets: .both)
+        defer { harness.cleanup() }
+        let controller = harness.controller
+        controller.setTapDrag(true)
+        controller.endForSessionChange(.sleep)
+        controller.stop()
+        controller.resumeAfterSessionChange(.sleep)
+        XCTAssertFalse(harness.trackpad.running)
+    }
+
     func testDragIsIndependentAndWindowPersistsWithinBounds() {
         let harness = SessionHarness(targets: .pointerOnly)
         defer { harness.cleanup() }
@@ -718,6 +805,7 @@ private final class TestInputBlocker: InputBlocking {
     var isActive = false
     var suppressPointer = false
     var startSucceeds = true
+    var recordingSucceeds = false
     var startedTargets: [LockTargets] = []
     var onStart: (() -> Void)?
 
@@ -729,7 +817,10 @@ private final class TestInputBlocker: InputBlocking {
         return isActive
     }
 
-    func startRecording() -> Bool { false }
+    func startRecording() -> Bool {
+        isActive = recordingSucceeds
+        return isActive
+    }
 
     func stop() {
         isActive = false

@@ -123,6 +123,7 @@ final class SessionController: ObservableObject {
     private let blocker: InputBlocking
     private let trackpad: TrackpadMonitoring
     private var suspensions: Set<Suspension> = []
+    private var isStopped = false
     private let touchBarLock: TouchBarLock
     private let hotKey: HotKeyRegistering
     private let environment: Environment
@@ -152,8 +153,12 @@ final class SessionController: ObservableObject {
     var hasTouchBarDisplay: Bool { touchBarLock.hasTouchBarDisplay }
     var needsLocalRecordingMonitor: Bool { isRecordingShortcut && !usesEventTapForRecording }
 
+    private var hasRecordingSession: Bool {
+        isRecordingShortcut || recordingPendingStop || usesEventTapForRecording
+    }
+
     var canStart: Bool {
-        if case .idle = phase { return true }
+        if case .idle = phase { return !isStopped }
         return false
     }
 
@@ -209,6 +214,7 @@ final class SessionController: ObservableObject {
     }
 
     func beginStandby() {
+        isStopped = false
         refreshLoginStatus()
         refreshTrackpad()
         rearmShortcut()
@@ -276,29 +282,37 @@ final class SessionController: ObservableObject {
     }
 
     func refreshTrackpad() {
-        guard (threeFingerMiddleClick || tapDragEnabled), canStart, suspensions.isEmpty,
-              !isRecordingShortcut, !recordingPendingStop, !usesEventTapForRecording else {
+        guard (threeFingerMiddleClick || tapDragEnabled), canStart, suspensions.isEmpty, !hasRecordingSession else {
             trackpad.stop()
             middleClickUnavailable = false
             tapDragIssue = nil
             return
         }
-        let hasAccess = environment.canControlInput()
+        guard environment.canControlInput() else {
+            stopTrackpadForMissingAccess()
+            return
+        }
         tapDragIssue = tapDragEnabled ? environment.tapDragIssue() : nil
         if tapDragEnabled, tapDragIssue == nil {
-            if hasAccess && trackpad.start(middleClick: threeFingerMiddleClick, drag: tapDragWindow) {
+            if trackpad.start(middleClick: threeFingerMiddleClick, drag: tapDragWindow) {
                 middleClickUnavailable = false
                 return
             }
             tapDragIssue = .access
         }
         // If filtering is unavailable keep the independent, passive middle click.
-        if threeFingerMiddleClick && hasAccess && trackpad.start(middleClick: true, drag: nil) {
+        if threeFingerMiddleClick && trackpad.start(middleClick: true, drag: nil) {
             middleClickUnavailable = false
         } else {
             trackpad.stop()
             middleClickUnavailable = threeFingerMiddleClick
         }
+    }
+
+    private func stopTrackpadForMissingAccess() {
+        trackpad.stop()
+        middleClickUnavailable = threeFingerMiddleClick
+        tapDragIssue = tapDragEnabled ? .access : nil
     }
 
     private func updateTargets(_ next: LockTargets) {
@@ -315,21 +329,24 @@ final class SessionController: ObservableObject {
     }
 
     func beginShortcutRecording() {
-        guard canStart, isShowingSettings else { return }
+        guard canStart, isShowingSettings, suspensions.isEmpty else { return }
         trackpad.stop()
         finishRecordingCleanup(rearm: false)
         recordingModifiers = []
         shortcutFeedback = nil
         shortcutFeedbackIsError = false
         hotKey.isRecording = true
+        // Focusing the panel can synchronously activate the app, refresh its
+        // gestures, or cancel recording on a session change.
+        isRecordingShortcut = true
         focusWindowForRecording?()
+        guard isRecordingShortcut else { return }
         if environment.canControlInput() && blocker.startRecording() {
             usesEventTapForRecording = true
             ensureTimer(interval: 0.05)
         } else {
             usesEventTapForRecording = false
         }
-        isRecordingShortcut = true
     }
 
     func cancelShortcutRecording(feedback: String? = nil, isError: Bool = false) {
@@ -480,13 +497,14 @@ final class SessionController: ObservableObject {
 
     private func startCleaning(targets sessionTargets: LockTargets) {
         guard canStart, !sessionTargets.isEmpty else { return }
-        if isRecordingShortcut || recordingPendingStop || usesEventTapForRecording {
+        if hasRecordingSession {
             cancelShortcutRecording()
         }
         isShowingSettings = false
         notice = nil
         permissionCheck = nil
         guard environment.canControlInput() else {
+            stopTrackpadForMissingAccess()
             showNotice(.accessRequired)
             return
         }
@@ -524,7 +542,7 @@ final class SessionController: ObservableObject {
         case .locked(let session):
             beginRelease(of: session)
         case .idle, .draining:
-            if isRecordingShortcut || recordingPendingStop || usesEventTapForRecording {
+            if hasRecordingSession {
                 cancelShortcutRecording()
             }
             isShowingSettings = false
@@ -535,7 +553,7 @@ final class SessionController: ObservableObject {
     func endForSessionChange(_ reason: Suspension = .userSwitch) {
         suspensions.insert(reason)
         trackpad.stop()
-        if isRecordingShortcut || recordingPendingStop || usesEventTapForRecording {
+        if hasRecordingSession {
             cancelShortcutRecording()
         }
         guard !canStart else { return }
@@ -583,6 +601,7 @@ final class SessionController: ObservableObject {
     }
 
     func stop() {
+        isStopped = true
         trackpad.stop()
         isRecordingShortcut = false
         recordingModifiers = []
@@ -903,7 +922,7 @@ final class SessionController: ObservableObject {
     }
 
     private func rearmShortcut(force: Bool = false) {
-        guard case .idle = phase, !isRecordingShortcut, !recordingPendingStop, !usesEventTapForRecording else {
+        guard canStart, !hasRecordingSession else {
             return
         }
         guard environment.shortcutIsReleased(shortcut) else {

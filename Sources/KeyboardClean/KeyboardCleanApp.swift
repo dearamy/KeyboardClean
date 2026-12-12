@@ -125,6 +125,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
 
     func menuWillOpen(_ menu: NSMenu) {
+        if controller.canStart { controller.refreshTrackpad() }
         switch controller.display {
         case .ready: toggleItem.title = "Start Cleaning (\(controller.targets.title))"
         case .preparing: toggleItem.title = "Cancel"
@@ -264,6 +265,15 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
 
     private func observeSessionChanges() {
         let workspace = NSWorkspace.shared.notificationCenter
+        // The user may change native dragging or revoke access and then
+        // return directly to Finder without ever activating our panel.
+        workspaceObservers.append(workspace.addObserver(
+            forName: NSWorkspace.didDeactivateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            guard app?.bundleIdentifier == "com.apple.systempreferences" else { return }
+            MainActor.assumeIsolated { self?.controller.refreshTrackpad() }
+        })
         let changes: [(Notification.Name, Notification.Name, SessionController.Suspension)] = [
             (NSWorkspace.willSleepNotification, NSWorkspace.didWakeNotification, .sleep),
             (NSWorkspace.screensDidSleepNotification, NSWorkspace.screensDidWakeNotification, .displaySleep),
