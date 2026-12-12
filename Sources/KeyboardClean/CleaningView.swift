@@ -425,6 +425,10 @@ struct CleaningView: View {
             get: { controller.isLaunchAtLoginEnabled },
             set: { controller.setLaunchAtLogin($0) }
         )
+        let middleClickBinding = Binding<Bool>(
+            get: { controller.threeFingerMiddleClick },
+            set: { controller.setMiddleClick($0) }
+        )
 
         let scNote: String = {
             if let fb = controller.shortcutFeedback { return fb }
@@ -439,16 +443,9 @@ struct CleaningView: View {
         let scWarn = controller.shortcutFeedbackIsError || !controller.shortcutAvailable
         let canReset = controller.canResetShortcut && !controller.isRecordingShortcut
 
-        let loginSub: String = {
-            if let fb = controller.loginFeedback { return fb }
-            if controller.needsLoginItemsApproval {
-                return "Waiting for approval in System Settings › Login Items."
-            }
-            return "Keep the shortcut available automatically after signing in"
-        }()
-        let loginWarn = (controller.loginFeedback != nil || controller.needsLoginItemsApproval)
+        let loginSub = controller.loginFeedback ?? "Keep the shortcut available automatically after signing in"
 
-        return VStack(spacing: 11) {
+        return VStack(spacing: 10) {
             // Card 1: What to Lock
             VStack(alignment: .leading, spacing: 10) {
                 Text("What to Lock")
@@ -586,33 +583,59 @@ struct CleaningView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .modifier(TranslucentCardModifier(cornerRadius: 16, hovered: false))
 
-            // Card 3: Launch at Login
-            VStack(alignment: .leading, spacing: 8) {
+            // Card 3: Standby preferences
+            VStack(alignment: .leading, spacing: 9) {
+                HStack(alignment: .center, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Three-Finger Middle Click")
+                            .font(.system(size: 13.5, weight: .semibold, design: .rounded))
+                        if controller.middleClickUnavailable {
+                            Button("Unavailable. Check input permissions and reopen the app.") {
+                                if InputAccess.canControlInput {
+                                    InputAccess.openInputMonitoringSettings()
+                                } else {
+                                    InputAccess.openAccessibilitySettings()
+                                }
+                            }
+                            .buttonStyle(.link)
+                            .font(.system(size: 11.5))
+                        } else {
+                            Text("Tap the trackpad with three fingers. Pauses while cleaning.")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Spacer(minLength: 8)
+                    Toggle("Three-Finger Middle Click", isOn: middleClickBinding)
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                        .disabled(controller.isRecordingShortcut)
+                }
+                Divider()
                 HStack(alignment: .center, spacing: 12) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Launch at Login")
                             .font(.system(size: 13.5, weight: .semibold, design: .rounded))
                             .foregroundStyle(.primary)
-                        Text(loginSub)
-                            .font(.system(size: 11.5, weight: .regular))
-                            .foregroundStyle(loginWarn ? Color.orange : Color.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
+                        if controller.needsLoginItemsApproval {
+                            Button("Allow KeyboardClean in Login Items Settings",
+                                   action: controller.openLoginItemsSettings)
+                                .buttonStyle(.link)
+                                .font(.system(size: 11.5))
+                        } else {
+                            Text(loginSub)
+                                .font(.system(size: 11.5, weight: .regular))
+                                .foregroundStyle(controller.loginFeedback != nil ? Color.orange : Color.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
                     }
                     Spacer(minLength: 8)
                     Toggle("Launch at Login", isOn: autoStartBinding)
                         .labelsHidden()
                         .toggleStyle(.switch)
                         .controlSize(.small)
-                }
-
-                if controller.needsLoginItemsApproval {
-                    GlassPillButton(
-                        title: "Open Login Items Settings",
-                        prominent: false,
-                        compact: true,
-                        action: controller.openLoginItemsSettings
-                    )
                 }
             }
             .padding(.horizontal, 16)

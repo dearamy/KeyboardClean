@@ -3,12 +3,14 @@ import Foundation
 struct AppSettings: Equatable {
     var targets: LockTargets = .both
     var shortcut: CleaningShortcut = .defaultLock
+    var threeFingerMiddleClick = false
 }
 
 final class SettingsStore {
     private static let versionKey = "settingsVersion"
     private static let targetsMaskKey = "lockTargetsMask"
     private static let shortcutPackedKey = "lockShortcutPacked"
+    private static let middleClickKey = "threeFingerMiddleClick"
     private static let legacyPointerKey = "lockTrackpadAndMouse"
     private static let currentVersion = 2
 
@@ -34,7 +36,12 @@ final class SettingsStore {
             settings.shortcut = parsed
         }
 
+        settings.threeFingerMiddleClick = defaults.bool(forKey: Self.middleClickKey)
         return settings
+    }
+
+    func saveMiddleClick(_ enabled: Bool) {
+        defaults.set(enabled, forKey: Self.middleClickKey)
     }
 
     @discardableResult

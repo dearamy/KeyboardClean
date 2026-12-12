@@ -22,10 +22,11 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     private var statusItem: NSStatusItem?
     private var panel: LiquidGlassPanel?
     private var workspaceObservers: [NSObjectProtocol] = []
-    private var screenLockObserver: NSObjectProtocol?
+    private var screenLockObservers: [NSObjectProtocol] = []
     private var subscriptions = Set<AnyCancellable>()
 
     private lazy var toggleItem = menuItem("Start Cleaning", action: #selector(startFromMenu))
+    private lazy var middleClickItem = menuItem("Three-Finger Middle Click", action: #selector(toggleMiddleClick))
     private lazy var settingsItem = menuItem("Settings…", action: #selector(openSettingsFromMenu))
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -50,7 +51,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     func applicationWillTerminate(_ notification: Notification) {
         controller.stop()
         workspaceObservers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
-        if let screenLockObserver { DistributedNotificationCenter.default().removeObserver(screenLockObserver) }
+        screenLockObservers.forEach { DistributedNotificationCenter.default().removeObserver($0) }
         if let statusItem { NSStatusBar.system.removeStatusItem(statusItem) }
     }
 
@@ -69,6 +70,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         statusMenu.addItem(menuItem("Open KeyboardClean", action: #selector(openPanel)))
         statusMenu.addItem(toggleItem)
         statusMenu.addItem(.separator())
+        statusMenu.addItem(middleClickItem)
         statusMenu.addItem(settingsItem)
         statusMenu.addItem(.separator())
         statusMenu.addItem(menuItem("Quit KeyboardClean", action: #selector(quit)))
@@ -125,6 +127,8 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         }
         toggleItem.action = controller.canEnd ? #selector(endFromMenu) : #selector(startFromMenu)
         toggleItem.isEnabled = controller.canStart || controller.canEnd
+        middleClickItem.state = controller.threeFingerMiddleClick ? .on : .off
+        middleClickItem.isEnabled = controller.canStart && !controller.isRecordingShortcut
         settingsItem.isEnabled = controller.canStart
     }
 
@@ -251,16 +255,35 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
 
     private func observeSessionChanges() {
         let workspace = NSWorkspace.shared.notificationCenter
-        for name in [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification,
-                     NSWorkspace.sessionDidResignActiveNotification] {
-            workspaceObservers.append(workspace.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.controller.endForSessionChange() }
+        let changes: [(Notification.Name, Notification.Name, SessionController.Suspension)] = [
+            (NSWorkspace.willSleepNotification, NSWorkspace.didWakeNotification, .sleep),
+            (NSWorkspace.screensDidSleepNotification, NSWorkspace.screensDidWakeNotification, .displaySleep),
+            (NSWorkspace.sessionDidResignActiveNotification, NSWorkspace.sessionDidBecomeActiveNotification, .userSwitch)
+        ]
+        for (pause, resume, reason) in changes {
+            workspaceObservers.append(workspace.addObserver(forName: pause, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.controller.endForSessionChange(reason) }
+            })
+            workspaceObservers.append(workspace.addObserver(forName: resume, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.controller.resumeAfterSessionChange(reason) }
             })
         }
-        screenLockObserver = DistributedNotificationCenter.default()
-            .addObserver(forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.controller.endForSessionChange() }
-            }
+        let distributed = DistributedNotificationCenter.default()
+        screenLockObservers.append(distributed.addObserver(
+            forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.controller.endForSessionChange(.screenLock) }
+        })
+        screenLockObservers.append(distributed.addObserver(
+            forName: Notification.Name("com.apple.screenIsUnlocked"), object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.controller.resumeAfterSessionChange(.screenLock) }
+        })
+    }
+
+    @objc private func toggleMiddleClick() {
+        controller.setMiddleClick(!controller.threeFingerMiddleClick)
+        if controller.middleClickUnavailable { controller.openSettings() }
     }
 
     @objc private func openPanel() {

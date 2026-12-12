@@ -6,6 +6,103 @@ import XCTest
 
 @MainActor
 final class SessionControllerTests: XCTestCase {
+    func testMiddleClickIsOptInAndPersistsWithoutChangingCleaningTargets() {
+        let harness = SessionHarness(targets: .pointerOnly)
+        defer { harness.cleanup() }
+        let controller = harness.controller
+        controller.beginStandby()
+        XCTAssertFalse(controller.threeFingerMiddleClick)
+        XCTAssertFalse(harness.trackpad.running)
+        controller.setMiddleClick(true)
+        XCTAssertTrue(harness.trackpad.running)
+        XCTAssertTrue(harness.store.load().threeFingerMiddleClick)
+        XCTAssertEqual(harness.store.load().targets, .pointerOnly)
+        controller.setMiddleClick(false)
+        XCTAssertFalse(harness.trackpad.running)
+        XCTAssertFalse(harness.store.load().threeFingerMiddleClick)
+    }
+
+    func testMiddleClickPausesBeforeLockAndResumesOnTimeoutInEveryMode() {
+        for targets in [LockTargets.keyboardOnly, .pointerOnly, .both] {
+            let harness = SessionHarness(targets: targets)
+            defer { harness.cleanup() }
+            harness.store.saveMiddleClick(true)
+            let controller = harness.controller
+            controller.beginStandby()
+            XCTAssertTrue(harness.trackpad.running)
+            harness.keysReleased = false
+            controller.startCleaning()
+            XCTAssertEqual(controller.display, .preparing)
+            XCTAssertFalse(harness.trackpad.running)
+            harness.keysReleased = true
+            controller.tick()
+            assertLocked(controller, targets: targets)
+            XCTAssertFalse(harness.trackpad.running)
+            harness.time += targets.duration
+            controller.tick()
+            assertInputRestored(harness)
+            XCTAssertTrue(harness.trackpad.running)
+        }
+    }
+
+    func testMiddleClickWaitsForUnlockKeyReleaseAndStopsOnQuit() {
+        let harness = SessionHarness(targets: .both)
+        defer { harness.cleanup() }
+        let controller = harness.controller
+        controller.setMiddleClick(true)
+        controller.startCleaning()
+        let shortcut = controller.shortcut
+        XCTAssertTrue(harness.blocker.send(.down(shortcut.key, flags: shortcut.flags, repeated: false)))
+        harness.time += CleaningSession.holdDuration
+        controller.tick()
+        XCTAssertFalse(harness.trackpad.running)
+        XCTAssertFalse(controller.canStart)
+        XCTAssertTrue(harness.blocker.send(.up(shortcut.key)))
+        XCTAssertTrue(harness.blocker.send(.modifiers([])))
+        controller.tick()
+        XCTAssertTrue(harness.trackpad.running)
+        controller.stop()
+        XCTAssertFalse(harness.trackpad.running)
+    }
+
+    func testRecordingAndOverlappingSessionChangesPauseMiddleClick() {
+        let harness = SessionHarness(targets: .both)
+        defer { harness.cleanup() }
+        let controller = harness.controller
+        controller.setMiddleClick(true)
+        controller.openSettings()
+        controller.beginShortcutRecording()
+        XCTAssertFalse(harness.trackpad.running)
+        controller.cancelShortcutRecording()
+        XCTAssertTrue(harness.trackpad.running)
+        controller.startCleaning()
+        controller.endForSessionChange(.screenLock)
+        controller.endForSessionChange(.sleep)
+        controller.resumeAfterSessionChange(.sleep)
+        XCTAssertFalse(harness.trackpad.running)
+        controller.resumeAfterSessionChange(.screenLock)
+        XCTAssertTrue(harness.trackpad.running)
+    }
+
+    func testUnavailableGestureMonitorDoesNotBreakCleaningAndCanRecover() {
+        let harness = SessionHarness(targets: .keyboardOnly)
+        defer { harness.cleanup() }
+        let controller = harness.controller
+        harness.trackpad.available = false
+        controller.setMiddleClick(true)
+        XCTAssertTrue(controller.middleClickUnavailable)
+        controller.startCleaning()
+        assertLocked(controller, targets: .keyboardOnly)
+        harness.trackpad.available = true
+        controller.endFromWindow()
+        XCTAssertTrue(harness.trackpad.running)
+        XCTAssertFalse(controller.middleClickUnavailable)
+        harness.hasAccess = false
+        controller.openSettings()
+        XCTAssertFalse(harness.trackpad.running)
+        XCTAssertTrue(controller.middleClickUnavailable)
+    }
+
     func testGlobalShortcutIncludesKeyboardWithSavedPointerOnlySelection() {
         let harness = SessionHarness(targets: .pointerOnly)
         defer { harness.cleanup() }
@@ -437,6 +534,7 @@ final class SessionControllerTests: XCTestCase {
 @MainActor
 private final class SessionHarness {
     let blocker = TestInputBlocker()
+    let trackpad = TestTrackpadMonitor()
     let hotKey = TestHotKey()
     let defaults: UserDefaults
     let suiteName = "KeyboardCleanTests.\(UUID().uuidString)"
@@ -494,7 +592,7 @@ private final class SessionHarness {
             }
         )
         let controller = SessionController(settingsStore: store, touchBarLock: touchBarLock,
-                                           blocker: blocker, hotKey: hotKey, environment: environment)
+                                           blocker: blocker, trackpad: trackpad, hotKey: hotKey, environment: environment)
         controller.isHudVisibleForLock = { [unowned self] in self.hudVisible }
         controller.showWindowForSession = { _ in }
         return controller
@@ -512,6 +610,18 @@ private final class SessionHarness {
         onTouchBarPresent = nil
         defaults.removePersistentDomain(forName: suiteName)
     }
+}
+
+private final class TestTrackpadMonitor: MiddleClickMonitoring {
+    var available = true
+    private(set) var running = false
+
+    func start() -> Bool {
+        running = available
+        return running
+    }
+
+    func stop() { running = false }
 }
 
 private final class TestInputBlocker: InputBlocking {

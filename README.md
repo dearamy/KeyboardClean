@@ -119,6 +119,7 @@ Screen Care handles ordinary typing directed at its own foreground window. Use D
 2. **Customize in Settings** (gear icon or **Settings…** in the menu bar):
    - **What to Lock**: Independently toggle **Keyboard** (also locks the Touch Bar on supported Macs) and **Trackpad & Mouse** (at least one must stay enabled).
    - **Lock & Unlock Shortcut**: Record any combination of **⌘** + at least one other modifier + a letter, number, or Space (default **`⌃⌥⌘K`**), or click **Reset**.
+   - **Three-Finger Middle Click** (optional, off by default): Lightly tap the trackpad with three fingers to middle-click at the pointer, for example to open a link in a new tab. The menu bar has the same switch. The gesture pauses while cleaning or recording a shortcut. Physical clicks and swipes keep their usual behavior.
    - **Launch at Login**: Enable or manage startup directly via macOS Login Items.
 3. **Start cleaning**: Press and release your lock shortcut or click **Start Cleaning**. The macOS global shortcut **always locks the keyboard**, even if a previous button session selected only the pointer; it also locks the pointer when selected. Wait for **Keyboard Locked** before wiping keys. To keep typing while cleaning only the pointer, explicitly click **Lock Pointer Only**; its window warns **Keyboard Not Locked**.
 4. **Unlock**: Hold your lock shortcut for **2 seconds** or let the countdown finish. When only **Keyboard** is locked, the pointer remains active, you can click **End Cleaning**, and the lock auto-ends after 10 minutes. When **Trackpad & Mouse** is locked, cleaning auto-ends after 60 seconds (when both are locked, KeyboardClean comes to the front to freeze the cursor and restores input if it loses focus).
@@ -127,6 +128,7 @@ Use **Quit KeyboardClean** from the menu bar icon to exit. Sleep, screen lock, a
 
 > [!NOTE]
 > **Hardware & System Notes (macOS)**
+> - **Trackpad gestures**: If a tap also opens Look Up, change **System Settings → Trackpad → Look up & data detectors** to a one-finger force click. Three-finger dragging and other gesture utilities may also conflict. KeyboardClean does not change your system settings.
 > - **Touch Bar**: Locking **Keyboard** on Touch Bar Macs replaces its strip with **Touch Bar Locked** until unlocked. Wait for that label before wiping. Because this uses an undocumented macOS API, availability can vary across macOS versions.
 > - **Hardware keys & Secure Input**: Avoid pressing **Touch ID** or the power button (macOS can still lock or sleep). Caps Lock may still toggle state, and active **Secure Keyboard Entry** (e.g., focused password fields) can prevent locking from starting.
 > - **Direct-hardware apps**: Apps that read hardware key state directly (such as single-modifier voice dictation shortcuts) may still detect pressed modifiers while cleaning.
@@ -229,6 +231,7 @@ This builds `dist\KeyboardClean.exe` and runs the CTest suite for session logic,
 
 Run `swift test` for hold-gesture logic, custom shortcut validation, settings persistence, countdown timing, release draining, window presentation, and pointer event filtering, then verify manually:
 
+- Enable **Three-Finger Middle Click** and lightly tap a browser link. Check that exactly one new tab opens. Verify that swiping, resting fingers, physical clicks, and an external mouse don't trigger a middle click. Check that the gesture pauses during cleaning and shortcut recording, resumes after unlock and wake, and stays off after disabling it and relaunching.
 - With Accessibility enabled, start cleaning with both **Keyboard** and **Trackpad & Mouse** enabled. Confirm typing, trackpad taps, clicks, drags, scrolling, pinch/swipe gestures, and an external mouse do not reach other apps. Test both the 2-second hold shortcut and the 60-second timeout, then verify normal input resumes cleanly.
 - In **Settings**, test locking only **Keyboard** (confirming pointer and **End Cleaning** stay usable), locking only **Trackpad & Mouse** (confirming typing reaches the foreground editor while pointer input is blocked), and recording a custom shortcut.
 - Save a **Trackpad & Mouse Only** selection, then use the global shortcut: confirm **Keyboard Locked**, blocked `⌘Space`, modifier/Fn changes and media keys, and a full keyboard + pointer lock. Explicit **Lock Pointer Only** must keep typing usable and prominently warn **Keyboard Not Locked**. The saved button selection must remain unchanged.

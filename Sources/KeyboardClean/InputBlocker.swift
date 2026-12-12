@@ -215,20 +215,21 @@ final class InputBlocker: InputBlocking {
         types.reduce(0) { $0 | (CGEventMask(1) << $1) }
     }
 
-    private static func installedTapContains(_ required: CGEventMask, at location: CGEventTapLocation) -> Bool {
+    static func installedTapContains(_ required: CGEventMask, at location: CGEventTapLocation,
+                                     options: CGEventTapOptions = .defaultTap) -> Bool {
         var count: UInt32 = 0
         guard CGGetEventTapList(0, nil, &count) == .success, count > 0 else { return false }
         var taps = Array(repeating: CGEventTapInformation(), count: Int(count))
         guard CGGetEventTapList(count, &taps, &count) == .success else { return false }
         return taps.prefix(Int(count)).contains {
-            hasRequiredCoverage($0, events: required, at: location)
+            hasRequiredCoverage($0, events: required, at: location, options: options)
         }
     }
 
     static func hasRequiredCoverage(_ tap: CGEventTapInformation, events: CGEventMask,
-                                    at location: CGEventTapLocation) -> Bool {
+                                    at location: CGEventTapLocation, options: CGEventTapOptions = .defaultTap) -> Bool {
         tap.tappingProcess == getpid() && tap.tapPoint == location &&
-            tap.options == .defaultTap && tap.enabled && (tap.eventsOfInterest & events) == events
+            tap.options == options && tap.enabled && (tap.eventsOfInterest & events) == events
     }
 
     deinit {
