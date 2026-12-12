@@ -1,17 +1,8 @@
 import AppKit
 
-struct TrackpadTouch {
-    let id: NSObject
-    let device: NSObject?
-    let phase: NSTouch.Phase
-    let position: CGPoint
-}
-
 /// Gesture events can report only the contacts that changed. Keep identities
 /// until their explicit end, including when the three fingers lift separately.
 struct ThreeFingerTapRecognizer {
-    typealias Touch = TrackpadTouch
-
     private static let landingWindow = 0.09
     private static let maximumDuration = 0.25
     private static let maximumTravel: CGFloat = 0.035
@@ -30,7 +21,7 @@ struct ThreeFingerTapRecognizer {
         rejected = true
     }
 
-    mutating func process(_ touches: [Touch], at time: TimeInterval) -> Bool {
+    mutating func process(_ touches: [TrackpadTouch], at time: TimeInterval) -> Bool {
         guard let first = touches.first else { return false }
         // Recover from a missed lift without ever treating a timeout as a tap.
         if time - lastFrame > Self.maximumDuration || time < lastFrame {

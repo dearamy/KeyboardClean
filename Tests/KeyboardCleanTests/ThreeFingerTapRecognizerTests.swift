@@ -3,15 +3,14 @@ import XCTest
 @testable import KeyboardClean
 
 final class ThreeFingerTapRecognizerTests: XCTestCase {
-    private typealias Touch = ThreeFingerTapRecognizer.Touch
     private var recognizer = ThreeFingerTapRecognizer()
 
-    private func touch(_ id: Int, _ phase: NSTouch.Phase, offset: CGFloat = 0, device: Int = 1) -> Touch {
-        Touch(id: NSNumber(value: id), device: NSNumber(value: device), phase: phase,
-              position: CGPoint(x: CGFloat(id) * 0.2 + offset, y: 0.5))
+    private func touch(_ id: Int, _ phase: NSTouch.Phase, offset: CGFloat = 0, device: Int = 1) -> TrackpadTouch {
+        TrackpadTouch(id: NSNumber(value: id), device: NSNumber(value: device), phase: phase,
+                      position: CGPoint(x: CGFloat(id) * 0.2 + offset, y: 0.5))
     }
 
-    private func frame(_ phase: NSTouch.Phase, count: Int = 3) -> [Touch] {
+    private func frame(_ phase: NSTouch.Phase, count: Int = 3) -> [TrackpadTouch] {
         (1...count).map { touch($0, phase) }
     }
 

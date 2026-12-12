@@ -19,12 +19,12 @@ final class TapDragRecognizerTests: XCTestCase {
 
     @discardableResult
     private func mouse(_ type: CGEventType, _ time: TimeInterval, dx: CGFloat = 0,
-                       count: Int64 = 1, pass: Bool = true,
+                       count: Int64 = 1, number: Int64 = 37, pass: Bool = true,
                        file: StaticString = #filePath, line: UInt = #line) -> CGEvent {
         let point = CGPoint(x: origin.x + dx, y: origin.y)
         let event = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: point, mouseButton: .left)!
         event.setIntegerValueField(.mouseEventClickState, value: count)
-        event.setIntegerValueField(.mouseEventNumber, value: 37)
+        event.setIntegerValueField(.mouseEventNumber, value: number)
         event.flags = .maskAlternate
         let result = drag.filter(event, at: time) { released.append($0) }
         XCTAssertEqual(result, pass, file: file, line: line)
@@ -133,6 +133,66 @@ final class TapDragRecognizerTests: XCTestCase {
         touch(.ended, 2.15)
         XCTAssertTrue(released.isEmpty)
         XCTAssertNil(drag.deadline)
+    }
+
+    func testUnmatchedMouseUpIsNotHeldOrTurnedIntoADrag() {
+        touch(.began, 1)
+        touch(.ended, 1.05)
+        mouse(.leftMouseDown, 1.06, number: 41)
+        mouse(.leftMouseUp, 1.07, number: 42)
+        touch(.began, 1.12)
+        XCTAssertEqual(mouse(.mouseMoved, 1.13, dx: 20).type, .mouseMoved)
+        XCTAssertNil(drag.deadline)
+        XCTAssertTrue(released.isEmpty)
+    }
+
+    func testLongRestDoesNotDelayAnUnrelatedQuickMouseClick() {
+        touch(.began, 1)
+        mouse(.leftMouseDown, 2)
+        mouse(.leftMouseUp, 2.02)
+        XCTAssertNil(drag.deadline)
+        XCTAssertTrue(released.isEmpty)
+    }
+
+    func testMouseMotionCannotRenewADragAfterMissingFingerLift() {
+        startDrag()
+        mouse(.mouseMoved, 3, dx: 20)
+        mouse(.mouseMoved, 5, dx: 50)
+        XCTAssertEqual(mouse(.mouseMoved, 5.2, dx: 65).type, .mouseMoved)
+        XCTAssertEqual(released.map(\.type), [.leftMouseUp])
+        XCTAssertEqual(released.first?.location, CGPoint(x: origin.x + 50, y: origin.y))
+        XCTAssertNil(drag.deadline)
+    }
+
+    func testMatchingFingerCanKeepALongDragActiveWhilePointerIsStationary() {
+        startDrag()
+        touch(.stationary, 4, id: 2)
+        touch(.moved, 7, id: 2)
+        XCTAssertTrue(released.isEmpty)
+        XCTAssertEqual(mouse(.mouseMoved, 7.2, dx: 30).type, .leftMouseDragged)
+        touch(.ended, 7.3, id: 2)
+        XCTAssertEqual(released.map(\.type), [.leftMouseUp])
+    }
+
+    func testDuplicateUpForSameClickIsDeliveredOnlyOnce() {
+        firstTap()
+        mouse(.leftMouseUp, 0.07)
+        XCTAssertTrue(released.isEmpty, "The original up is already passing through")
+        XCTAssertNil(drag.deadline)
+    }
+
+    func testDifferentNativeDragReleasesPendingTapAndKeepsItsOwnNumber() {
+        startDrag()
+        let physical = mouse(.leftMouseDragged, 0.2, dx: 70, number: 55)
+        XCTAssertEqual(physical.getIntegerValueField(.mouseEventNumber), 55)
+        XCTAssertEqual(released.first?.getIntegerValueField(.mouseEventNumber), 37)
+        XCTAssertNil(drag.deadline)
+    }
+
+    func testModifierChangesAfterLastMoveReachDragRelease() {
+        startDrag()
+        drag.touches([contact(.ended, id: 2)], at: 0.18, flags: .maskShift) { released.append($0) }
+        XCTAssertEqual(released.first?.flags, .maskShift)
     }
 
     func testTapsWithoutNativeClickNeverSynthesizeButtonPresses() {

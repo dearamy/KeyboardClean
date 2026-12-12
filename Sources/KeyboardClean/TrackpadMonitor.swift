@@ -19,14 +19,12 @@ final class TrackpadMonitor: TrackpadMonitoring {
 
     private var port: CFMachPort?
     private var source: CFRunLoopSource?
-    private var recognizer = ThreeFingerTapRecognizer()
-    private var middleClickEnabled = false
-    private var dragRecognizer: TapDragRecognizer?
+    private var gestures = TrackpadGestures()
     private var releaseTimer: Timer?
 
     func start(middleClick: Bool, drag: TapDragWindow?) -> Bool {
         if let port, CFMachPortIsValid(port), CGEvent.tapIsEnabled(tap: port),
-           middleClickEnabled == middleClick, dragRecognizer?.window == drag { return true }
+           gestures.middleClickEnabled == middleClick, gestures.dragWindow == drag { return true }
         stop()
         guard middleClick || drag != nil else { return false }
         let mask = drag == nil ? Self.eventMask : Self.dragMask
@@ -44,8 +42,7 @@ final class TrackpadMonitor: TrackpadMonitoring {
             userInfo: Unmanaged.passUnretained(self).toOpaque()
         ) else { return false }
         self.port = port
-        middleClickEnabled = middleClick
-        dragRecognizer = drag.map { TapDragRecognizer(window: $0) }
+        gestures = TrackpadGestures(middleClick: middleClick, drag: drag)
         guard let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, port, 0) else {
             stop()
             return false
@@ -65,16 +62,14 @@ final class TrackpadMonitor: TrackpadMonitoring {
         if let port { CFMachPortInvalidate(port) }
         port = nil
         source = nil
-        endDrag()
-        dragRecognizer = nil
-        middleClickEnabled = false
-        recognizer = ThreeFingerTapRecognizer()
+        resetGestures()
+        gestures = TrackpadGestures()
     }
 
-    private func endDrag() {
+    private func resetGestures() {
         releaseTimer?.invalidate()
         releaseTimer = nil
-        dragRecognizer?.reset { Self.release($0, proxy: nil) }
+        gestures.reset { Self.release($0, proxy: nil) }
     }
 
     private static func release(_ up: CGEvent, proxy: CGEventTapProxy?) {
@@ -89,7 +84,7 @@ final class TrackpadMonitor: TrackpadMonitoring {
     }
 
     private func scheduleRelease() {
-        guard let deadline = dragRecognizer?.deadline else {
+        guard let deadline = gestures.deadline else {
             releaseTimer?.invalidate()
             releaseTimer = nil
             return
@@ -101,7 +96,7 @@ final class TrackpadMonitor: TrackpadMonitoring {
         let timer = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
             guard let self else { return }
             self.releaseTimer = nil
-            self.dragRecognizer?.expire(at: ProcessInfo.processInfo.systemUptime) {
+            self.gestures.expire(at: ProcessInfo.processInfo.systemUptime) {
                 Self.release($0, proxy: nil)
             }
             self.scheduleRelease()
@@ -113,34 +108,30 @@ final class TrackpadMonitor: TrackpadMonitoring {
     private func handle(proxy: CGEventTapProxy, type: CGEventType, event: CGEvent) -> Bool {
         guard let port else { return true }
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            endDrag()
-            recognizer = ThreeFingerTapRecognizer()
+            resetGestures()
             CGEvent.tapEnable(tap: port, enable: true)
             return true
         }
         if type == .leftMouseUp, event.getIntegerValueField(.eventSourceUserData) == Self.releaseTag {
             return true
         }
-        let now = ProcessInfo.processInfo.systemUptime
+        // Measure inter-tap timing on the input timeline even if the main run
+        // loop delivered several queued events together. Synthesized events may
+        // have a zero timestamp.
+        let uptime = ProcessInfo.processInfo.systemUptime
+        let now = event.timestamp == 0 ? uptime : min(uptime, Double(event.timestamp) * 1e-9)
         let send: (CGEvent) -> Void = { Self.release($0, proxy: proxy) }
+        defer { if gestures.dragWindow != nil { scheduleRelease() } }
         guard type.rawValue == NSEvent.EventType.gesture.rawValue,
               let gesture = NSEvent(cgEvent: event), gesture.type == .gesture else {
-            if type != .mouseMoved && type != .leftMouseUp { recognizer.cancel() }
-            guard dragRecognizer != nil else { return true }
-            let pass = dragRecognizer?.filter(event, at: now, send: send) ?? true
-            scheduleRelease()
-            return pass
+            return gestures.filter(event, at: now, send: send)
         }
         let touches = gesture.allTouches().compactMap { touch -> TrackpadTouch? in
             guard touch.type == .indirect, let id = touch.identity as? NSObject else { return nil }
             return .init(id: id, device: touch.device as? NSObject,
                          phase: touch.phase, position: touch.normalizedPosition)
         }
-        if dragRecognizer != nil {
-            dragRecognizer?.touches(touches, at: now, send: send)
-            scheduleRelease()
-        }
-        guard middleClickEnabled, recognizer.process(touches, at: gesture.timestamp),
+        guard gestures.touches(touches, at: now, flags: event.flags, send: send),
               NSEvent.pressedMouseButtons == 0, InputAccess.canControlInput,
               let point = CGEvent(source: nil)?.location else { return true }
         MiddleClick.post(at: point)
