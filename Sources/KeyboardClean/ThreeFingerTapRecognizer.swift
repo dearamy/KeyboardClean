@@ -1,14 +1,16 @@
 import AppKit
 
+struct TrackpadTouch {
+    let id: NSObject
+    let device: NSObject?
+    let phase: NSTouch.Phase
+    let position: CGPoint
+}
+
 /// Gesture events can report only the contacts that changed. Keep identities
 /// until their explicit end, including when the three fingers lift separately.
 struct ThreeFingerTapRecognizer {
-    struct Touch {
-        let id: NSObject
-        let device: NSObject?
-        let phase: NSTouch.Phase
-        let position: CGPoint
-    }
+    typealias Touch = TrackpadTouch
 
     private static let landingWindow = 0.09
     private static let maximumDuration = 0.25

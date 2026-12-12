@@ -3,6 +3,26 @@ import ApplicationServices
 import Carbon.HIToolbox
 
 enum InputAccess {
+    enum TapDragIssue: Equatable {
+        case systemDragging, tapToClickOff, access
+    }
+
+    static var tapDragIssue: TapDragIssue? {
+        let trackpad = UserDefaults(suiteName: "com.apple.AppleMultitouchTrackpad")
+        if trackpad?.bool(forKey: "Dragging") == true || trackpad?.bool(forKey: "DragLock") == true {
+            return .systemDragging
+        }
+        if trackpad?.object(forKey: "Clicking") as? Bool == false { return .tapToClickOff }
+        return nil
+    }
+
+    static func openTrackpadSettings(dragging: Bool) {
+        let pane = dragging ? "com.apple.Accessibility-Settings.extension?Mouse" : "com.apple.Trackpad-Settings.extension"
+        if let url = URL(string: "x-apple.systempreferences:\(pane)") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
     static var canControlInput: Bool {
         AXIsProcessTrusted() || CGPreflightPostEventAccess()
     }

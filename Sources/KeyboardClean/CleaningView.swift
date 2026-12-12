@@ -61,7 +61,11 @@ struct CleaningView: View {
                 switch controller.display {
                 case .ready:
                     if isShowingSettings {
-                        settingsContent
+                        if controller.showingTrackpadSettings {
+                            TrackpadSettingsView(controller: controller)
+                        } else {
+                            settingsContent
+                        }
                     } else if controller.notice?.showsPermissionControls == true {
                         permissionContent
                     } else {
@@ -123,6 +127,16 @@ struct CleaningView: View {
 
             Spacer(minLength: 8)
 
+            if isShowingSettings {
+                Picker("Settings section", selection: $controller.showingTrackpadSettings) {
+                    Text("General").tag(false)
+                    Text("Trackpad").tag(true)
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .frame(width: 204)
+                .disabled(controller.isRecordingShortcut)
+            }
             headerTrailingControls
         }
         .frame(height: 32)
@@ -425,11 +439,6 @@ struct CleaningView: View {
             get: { controller.isLaunchAtLoginEnabled },
             set: { controller.setLaunchAtLogin($0) }
         )
-        let middleClickBinding = Binding<Bool>(
-            get: { controller.threeFingerMiddleClick },
-            set: { controller.setMiddleClick($0) }
-        )
-
         let scNote: String = {
             if let fb = controller.shortcutFeedback { return fb }
             if controller.isRecordingShortcut {
@@ -583,36 +592,8 @@ struct CleaningView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .modifier(TranslucentCardModifier(cornerRadius: 16, hovered: false))
 
-            // Card 3: Standby preferences
+            // Card 3: Launch at Login
             VStack(alignment: .leading, spacing: 9) {
-                HStack(alignment: .center, spacing: 12) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Three-Finger Middle Click")
-                            .font(.system(size: 13.5, weight: .semibold, design: .rounded))
-                        if controller.middleClickUnavailable {
-                            Button("Unavailable. Check input permissions and reopen the app.") {
-                                if InputAccess.canControlInput {
-                                    InputAccess.openInputMonitoringSettings()
-                                } else {
-                                    InputAccess.openAccessibilitySettings()
-                                }
-                            }
-                            .buttonStyle(.link)
-                            .font(.system(size: 11.5))
-                        } else {
-                            Text("Tap the trackpad with three fingers. Pauses while cleaning.")
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    Spacer(minLength: 8)
-                    Toggle("Three-Finger Middle Click", isOn: middleClickBinding)
-                        .labelsHidden()
-                        .toggleStyle(.switch)
-                        .controlSize(.small)
-                        .disabled(controller.isRecordingShortcut)
-                }
-                Divider()
                 HStack(alignment: .center, spacing: 12) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Launch at Login")
@@ -1068,6 +1049,120 @@ private struct HoldProgressBar: View {
                         .frame(width: max(geo.size.height, geo.size.width * clamped))
                         .animation(reduceMotion ? nil : .linear(duration: 0.06), value: clamped)
                 }
+            }
+        }
+    }
+}
+
+private struct TrackpadSettingsView: View {
+    @ObservedObject var controller: SessionController
+    @State private var editingWindow: Double?
+    @State private var progress = 0.0
+    @GestureState private var dragging = false
+    @State private var didDrop = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 12) {
+                Toggle("Three-Finger Middle Click", isOn: Binding(
+                    get: { controller.threeFingerMiddleClick }, set: controller.setMiddleClick
+                ))
+                if controller.middleClickUnavailable { permissionLink }
+                Divider()
+                Toggle("Double-Tap Drag", isOn: Binding(
+                    get: { controller.tapDragEnabled }, set: controller.setTapDrag
+                ))
+                Text("Tap once, then touch again and slide with one finger. Lift to drop immediately.")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let issue = controller.tapDragIssue {
+                    switch issue {
+                    case .systemDragging:
+                        Button("Paused. Turn off “Use trackpad for dragging” in Trackpad Options.") {
+                            InputAccess.openTrackpadSettings(dragging: true)
+                        }
+                    case .tapToClickOff:
+                        Button("Paused. Turn on “Tap to click” in Trackpad settings.") {
+                            InputAccess.openTrackpadSettings(dragging: false)
+                        }
+                    case .access:
+                        if !controller.middleClickUnavailable { permissionLink }
+                    }
+                }
+                let value = editingWindow ?? Double(controller.tapDragWindow.milliseconds)
+                HStack(spacing: 12) {
+                    Text("Second tap window")
+                    Slider(value: Binding(get: { value }, set: { editingWindow = $0 }),
+                           in: 100...300, step: 10, onEditingChanged: { editing in
+                        if !editing, let editingWindow {
+                            controller.setTapDragWindow(Int(editingWindow))
+                            self.editingWindow = nil
+                        }
+                    })
+                    .accessibilityLabel("Second tap window in milliseconds")
+                    Text("\(Int(value)) ms")
+                        .monospacedDigit()
+                        .frame(width: 54, alignment: .trailing)
+                }
+                .font(.system(size: 12))
+                .disabled(!controller.tapDragEnabled)
+                Text("Shorter intervals make single taps feel faster. Default is 150 ms.")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.link)
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            .font(.system(size: 13.5, weight: .semibold, design: .rounded))
+            .padding(16)
+            .modifier(TranslucentCardModifier(cornerRadius: 16, hovered: false))
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("Try dragging here")
+                    Spacer()
+                    Text(dragging ? "Dragging…" : didDrop ? "Released" : "Slide the handle")
+                        .foregroundStyle(dragging || didDrop ? Color.accentColor : Color.secondary)
+                }
+                .font(.system(size: 13, weight: .medium))
+                GeometryReader { geometry in
+                    let travel = max(1, geometry.size.width - 48)
+                    Capsule().fill(Color.primary.opacity(0.06))
+                        .overlay(alignment: .leading) {
+                            Image(systemName: "arrow.left.and.right")
+                                .foregroundStyle(.white)
+                                .frame(width: 44, height: 28)
+                                .background(Color.accentColor, in: Capsule())
+                                .offset(x: 2 + progress * travel)
+                        }
+                        .contentShape(Capsule())
+                        .gesture(DragGesture(minimumDistance: 2)
+                            .updating($dragging) { _, state, _ in state = true }
+                            .onChanged { value in
+                                progress = min(1, max(0, (value.location.x - 24) / travel))
+                                didDrop = false
+                            }
+                            .onEnded { _ in didDrop = true })
+                        .accessibilityElement()
+                        .accessibilityLabel("Test drag")
+                }
+                .frame(height: 32)
+            }
+            .padding(16)
+            .modifier(TranslucentCardModifier(cornerRadius: 16, hovered: false))
+            Text("Both gestures pause during cleaning and shortcut recording.")
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 6)
+        }
+    }
+
+    private var permissionLink: some View {
+        Button("Unavailable. Check input permissions and reopen the app.") {
+            if InputAccess.canControlInput {
+                InputAccess.openInputMonitoringSettings()
+            } else {
+                InputAccess.openAccessibilitySettings()
             }
         }
     }

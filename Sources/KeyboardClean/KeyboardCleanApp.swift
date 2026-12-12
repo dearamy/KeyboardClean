@@ -27,6 +27,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
 
     private lazy var toggleItem = menuItem("Start Cleaning", action: #selector(startFromMenu))
     private lazy var middleClickItem = menuItem("Three-Finger Middle Click", action: #selector(toggleMiddleClick))
+    private lazy var tapDragItem = menuItem("Double-Tap Drag", action: #selector(toggleTapDrag))
     private lazy var settingsItem = menuItem("Settings…", action: #selector(openSettingsFromMenu))
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -62,6 +63,10 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         controller.endOnDeactivation()
     }
 
+    func applicationDidBecomeActive(_ notification: Notification) {
+        if controller.isShowingSettings { controller.refreshTrackpad() }
+    }
+
     private func installStatusMenu() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         statusItem = item
@@ -71,6 +76,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         statusMenu.addItem(toggleItem)
         statusMenu.addItem(.separator())
         statusMenu.addItem(middleClickItem)
+        statusMenu.addItem(tapDragItem)
         statusMenu.addItem(settingsItem)
         statusMenu.addItem(.separator())
         statusMenu.addItem(menuItem("Quit KeyboardClean", action: #selector(quit)))
@@ -129,6 +135,9 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         toggleItem.isEnabled = controller.canStart || controller.canEnd
         middleClickItem.state = controller.threeFingerMiddleClick ? .on : .off
         middleClickItem.isEnabled = controller.canStart && !controller.isRecordingShortcut
+        tapDragItem.state = controller.tapDragEnabled ? .on : .off
+        tapDragItem.isEnabled = middleClickItem.isEnabled
+        tapDragItem.title = controller.tapDragIssue == nil ? "Double-Tap Drag" : "Double-Tap Drag (Paused)"
         settingsItem.isEnabled = controller.canStart
     }
 
@@ -283,7 +292,17 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
 
     @objc private func toggleMiddleClick() {
         controller.setMiddleClick(!controller.threeFingerMiddleClick)
-        if controller.middleClickUnavailable { controller.openSettings() }
+        if controller.middleClickUnavailable { showTrackpadSettings() }
+    }
+
+    @objc private func toggleTapDrag() {
+        controller.setTapDrag(!controller.tapDragEnabled)
+        if controller.tapDragIssue != nil { showTrackpadSettings() }
+    }
+
+    private func showTrackpadSettings() {
+        controller.showingTrackpadSettings = true
+        controller.openSettings()
     }
 
     @objc private func openPanel() {

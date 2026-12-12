@@ -63,6 +63,7 @@ final class SessionController: ObservableObject {
     struct Environment {
         var uptime: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
         var canControlInput: () -> Bool = { InputAccess.canControlInput }
+        var tapDragIssue: () -> InputAccess.TapDragIssue? = { InputAccess.tapDragIssue }
         var secureInputIsOn: () -> Bool = { InputAccess.secureInputIsOn }
         var shortcutIsReleased: (CleaningShortcut) -> Bool = { $0.isReleased }
         var canStartLock: (CleaningShortcut) -> Bool = { $0.canStartLock }
@@ -96,8 +97,12 @@ final class SessionController: ObservableObject {
     @Published private(set) var shortcut: CleaningShortcut
     @Published private(set) var threeFingerMiddleClick: Bool
     @Published private(set) var middleClickUnavailable = false
+    @Published private(set) var tapDragEnabled: Bool
+    @Published private(set) var tapDragWindow: TapDragWindow
+    @Published private(set) var tapDragIssue: InputAccess.TapDragIssue?
 
     @Published var isShowingSettings = false
+    @Published var showingTrackpadSettings = false
     @Published private(set) var isRecordingShortcut = false
     @Published private(set) var usesEventTapForRecording = false
     @Published var recordingModifiers: CGEventFlags = []
@@ -116,7 +121,7 @@ final class SessionController: ObservableObject {
     private static let didRequestControlAccess = "didRequestControlAccessOnLaunch"
     private let settingsStore: SettingsStore
     private let blocker: InputBlocking
-    private let trackpad: MiddleClickMonitoring
+    private let trackpad: TrackpadMonitoring
     private var suspensions: Set<Suspension> = []
     private let touchBarLock: TouchBarLock
     private let hotKey: HotKeyRegistering
@@ -167,7 +172,7 @@ final class SessionController: ObservableObject {
         settingsStore: SettingsStore = SettingsStore(),
         touchBarLock: TouchBarLock? = nil,
         blocker: InputBlocking = InputBlocker(),
-        trackpad: MiddleClickMonitoring = TrackpadMonitor(),
+        trackpad: TrackpadMonitoring = TrackpadMonitor(),
         hotKey: HotKeyRegistering = HotKeyManager(),
         environment: Environment? = nil
     ) {
@@ -181,6 +186,8 @@ final class SessionController: ObservableObject {
         targets = loaded.targets
         shortcut = loaded.shortcut
         threeFingerMiddleClick = loaded.threeFingerMiddleClick
+        tapDragEnabled = loaded.tapDragEnabled
+        tapDragWindow = loaded.tapDragWindow
 
         hotKey.onPress = { [weak self] in self?.startCleaningFromShortcut() }
         hotKey.onRecordedExistingPress = { [weak self] in
@@ -203,7 +210,7 @@ final class SessionController: ObservableObject {
 
     func beginStandby() {
         refreshLoginStatus()
-        refreshMiddleClick()
+        refreshTrackpad()
         rearmShortcut()
         if !environment.canControlInput() {
             notice = .accessRequired
@@ -218,7 +225,7 @@ final class SessionController: ObservableObject {
 
     func openSettings() {
         guard canStart else { return }
-        refreshMiddleClick()
+        refreshTrackpad()
         lockGuardNotice = false
         shortcutFeedback = nil
         shortcutFeedbackIsError = false
@@ -249,22 +256,49 @@ final class SessionController: ObservableObject {
         guard canStart else { return }
         threeFingerMiddleClick = enabled
         settingsStore.saveMiddleClick(enabled)
-        refreshMiddleClick()
+        refreshTrackpad()
     }
 
-    private func refreshMiddleClick() {
-        guard threeFingerMiddleClick, canStart, suspensions.isEmpty,
+    func setTapDrag(_ enabled: Bool) {
+        guard canStart else { return }
+        tapDragEnabled = enabled
+        settingsStore.saveTapDrag(enabled: enabled, window: tapDragWindow)
+        refreshTrackpad()
+    }
+
+    func setTapDragWindow(_ milliseconds: Int) {
+        guard canStart else { return }
+        let next = TapDragWindow(milliseconds: milliseconds)
+        guard tapDragWindow != next else { return }
+        tapDragWindow = next
+        settingsStore.saveTapDrag(enabled: tapDragEnabled, window: next)
+        refreshTrackpad()
+    }
+
+    func refreshTrackpad() {
+        guard (threeFingerMiddleClick || tapDragEnabled), canStart, suspensions.isEmpty,
               !isRecordingShortcut, !recordingPendingStop, !usesEventTapForRecording else {
             trackpad.stop()
             middleClickUnavailable = false
+            tapDragIssue = nil
             return
         }
-        guard environment.canControlInput(), trackpad.start() else {
+        let hasAccess = environment.canControlInput()
+        tapDragIssue = tapDragEnabled ? environment.tapDragIssue() : nil
+        if tapDragEnabled, tapDragIssue == nil {
+            if hasAccess && trackpad.start(middleClick: threeFingerMiddleClick, drag: tapDragWindow) {
+                middleClickUnavailable = false
+                return
+            }
+            tapDragIssue = .access
+        }
+        // If filtering is unavailable keep the independent, passive middle click.
+        if threeFingerMiddleClick && hasAccess && trackpad.start(middleClick: true, drag: nil) {
+            middleClickUnavailable = false
+        } else {
             trackpad.stop()
-            middleClickUnavailable = true
-            return
+            middleClickUnavailable = threeFingerMiddleClick
         }
-        middleClickUnavailable = false
     }
 
     private func updateTargets(_ next: LockTargets) {
@@ -358,7 +392,7 @@ final class SessionController: ObservableObject {
         hotKey.isRecording = false
         if rearm, case .idle = phase {
             rearmShortcut(force: true)
-            refreshMiddleClick()
+            refreshTrackpad()
         }
     }
 
@@ -511,7 +545,7 @@ final class SessionController: ObservableObject {
 
     func resumeAfterSessionChange(_ reason: Suspension) {
         suspensions.remove(reason)
-        refreshMiddleClick()
+        refreshTrackpad()
     }
 
     func endOnDeactivation() {
@@ -524,7 +558,7 @@ final class SessionController: ObservableObject {
 
     func checkPermissionAgain() {
         guard canStart else { return }
-        refreshMiddleClick()
+        refreshTrackpad()
         if !environment.canControlInput() {
             notice = .accessRequired
             permissionCheck = PermissionCheck(summary: "macOS still hasn’t authorized this copy.")
@@ -865,7 +899,7 @@ final class SessionController: ObservableObject {
         phase = .idle
         setDisplay(.ready)
         rearmShortcut(force: true)
-        refreshMiddleClick()
+        refreshTrackpad()
     }
 
     private func rearmShortcut(force: Bool = false) {

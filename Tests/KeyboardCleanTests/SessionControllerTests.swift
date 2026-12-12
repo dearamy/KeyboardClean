@@ -6,6 +6,83 @@ import XCTest
 
 @MainActor
 final class SessionControllerTests: XCTestCase {
+    func testDragIsIndependentAndWindowPersistsWithinBounds() {
+        let harness = SessionHarness(targets: .pointerOnly)
+        defer { harness.cleanup() }
+        let controller = harness.controller
+        controller.beginStandby()
+        XCTAssertFalse(controller.tapDragEnabled)
+        XCTAssertEqual(controller.tapDragWindow.milliseconds, 150)
+        controller.setTapDrag(true)
+        XCTAssertEqual(harness.trackpad.drag, .standard)
+        XCTAssertFalse(harness.trackpad.middleClick)
+        controller.setTapDragWindow(80)
+        XCTAssertEqual(harness.store.load().tapDragWindow.milliseconds, 100)
+        controller.setTapDragWindow(400)
+        XCTAssertEqual(harness.trackpad.drag?.milliseconds, 300)
+        controller.setMiddleClick(true)
+        XCTAssertTrue(harness.trackpad.middleClick)
+        XCTAssertTrue(harness.store.load().tapDragEnabled)
+        controller.setTapDrag(false)
+        XCTAssertNil(harness.trackpad.drag)
+        XCTAssertTrue(harness.trackpad.middleClick)
+        XCTAssertFalse(harness.store.load().tapDragEnabled)
+        XCTAssertEqual(harness.store.load().targets, .pointerOnly)
+    }
+
+    func testDragConflictOrUnavailableFilterLeavesPassiveMiddleClickWorking() {
+        let harness = SessionHarness(targets: .both)
+        defer { harness.cleanup() }
+        harness.store.saveTapDrag(enabled: true, window: .standard)
+        harness.store.saveMiddleClick(true)
+        let controller = harness.controller
+        for issue in [InputAccess.TapDragIssue.systemDragging, .tapToClickOff, .access] {
+            harness.tapDragIssue = issue == .access ? nil : issue
+            harness.trackpad.filteringAvailable = issue != .access
+            controller.refreshTrackpad()
+            XCTAssertEqual(controller.tapDragIssue, issue)
+            XCTAssertFalse(controller.middleClickUnavailable)
+            XCTAssertTrue(harness.trackpad.middleClick)
+            XCTAssertNil(harness.trackpad.drag)
+        }
+        harness.trackpad.filteringAvailable = true
+        controller.refreshTrackpad()
+        XCTAssertNil(controller.tapDragIssue)
+        XCTAssertEqual(harness.trackpad.drag, .standard)
+        XCTAssertTrue(harness.trackpad.middleClick)
+    }
+
+    func testDragSuspendsBeforeEachLockAndResumesAfterReleaseOrInterruption() {
+        for targets in [LockTargets.keyboardOnly, .pointerOnly, .both] {
+            let harness = SessionHarness(targets: targets)
+            defer { harness.cleanup() }
+            let controller = harness.controller
+            controller.setTapDrag(true)
+            controller.openSettings()
+            controller.beginShortcutRecording()
+            XCTAssertFalse(harness.trackpad.running)
+            controller.cancelShortcutRecording()
+            XCTAssertEqual(harness.trackpad.drag, .standard)
+            harness.keysReleased = false
+            controller.startCleaning()
+            XCTAssertFalse(harness.trackpad.running)
+            harness.keysReleased = true
+            controller.tick()
+            assertLocked(controller, targets: targets)
+            XCTAssertFalse(harness.trackpad.running)
+            harness.time += targets.duration
+            controller.tick()
+            XCTAssertEqual(harness.trackpad.drag, .standard)
+            controller.startCleaning()
+            controller.endForSessionChange(.sleep)
+            XCTAssertFalse(harness.trackpad.running)
+            controller.resumeAfterSessionChange(.sleep)
+            XCTAssertEqual(harness.trackpad.drag, .standard)
+            controller.stop()
+            XCTAssertFalse(harness.trackpad.running)
+        }
+    }
+
     func testMiddleClickIsOptInAndPersistsWithoutChangingCleaningTargets() {
         let harness = SessionHarness(targets: .pointerOnly)
         defer { harness.cleanup() }
@@ -541,6 +618,7 @@ private final class SessionHarness {
     let store: SettingsStore
     var time: TimeInterval = 100
     var hasAccess = true
+    var tapDragIssue: InputAccess.TapDragIssue?
     var secureInput = false
     var keysReleased = true
     var pressedPrimaryButtons: Set<CGMouseButton> = []
@@ -559,6 +637,7 @@ private final class SessionHarness {
         let environment = SessionController.Environment(
             uptime: { [unowned self] in self.time },
             canControlInput: { [unowned self] in self.hasAccess },
+            tapDragIssue: { [unowned self] in self.tapDragIssue },
             secureInputIsOn: { [unowned self] in self.secureInput },
             shortcutIsReleased: { _ in true },
             canStartLock: { [unowned self] _ in self.keysReleased },
@@ -612,16 +691,25 @@ private final class SessionHarness {
     }
 }
 
-private final class TestTrackpadMonitor: MiddleClickMonitoring {
+private final class TestTrackpadMonitor: TrackpadMonitoring {
     var available = true
+    var filteringAvailable = true
     private(set) var running = false
+    private(set) var drag: TapDragWindow?
+    private(set) var middleClick = false
 
-    func start() -> Bool {
-        running = available
+    func start(middleClick: Bool, drag: TapDragWindow?) -> Bool {
+        self.middleClick = middleClick
+        self.drag = drag
+        running = available && (drag == nil || filteringAvailable)
         return running
     }
 
-    func stop() { running = false }
+    func stop() {
+        running = false
+        drag = nil
+        middleClick = false
+    }
 }
 
 private final class TestInputBlocker: InputBlocking {

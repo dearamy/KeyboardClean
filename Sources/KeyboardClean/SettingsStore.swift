@@ -4,6 +4,20 @@ struct AppSettings: Equatable {
     var targets: LockTargets = .both
     var shortcut: CleaningShortcut = .defaultLock
     var threeFingerMiddleClick = false
+    var tapDragEnabled = false
+    var tapDragWindow = TapDragWindow.standard
+}
+
+struct TapDragWindow: Equatable {
+    static let range = 100...300
+    static let standard = TapDragWindow(milliseconds: 150)
+    let milliseconds: Int
+
+    init(milliseconds: Int) {
+        self.milliseconds = min(Self.range.upperBound, max(Self.range.lowerBound, milliseconds))
+    }
+
+    var seconds: TimeInterval { Double(milliseconds) / 1000 }
 }
 
 final class SettingsStore {
@@ -11,6 +25,8 @@ final class SettingsStore {
     private static let targetsMaskKey = "lockTargetsMask"
     private static let shortcutPackedKey = "lockShortcutPacked"
     private static let middleClickKey = "threeFingerMiddleClick"
+    private static let tapDragKey = "tapDragEnabled"
+    private static let tapDragWindowKey = "tapDragWindowMS"
     private static let legacyPointerKey = "lockTrackpadAndMouse"
     private static let currentVersion = 2
 
@@ -37,11 +53,20 @@ final class SettingsStore {
         }
 
         settings.threeFingerMiddleClick = defaults.bool(forKey: Self.middleClickKey)
+        settings.tapDragEnabled = defaults.bool(forKey: Self.tapDragKey)
+        if let ms = defaults.object(forKey: Self.tapDragWindowKey) as? Int {
+            settings.tapDragWindow = TapDragWindow(milliseconds: ms)
+        }
         return settings
     }
 
     func saveMiddleClick(_ enabled: Bool) {
         defaults.set(enabled, forKey: Self.middleClickKey)
+    }
+
+    func saveTapDrag(enabled: Bool, window: TapDragWindow) {
+        defaults.set(enabled, forKey: Self.tapDragKey)
+        defaults.set(window.milliseconds, forKey: Self.tapDragWindowKey)
     }
 
     @discardableResult
