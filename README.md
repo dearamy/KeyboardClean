@@ -107,6 +107,7 @@ Screen Care handles ordinary typing directed at its own foreground window. Use D
 - **Smooth Continuous Countdown** — 60/120Hz glowing progress ring with monospaced rolling digits that never jump or flicker, paired with a 2-second hold-to-unlock progress bar.
 - **Selective Input Locking** — Toggle **Keyboard** (including the **Touch Bar** on supported Macs) and **Trackpad & Mouse** independently. Auto-unlocks after **60 seconds** when the pointer is locked, or **10 minutes** when only the keyboard is locked.
 - **Custom Global Shortcut** — Record your preferred lock/unlock shortcut (defaults: `⌃⌥⌘K` on macOS, `Ctrl+Alt+Shift+K` on Windows) and optionally enable **Launch at Login**.
+- **Optional trackpad gestures** — KeyboardClean Direct for macOS v0.4.0 adds three-finger middle click and one-finger double-tap dragging with immediate release. Both gestures are off by default and pause during cleaning.
 - **Offline & Automatic Recovery** — Zero network requests and zero telemetry. Restores input on timeout, sleep, screen lock, and user switching; combined keyboard + pointer locks also end if the app loses foreground access.
 
 ---
