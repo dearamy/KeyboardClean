@@ -134,21 +134,6 @@ constexpr float kOrbBeadHaloLightAlpha = 0.40f;
 constexpr float kOrbInnerGlowDarkAlpha = 0.11f;
 constexpr float kOrbInnerGlowLightAlpha = 0.07f;
 constexpr float kOrbUrgencyBlendEnd = 0.45f;
-constexpr float kOrbSubtitleNominalFontDip = 15.0f;
-constexpr float kOrbSubtitleCompactFontDip = 12.5f;
-constexpr float kOrbSubtitleGdiNominalFontDip = 14.5f;
-constexpr float kOrbSubtitleGdiCompactFontDip = 12.0f;
-constexpr float kOrbPreparingNominalFontDip = 32.0f;
-constexpr float kOrbPreparingCompactFontDip = 22.0f;
-constexpr float kOrbPreparingMicroFontDip = 10.5f;
-constexpr float kNoticeTitleNominalFontDip = 12.0f;
-constexpr float kNoticeTitleMicroFontDip = 10.5f;
-constexpr float kNoticeHintNominalFontDip = 11.5f;
-constexpr float kNoticeHintMicroFontDip = 10.0f;
-constexpr float kHoldLabelNominalFontDip = 12.0f;
-constexpr float kHoldLabelMicroFontDip = 10.5f;
-constexpr float kLockedFooterNominalFontDip = 11.5f;
-constexpr float kLockedFooterMicroFontDip = 9.5f;
 constexpr float kCountdownCacheToleranceDip = 0.25f;
 constexpr float kPreparingCircleShrinkFactor = 0.90f;
 
@@ -1024,11 +1009,11 @@ bool GlassRenderer::createFactories() {
                     DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)) return false;
     if (!makeFormat(fmtBodyWrap_, 12.5f, DWRITE_FONT_WEIGHT_MEDIUM,
                     DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true)) return false;
-    if (!makeFormat(fmtCaption_, 11.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+    if (!makeFormat(fmtCaption_, kCaptionFontDip, DWRITE_FONT_WEIGHT_SEMI_BOLD,
                     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)) return false;
     if (!makeFormat(fmtKeycap_, 10.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD,
                     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)) return false;
-    if (!makeFormat(fmtCta_, 15.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+    if (!makeFormat(fmtCta_, kPrimaryActionFontDip, DWRITE_FONT_WEIGHT_SEMI_BOLD,
                     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)) return false;
 
     cachedCountdownChord_ = 0.0f;
@@ -4362,19 +4347,20 @@ void GlassRenderer::drawTranslucentButton(const DipRect& baseRect, float radius,
         }
     }
 
-    if (fmtCta_ && !label.empty()) {
+    auto* labelFormat = usesCaptionForPrimaryAction(baseRect) ? fmtCaption_.get() : fmtCta_.get();
+    if (labelFormat && !label.empty()) {
         if (enabled && !p.highContrast) {
             ComPtr<ID2D1SolidColorBrush> shTxt;
             if (SUCCEEDED(d2dContext_->CreateSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.22f), shTxt.put()))) {
                 DipRect sr{r.left, r.top + 0.75f, r.right, r.bottom + 0.75f};
                 d2dContext_->DrawTextW(label.c_str(), static_cast<UINT32>(label.size()),
-                                       fmtCta_.get(), toD2D(sr), shTxt.get());
+                                       labelFormat, toD2D(sr), shTxt.get());
             }
         }
         ComPtr<ID2D1SolidColorBrush> txtB;
         if (SUCCEEDED(d2dContext_->CreateSolidColorBrush(toD2D(enabled ? p.textOnAccent : p.textMuted), txtB.put()))) {
             d2dContext_->DrawTextW(label.c_str(), static_cast<UINT32>(label.size()),
-                                   fmtCta_.get(), toD2D(r), txtB.get());
+                                   labelFormat, toD2D(r), txtB.get());
         }
     }
 }
@@ -4622,18 +4608,20 @@ void GlassRenderer::drawLiquidSphereForeground(const GlassViewModel& vm, const G
             }
         }
     } else if (textPrimaryB && !layout.countdownTextRect.empty()) {
-        constexpr std::wstring_view kPrepText = L"Release Keys";
+        constexpr std::wstring_view kPrepText = kOrbPreparingText;
         const wchar_t* family = preferredDisplayFontFamily(dwriteFactory_.get());
         const float boxW = layout.countdownTextRect.width();
         const float boxH = layout.countdownTextRect.height();
+        const float startPrepDip = layout.micro ? kOrbPreparingMicroFontDip
+            : (layout.compact ? kOrbPreparingCompactFontDip : kOrbPreparingNominalFontDip);
 
         bool drewSingleLine = false;
-        if (!layout.micro) {
+        {
             ComPtr<IDWriteTextFormat> prepFmt;
             CountdownFitMetrics prepFit{};
             if (fitCountdownFormatDWrite(dwriteFactory_.get(), nullptr, family,
                                          boxW, boxH,
-                                         layout.compact ? kOrbPreparingCompactFontDip : kOrbPreparingNominalFontDip,
+                                         startPrepDip,
                                          layout.dialCenterX, layout.dialCenterY,
                                          layout.countdownTextRect, layout.dialInnerClearRadius,
                                          prepFmt.put(), prepFit, kPrepText)
@@ -4652,8 +4640,7 @@ void GlassRenderer::drawLiquidSphereForeground(const GlassViewModel& vm, const G
         }
 
         if (!drewSingleLine) {
-            float prepSize = layout.micro ? kOrbPreparingMicroFontDip
-                           : (layout.compact ? kOrbPreparingCompactFontDip : kOrbPreparingNominalFontDip);
+            float prepSize = startPrepDip;
             ComPtr<IDWriteTextLayout> prepLayout;
             for (int attempt = 0; attempt < kMaxTextFitAttempts; ++attempt) {
                 ComPtr<IDWriteTextFormat> candFmt;
@@ -5066,8 +5053,8 @@ bool GlassRenderer::renderGpuFrame(const GlassViewModel& vm, const GlassLayout& 
     }
 
     const wchar_t* titleStr = isSettings ? L"Settings"
-                            : isLocked ? (layout.micro ? L"Locked" : L"Cleaning in Progress")
-                            : isPreparing ? L"Starting"
+                            : isLocked ? (layout.micro ? kMicroLockedTitle : L"Cleaning in Progress")
+                            : isPreparing ? kPreparingTitle
                             : L"KeyboardClean";
     drawOpticalText(titleStr, layout.micro ? fmtCaption_.get() : fmtTitle_.get(),
                     layout.titleRect, textPrimaryB.get(), p);
@@ -5253,7 +5240,7 @@ bool GlassRenderer::renderGpuFrame(const GlassViewModel& vm, const GlassLayout& 
                 }
             }
         } else {
-            drawFittedSingleLineText(vm.statusText, layout.holdSectionRect,
+            drawFittedSingleLineText(vm.statusText, layout.holdLabelRect,
                                      layout.micro ? kNoticeHintMicroFontDip : kHoldLabelNominalFontDip,
                                      DWRITE_FONT_WEIGHT_SEMI_BOLD, textPrimaryB.get(), p);
         }
@@ -5541,9 +5528,9 @@ bool GlassRenderer::paintFallbackGdi(HDC dc, const GlassViewModel& vm, const Gla
     drawBox(full, p.slabWashMid.toColorRef(), p.litEdge.toColorRef(), 2);
     SetBkMode(mem, TRANSPARENT);
 
-    HFONT fTitle = makeFont(layout.micro ? 11 : 19, FW_SEMIBOLD);
+    HFONT fTitle = makeFont(layout.micro ? kGdiMicroTitleFontDip : 19, FW_SEMIBOLD);
     HFONT fBody = makeFont(layout.micro ? 9 : 12, FW_NORMAL);
-    HFONT fCta = makeFont(layout.micro ? 10 : 15, FW_SEMIBOLD);
+    HFONT fCta = makeFont(layout.micro ? kGdiMicroActionFontDip : kPrimaryActionFontDip, FW_SEMIBOLD);
     const auto drawFittedGdiSingleLine = [&](const RECT& r, std::wstring_view text, int weight,
                                              float startDip, COLORREF color, UINT flags) {
         const int rw = static_cast<int>(r.right - r.left);
@@ -5551,7 +5538,8 @@ bool GlassRenderer::paintFallbackGdi(HDC dc, const GlassViewModel& vm, const Gla
         if (text.empty() || rw <= 0 || rh <= 0) return;
         int fittedPx = 0;
         SIZE meas{};
-        HFONT font = fitSingleLineFontGdi(mem, dpi_, L"Segoe UI", weight, text, rw, rh, startDip, fittedPx, meas);
+        const int fitW = std::max(1, rw - 2 * kGdiTextInkPadPx);
+        HFONT font = fitSingleLineFontGdi(mem, dpi_, L"Segoe UI", weight, text, fitW, rh, startDip, fittedPx, meas);
         HGDIOBJ prevFont = font ? SelectObject(mem, font) : nullptr;
         SetTextColor(mem, color);
         RECT drawR = r;
@@ -5589,8 +5577,9 @@ bool GlassRenderer::paintFallbackGdi(HDC dc, const GlassViewModel& vm, const Gla
     SetTextColor(mem, p.textPrimary.toColorRef());
     RECT tr = px(layout.titleRect);
     const wchar_t* titleStr = isSettings ? L"Settings"
-                            : vm.phase == Phase::locked ? L"Cleaning in Progress"
-                            : vm.phase == Phase::preparing ? L"Starting Cleaning" : L"KeyboardClean";
+                            : vm.phase == Phase::locked ? (layout.micro ? kMicroLockedTitle : L"Cleaning in Progress")
+                            : vm.phase == Phase::preparing ? (layout.micro ? kPreparingTitle : L"Starting Cleaning")
+                            : L"KeyboardClean";
     DrawTextW(mem, titleStr, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
     if (!layout.settingsButtonRect.empty()) {
@@ -5828,7 +5817,7 @@ bool GlassRenderer::paintFallbackGdi(HDC dc, const GlassViewModel& vm, const Gla
 
         wchar_t buf[64]{};
         if (vm.phase == Phase::locked) swprintf_s(buf, L"%d:%02d", vm.seconds / 60, vm.seconds % 60);
-        else wcscpy_s(buf, L"Release Keys");
+        else wcscpy_s(buf, kOrbPreparingText);
 
         const RECT cdRect = px(layout.countdownTextRect);
         const int cdW = std::max(1, static_cast<int>(cdRect.right - cdRect.left));
@@ -5839,8 +5828,9 @@ bool GlassRenderer::paintFallbackGdi(HDC dc, const GlassViewModel& vm, const Gla
                : (layout.compact ? kOrbPreparingCompactFontDip : kOrbPreparingNominalFontDip));
         int fittedPx = 0;
         SIZE measSz{};
+        const int cdFitW = std::max(1, cdW - 2 * kGdiTextInkPadPx);
         HFONT fittedFont = fitSingleLineFontGdi(mem, dpi_, L"Segoe UI", FW_SEMIBOLD,
-                                                buf, cdW, cdH, startDip, fittedPx, measSz);
+                                                buf, cdFitW, cdH, startDip, fittedPx, measSz);
         HGDIOBJ prevCdFont = fittedFont ? SelectObject(mem, fittedFont) : nullptr;
         SetTextColor(mem, p.textPrimary.toColorRef());
         if (vm.phase != Phase::locked && measSz.cx > cdW) {
@@ -5869,12 +5859,14 @@ bool GlassRenderer::paintFallbackGdi(HDC dc, const GlassViewModel& vm, const Gla
 
         constexpr UINT kFittedLabelFlags = DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX;
         if (vm.phase == Phase::locked) {
-            if (!layout.bluetoothNoticeTitleRect.empty()) {
+            if (!layout.bluetoothNoticeTitleRect.empty() && !vm.bluetoothNoticeTitle.empty()) {
                 drawFittedGdiSingleLine(px(layout.bluetoothNoticeTitleRect), vm.bluetoothNoticeTitle,
                                         FW_SEMIBOLD,
                                         layout.micro ? kNoticeTitleMicroFontDip : kNoticeTitleNominalFontDip,
                                         (p.highContrast ? p.textPrimary : p.warningAccent).toColorRef(),
                                         kFittedLabelFlags);
+            }
+            if (!layout.bluetoothNoticeHintRect.empty() && !vm.bluetoothNoticeHint.empty()) {
                 drawFittedGdiSingleLine(px(layout.bluetoothNoticeHintRect), vm.bluetoothNoticeHint,
                                         FW_NORMAL,
                                         layout.micro ? kNoticeHintMicroFontDip : kNoticeHintNominalFontDip,
@@ -5896,7 +5888,7 @@ bool GlassRenderer::paintFallbackGdi(HDC dc, const GlassViewModel& vm, const Gla
                 fillSolid(fill, p.holdStart.toColorRef());
             }
         } else {
-            drawFittedGdiSingleLine(px(layout.holdSectionRect), vm.statusText, FW_SEMIBOLD,
+            drawFittedGdiSingleLine(px(layout.holdLabelRect), vm.statusText, FW_SEMIBOLD,
                                     layout.micro ? kNoticeHintMicroFontDip : kHoldLabelNominalFontDip,
                                     p.textPrimary.toColorRef(), kFittedLabelFlags);
         }

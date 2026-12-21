@@ -571,6 +571,8 @@ inline constexpr float kOrbCountdownTopFactor = -0.42f;
 inline constexpr float kOrbCountdownBottomFactor = 0.18f;
 inline constexpr float kOrbSubtitleTopFactor = 0.22f;
 inline constexpr float kOrbSubtitleBottomFactor = 0.44f;
+inline constexpr float kOrbSubtitleMinWidthDip = 72.0f;
+inline constexpr float kOrbSubtitleMinHeightDip = 10.0f;
 inline constexpr float kOrbMicroCountdownHalfHeightFactor = 0.48f;
 inline constexpr float kOrbTextHorizontalPadMinDip = 3.0f;
 inline constexpr float kOrbTextHorizontalPadFactor = 0.055f;
@@ -582,7 +584,7 @@ inline constexpr float kOrbTargetFontFactor = 0.29f;
 inline constexpr float kOrbMicroTargetFontFactor = 0.34f;
 inline constexpr float kOrbMicroTargetFontMaxDip = 24.0f;
 
-// Locked-View Hold Bar & Micro Bluetooth Notice Geometry Constants
+// Session guidance and micro layout geometry
 inline constexpr float kHoldBarMaxWidthDip = 260.0f;
 inline constexpr float kHoldBarMicroHeightDip = 4.0f;
 inline constexpr float kHoldBarCompactHeightDip = 5.0f;
@@ -590,12 +592,40 @@ inline constexpr float kHoldBarNominalHeightDip = 6.0f;
 inline constexpr float kHoldBarMicroGapDip = 2.0f;
 inline constexpr float kHoldBarGapDip = 4.0f;
 inline constexpr float kMicroSphereDiamDip = 64.0f;
-inline constexpr float kMicroNoticeSphereDiamDip = 28.0f;
-inline constexpr float kMicroNoticeGapDip = 2.0f;
-inline constexpr float kMicroNoticeBottomActionHeightDip = 18.0f;
-inline constexpr float kMicroNoticeBottomFooterHeightDip = 12.0f;
-inline constexpr float kMicroNoticeHeightDip = 30.0f;
-inline constexpr float kMicroNoticeGuidanceHeightDip = 22.0f;
+inline constexpr float kMicroSessionGapDip = 2.0f;
+inline constexpr float kMicroSessionActionHeightDip = 18.0f;
+inline constexpr float kMicroNoticeLineHeightDip = 12.0f;
+inline constexpr float kMicroSessionGuidanceHeightDip = 22.0f;
+
+// Session typography shared by the renderer and its text fit checks.
+inline constexpr float kOrbSubtitleNominalFontDip = 15.0f;
+inline constexpr float kOrbSubtitleCompactFontDip = 12.5f;
+inline constexpr float kOrbSubtitleGdiNominalFontDip = 14.5f;
+inline constexpr float kOrbSubtitleGdiCompactFontDip = 12.0f;
+inline constexpr float kOrbPreparingNominalFontDip = 32.0f;
+inline constexpr float kOrbPreparingCompactFontDip = 22.0f;
+inline constexpr float kOrbPreparingMicroFontDip = 10.5f;
+inline constexpr float kNoticeTitleNominalFontDip = 12.0f;
+inline constexpr float kNoticeTitleMicroFontDip = 10.5f;
+inline constexpr float kNoticeHintNominalFontDip = 11.5f;
+inline constexpr float kNoticeHintMicroFontDip = 10.0f;
+inline constexpr float kHoldLabelNominalFontDip = 12.0f;
+inline constexpr float kHoldLabelMicroFontDip = 10.5f;
+inline constexpr float kLockedFooterNominalFontDip = 11.5f;
+inline constexpr float kLockedFooterMicroFontDip = 9.5f;
+inline constexpr float kCaptionFontDip = 11.5f;
+inline constexpr int kPrimaryActionFontDip = 15;
+inline constexpr int kGdiMicroTitleFontDip = 11;
+inline constexpr int kGdiMicroActionFontDip = 10;
+inline constexpr wchar_t kPreparingTitle[] = L"Starting";
+inline constexpr wchar_t kMicroLockedTitle[] = L"Locked";
+inline constexpr wchar_t kOrbPreparingText[] = L"Release Keys";
+// DrawText measurement excludes raster overhang on the horizontal edges.
+inline constexpr int kGdiTextInkPadPx = 1;
+
+[[nodiscard]] inline bool usesCaptionForPrimaryAction(const DipRect& rect) {
+    return rect.height() <= kMicroSessionActionHeightDip;
+}
 
 struct OrbRingMetrics {
     float strokeWidth = kOrbStrokeMinDip;
@@ -604,12 +634,12 @@ struct OrbRingMetrics {
 };
 
 [[nodiscard]] inline OrbRingMetrics computeOrbRingMetrics(float outerRadius, bool micro) {
-    const float minStroke = micro
-        ? std::clamp(outerRadius * kOrbMicroStrokeRadiusFactor, kOrbMicroStrokeMinDip, kOrbMicroStrokeMaxDip)
-        : kOrbStrokeMinDip;
+    const float minStroke = std::clamp(outerRadius * kOrbMicroStrokeRadiusFactor,
+                                      kOrbMicroStrokeMinDip, micro ? kOrbMicroStrokeMaxDip : kOrbStrokeMinDip);
     const float strokeWidth = std::clamp(outerRadius * kOrbStrokeRadiusFactor, minStroke, kOrbStrokeMaxDip);
     const float outerMargin = micro ? kOrbMicroRingOuterMarginDip : kOrbRingOuterMarginDip;
-    const float innerMargin = micro ? kOrbMicroRingInnerClearMarginDip : kOrbRingInnerClearMarginDip;
+    const float innerMargin = minStroke < kOrbStrokeMinDip
+        ? kOrbMicroRingInnerClearMarginDip : kOrbRingInnerClearMarginDip;
     const float ringRadius = std::max(kOrbMinRingRadiusDip, outerRadius - strokeWidth * 0.5f - outerMargin);
     const float innerClearRadius = std::max(kOrbMinInnerClearRadiusDip, ringRadius - strokeWidth * 0.5f - innerMargin);
     return {strokeWidth, ringRadius, innerClearRadius};
@@ -735,13 +765,15 @@ struct GlassLayout {
         const float btnSize = L.micro ? 18.0f : (L.compact ? 26.0f : 36.0f);
         const float btnTop = L.headerRect.centerY() - btnSize * 0.5f;
 
+        const DipRect closeSlot{right - btnSize, btnTop, right, btnTop + btnSize};
         const bool showClose = !(phase == Phase::locked && targets.pointer);
         if (showClose) {
-            L.closeButtonRect = {right - btnSize, btnTop, right, btnTop + btnSize};
+            L.closeButtonRect = closeSlot;
         }
 
         float titleLeft = left;
-        float titleRight = showClose ? (L.closeButtonRect.left - (L.micro ? 4.0f : 10.0f)) : right;
+        const float closeGap = L.micro ? 4.0f : 10.0f;
+        float titleRight = closeSlot.left - closeGap;
 
         if (isSettings) {
             L.backButtonRect = {left, btnTop, left + btnSize, btnTop + btnSize};
@@ -752,7 +784,7 @@ struct GlassLayout {
             L.iconBadgeRect = {left, badgeTop, left + badgeSize, badgeTop + badgeSize};
             titleLeft = L.iconBadgeRect.right + (L.micro ? 6.0f : 12.0f);
             if (isReady) {
-                const float gearRight = showClose ? (L.closeButtonRect.left - (L.micro ? 4.0f : 10.0f)) : right;
+                const float gearRight = titleRight;
                 L.settingsButtonRect = {gearRight - btnSize, btnTop, gearRight, btnTop + btnSize};
                 titleRight = L.settingsButtonRect.left - (L.micro ? 4.0f : 10.0f);
             }
@@ -820,9 +852,7 @@ struct GlassLayout {
             const float shortcutCardH = (L.micro ? 5.0f : (L.compact ? 8.0f : 12.0f)) + scHeaderH + 6.0f
                                       + scRowH + 6.0f + scFeedbackH + (L.micro ? 4.0f : (L.compact ? 6.0f : 10.0f));
 
-            const float autoCardH = L.micro
-                ? (showStartupLink ? 52.0f : 38.0f)
-                : (L.compact ? (showStartupLink ? 68.0f : 52.0f) : (showStartupLink ? 86.0f : 68.0f));
+            const float autoCardH = L.micro ? 52.0f : (L.compact ? 68.0f : 86.0f);
 
             const float totalContentH = lockCardH + shortcutCardH + autoCardH + gap * 2.0f;
             L.settingsMaxScroll = std::max(0.0f, totalContentH - L.settingsViewportRect.height());
@@ -877,77 +907,48 @@ struct GlassLayout {
             // Card 3: Launch at Login
             L.autoStartCardRect = {left, y, right, y + autoCardH};
             {
-                const float swTop = L.autoStartCardRect.top
-                    + (showStartupLink ? (L.compact ? 8.0f : 12.0f) : (L.autoStartCardRect.height() - swH) * 0.5f);
+                const float swTop = L.autoStartCardRect.top + (L.compact ? 8.0f : 12.0f);
                 L.autoStartSwitchRect = {
                     L.autoStartCardRect.right - innerPad - swW,
-                    std::clamp(swTop, L.autoStartCardRect.top + 3.0f,
-                               std::max(L.autoStartCardRect.top + 3.0f, L.autoStartCardRect.bottom - swH - 3.0f)),
+                    swTop,
                     L.autoStartCardRect.right - innerPad,
-                    std::min(L.autoStartCardRect.bottom - 3.0f, swTop + swH)
+                    swTop + swH
+                };
+                const float linkH = L.micro ? 16.0f : (L.compact ? 20.0f : 24.0f);
+                const float linkW = std::min(176.0f, std::max(72.0f, L.autoStartCardRect.width() * 0.44f));
+                const float linkBottom = L.autoStartCardRect.bottom - 6.0f;
+                const DipRect startupSettingsSlot{
+                    L.autoStartCardRect.left + innerPad, linkBottom - linkH,
+                    L.autoStartCardRect.left + innerPad + linkW, linkBottom
+                };
+                L.autoStartTextRect = {
+                    L.autoStartCardRect.left + innerPad,
+                    L.autoStartCardRect.top + 5.0f,
+                    std::max(L.autoStartCardRect.left + innerPad + 1.0f, L.autoStartSwitchRect.left - 8.0f),
+                    startupSettingsSlot.top - 2.0f
                 };
                 if (showStartupLink) {
-                    const float linkH = L.micro ? 16.0f : (L.compact ? 20.0f : 24.0f);
-                    const float linkW = std::min(176.0f, std::max(72.0f, L.autoStartCardRect.width() * 0.44f));
-                    L.startupSettingsRect = {
-                        L.autoStartCardRect.left + innerPad,
-                        std::max(L.autoStartCardRect.top + 2.0f, L.autoStartCardRect.bottom - linkH - 6.0f),
-                        L.autoStartCardRect.left + innerPad + linkW,
-                        L.autoStartCardRect.bottom - 6.0f
-                    };
-                    L.autoStartTextRect = {
-                        L.autoStartCardRect.left + innerPad,
-                        L.autoStartCardRect.top + 5.0f,
-                        std::max(L.autoStartCardRect.left + innerPad + 1.0f, L.autoStartSwitchRect.left - 8.0f),
-                        std::max(L.autoStartCardRect.top + 6.0f, L.startupSettingsRect.top - 2.0f)
-                    };
-                } else {
-                    L.autoStartTextRect = {
-                        L.autoStartCardRect.left + innerPad,
-                        L.autoStartCardRect.top + 5.0f,
-                        std::max(L.autoStartCardRect.left + innerPad + 1.0f, L.autoStartSwitchRect.left - 8.0f),
-                        L.autoStartCardRect.bottom - 5.0f
-                    };
+                    L.startupSettingsRect = startupSettingsSlot;
                 }
             }
         } else {
             // Locked / Preparing state — Hero Liquid-Crystal Countdown Orb
             const bool showActionBtn = (phase == Phase::preparing) || (phase == Phase::locked && allowsPointerUnlock(targets));
             const bool showBtNotice = (phase == Phase::locked && targets.keyboard && hasBluetoothNotice);
-            const bool microBtNotice = L.micro && showBtNotice;
-
-            const float gap = microBtNotice ? kMicroNoticeGapDip : (L.micro ? 4.0f : (L.compact ? 6.0f : 12.0f));
-            const float bottomH = microBtNotice
-                ? (showActionBtn ? kMicroNoticeBottomActionHeightDip : kMicroNoticeBottomFooterHeightDip)
-                : (showActionBtn
-                    ? (L.micro ? 20.0f : (L.compact ? 34.0f : 44.0f))
-                    : (L.micro ? 14.0f : (L.compact ? 20.0f : 24.0f)));
-            const float noticeH = showBtNotice
-                ? (L.micro ? kMicroNoticeHeightDip : (L.compact ? 36.0f : 44.0f))
-                : 0.0f;
-            const float guidanceH = microBtNotice
-                ? kMicroNoticeGuidanceHeightDip
-                : (L.micro
-                    ? (phase == Phase::locked ? 16.0f : 14.0f)
-                    : (phase == Phase::locked ? (L.compact ? 26.0f : 34.0f) : 24.0f));
-            const float holdH = guidanceH + noticeH;
-
-            const float minStageH = microBtNotice ? kMicroNoticeSphereDiamDip : 32.0f;
-            const float stageBottom = std::max(bodyTop + minStageH, bodyBottom - bottomH - holdH - gap * 2.0f);
-            const float stageH = std::max(minStageH, stageBottom - bodyTop);
-            const float stageW = contentW;
-
-            float sphereDiam = std::min(stageW, stageH);
-            if (L.micro) {
-                sphereDiam = std::min(sphereDiam, microBtNotice ? kMicroNoticeSphereDiamDip : kMicroSphereDiamDip);
-            } else if (L.height <= 350.0f) {
-                sphereDiam = std::min(sphereDiam, 196.0f);
-            } else if (L.height <= 450.0f) {
-                sphereDiam = std::min(sphereDiam, 292.0f);
-            } else {
-                sphereDiam = std::min(sphereDiam, 336.0f);
-            }
-            sphereDiam = std::max(kMicroNoticeSphereDiamDip, std::floor(sphereDiam));
+            // The stage budget is shared by acquisition and cleaning, including when the notice is absent.
+            const float gap = L.micro ? kMicroSessionGapDip : (L.compact ? 6.0f : 11.0f);
+            const float bottomH = L.micro ? kMicroSessionActionHeightDip : (L.compact ? 34.0f : 44.0f);
+            const float noticeLineH = L.micro ? kMicroNoticeLineHeightDip : (L.compact ? 18.0f : 22.0f);
+            const float noticeH = targets.keyboard ? noticeLineH * 2.0f : 0.0f;
+            const float guidanceH = L.micro ? kMicroSessionGuidanceHeightDip : (L.compact ? 26.0f : 34.0f);
+            const float footerTop = bodyBottom - bottomH;
+            const float holdBottom = footerTop - gap;
+            const float guidanceTop = holdBottom - guidanceH;
+            const float holdTop = guidanceTop - noticeH;
+            const float stageH = std::max(1.0f, holdTop - gap - bodyTop);
+            const float sphereCap = L.micro ? kMicroSphereDiamDip
+                : (L.height <= 350.0f ? 196.0f : (L.height <= 450.0f ? 292.0f : 336.0f));
+            const float sphereDiam = std::floor(std::min({contentW, stageH, sphereCap}));
 
             L.dialOuterRadius = sphereDiam * 0.5f;
             const OrbRingMetrics ring = computeOrbRingMetrics(L.dialOuterRadius, L.micro);
@@ -961,24 +962,27 @@ struct GlassLayout {
                 L.dialCenterY + L.dialOuterRadius
             };
 
-            if (L.micro) {
+            const float hPad = std::max(kOrbTextHorizontalPadMinDip,
+                                        L.dialInnerClearRadius * kOrbTextHorizontalPadFactor);
+            const float subTopOff = L.dialInnerClearRadius * kOrbSubtitleTopFactor;
+            const float subBotOff = L.dialInnerClearRadius * kOrbSubtitleBottomFactor;
+            const float subChordW = inscribedCircleChordWidth(L.dialInnerClearRadius, subTopOff, subBotOff, hPad);
+            const bool showSubtitle = !L.micro && subChordW >= kOrbSubtitleMinWidthDip
+                && subBotOff - subTopOff >= kOrbSubtitleMinHeightDip;
+            if (!showSubtitle) {
                 const float halfH = L.dialInnerClearRadius * kOrbMicroCountdownHalfHeightFactor;
-                const float hPad = std::max(kOrbMicroTextHorizontalPadMinDip,
-                                            L.dialInnerClearRadius * kOrbMicroTextHorizontalPadFactor);
-                const float chordW = inscribedCircleChordWidth(L.dialInnerClearRadius, -halfH, halfH, hPad);
+                const float centeredPad = std::max(kOrbMicroTextHorizontalPadMinDip,
+                                                   L.dialInnerClearRadius * kOrbMicroTextHorizontalPadFactor);
+                const float chordW = inscribedCircleChordWidth(L.dialInnerClearRadius, -halfH, halfH, centeredPad);
                 L.countdownTextRect = {
                     L.dialCenterX - chordW * 0.5f,
                     L.dialCenterY - halfH,
                     L.dialCenterX + chordW * 0.5f,
                     L.dialCenterY + halfH
                 };
-                L.dialSubtitleRect = {};
-                L.dialSafeChordWidth = L.countdownTextRect.width();
                 L.dialTargetFontSize = std::clamp(sphereDiam * kOrbMicroTargetFontFactor,
                                                   kOrbTargetFontMinDip, kOrbMicroTargetFontMaxDip);
             } else {
-                const float hPad = std::max(kOrbTextHorizontalPadMinDip,
-                                            L.dialInnerClearRadius * kOrbTextHorizontalPadFactor);
                 const float cdTopOff = L.dialInnerClearRadius * kOrbCountdownTopFactor;
                 const float cdBotOff = L.dialInnerClearRadius * kOrbCountdownBottomFactor;
                 const float cdChordW = inscribedCircleChordWidth(L.dialInnerClearRadius, cdTopOff, cdBotOff, hPad);
@@ -989,44 +993,33 @@ struct GlassLayout {
                     L.dialCenterY + cdBotOff
                 };
 
-                const float subTopOff = L.dialInnerClearRadius * kOrbSubtitleTopFactor;
-                const float subBotOff = L.dialInnerClearRadius * kOrbSubtitleBottomFactor;
-                const float subChordW = inscribedCircleChordWidth(L.dialInnerClearRadius, subTopOff, subBotOff, hPad);
                 L.dialSubtitleRect = {
                     L.dialCenterX - subChordW * 0.5f,
                     L.dialCenterY + subTopOff,
                     L.dialCenterX + subChordW * 0.5f,
                     L.dialCenterY + subBotOff
                 };
-                L.dialSafeChordWidth = L.countdownTextRect.width();
                 L.dialTargetFontSize = std::clamp(sphereDiam * kOrbTargetFontFactor,
                                                   kOrbTargetFontMinDip, kOrbTargetFontMaxDip);
             }
+            L.dialSafeChordWidth = L.countdownTextRect.width();
 
-            const float holdTop = stageBottom + gap;
-            L.holdSectionRect = {left, holdTop, right, std::min(bodyBottom - bottomH - gap, holdTop + holdH)};
-            L.statusStripRect = L.holdSectionRect;
-            if (phase == Phase::locked) {
-                const float barH = L.micro ? kHoldBarMicroHeightDip
-                                 : (L.compact ? kHoldBarCompactHeightDip : kHoldBarNominalHeightDip);
-                const float barGap = L.micro ? kHoldBarMicroGapDip : kHoldBarGapDip;
-                const float labelBottom = std::max(holdTop, L.holdSectionRect.bottom - barH - barGap);
-                const float labelTop = std::min(holdTop + noticeH, labelBottom);
-                if (noticeH > 0.0f) {
-                    const float mid = (holdTop + labelTop) * 0.5f;
-                    L.bluetoothNoticeTitleRect = {left, holdTop, right, mid};
-                    L.bluetoothNoticeHintRect = {left, mid, right, labelTop};
-                }
-                L.holdLabelRect = {left, labelTop, right, labelBottom};
-                const float barW = L.micro ? contentW : std::min(contentW, kHoldBarMaxWidthDip);
-                const float barLeft = left + (contentW - barW) * 0.5f;
-                L.holdBarRect = {barLeft, std::max(L.holdSectionRect.top, L.holdSectionRect.bottom - barH),
-                                 barLeft + barW, L.holdSectionRect.bottom};
-            } else {
-                L.holdLabelRect = L.holdSectionRect;
+            L.holdSectionRect = {left, holdTop, right, holdBottom};
+            if (showBtNotice) {
+                const float mid = holdTop + noticeLineH;
+                L.bluetoothNoticeTitleRect = {left, holdTop, right, mid};
+                L.bluetoothNoticeHintRect = {left, mid, right, guidanceTop};
             }
+            const float barH = L.micro ? kHoldBarMicroHeightDip
+                : (L.compact ? kHoldBarCompactHeightDip : kHoldBarNominalHeightDip);
+            const float barGap = L.micro ? kHoldBarMicroGapDip : kHoldBarGapDip;
+            const float barTop = holdBottom - barH;
+            L.holdLabelRect = {left, guidanceTop, right, barTop - barGap};
+            L.statusStripRect = L.holdLabelRect;
+            const float barW = L.micro ? contentW : std::min(contentW, kHoldBarMaxWidthDip);
+            const float barLeft = left + (contentW - barW) * 0.5f;
+            L.holdBarRect = {barLeft, barTop, barLeft + barW, holdBottom};
 
-            const float footerTop = L.holdSectionRect.bottom + gap;
             if (showActionBtn) {
                 const float btnW = L.micro ? contentW : std::min(260.0f, contentW);
                 const float bx = left + (contentW - btnW) * 0.5f;

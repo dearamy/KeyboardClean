@@ -1001,13 +1001,13 @@ void testLayoutAndContrast() {
                           Phase::ready, LockTargets::both(), AppPage::settings, true, true, true) == HitTarget::shortcutRecordButton,
            "Settings shortcut record hit-test failed");
 
-    // Exact compact sphere diameters (292 DIP at 432h, 196 DIP at 336h, 64 DIP at 150h)
+    // These keyboard layouts reserve space for both Bluetooth notice lines.
     auto L432 = GlassLayout::compute(s768_150.width, s768_150.height, Phase::locked, LockTargets::keyboardOnly(), AppPage::main, false, false);
-    expect(std::fabs(L432.dialOuterRadius * 2.0f - 292.0f) < 1.0f, "432h sphere should be 292 DIP");
+    expect(L432.dialOuterRadius * 2.0f == 260.0f, "432h keyboard sphere should be 260 DIP");
     auto L336 = GlassLayout::compute(s720_200.width, s720_200.height, Phase::locked, LockTargets::keyboardOnly(), AppPage::main, false, false);
-    expect(std::fabs(L336.dialOuterRadius * 2.0f - 196.0f) < 1.0f, "336h sphere should be 196 DIP");
+    expect(L336.dialOuterRadius * 2.0f == 164.0f, "336h keyboard sphere should be 164 DIP");
     auto L150 = GlassLayout::compute(sTiny.width, sTiny.height, Phase::locked, LockTargets::keyboardOnly(), AppPage::main, false, false);
-    expect(std::fabs(L150.dialOuterRadius * 2.0f - 64.0f) < 1.0f, "150h micro sphere should be 64 DIP");
+    expect(L150.dialOuterRadius * 2.0f == 40.0f, "150h micro keyboard sphere should be 40 DIP");
 
     // Contrast & optical transparency verification (direct legibility, zero artificial textBackplate reliance)
     constexpr double kMinCtaScrimStartContrast = 7.5;
@@ -4729,6 +4729,257 @@ void testFinishResumeAndHudPlacementDiagnostics() {
     }
 }
 
+bool sameRect(const DipRect& expected, const DipRect& actual) {
+    return expected.left == actual.left && expected.top == actual.top
+        && expected.right == actual.right && expected.bottom == actual.bottom;
+}
+
+void testStableWindowsLayouts() {
+    const struct {
+        DipSize size;
+        float keyboardDiameter;
+        float pointerDiameter;
+    } cases[] = {
+        {{680, 588}, 292, 336},
+        {{520, 460}, 164, 208},
+        {{519, 460}, 288, 324},
+        {{520, 459}, 287, 323},
+        {{520, 430}, 258, 292},
+        {{360, 300}, 128, 164},
+        {{240, 220}, 48, 84},
+        {{239, 220}, 64, 64},
+        {{240, 219}, 64, 64},
+        {{200, 160}, 50, 64},
+        {{150, 150}, 40, 64}
+    };
+    for (const auto& test : cases) {
+        const auto [w, h] = test.size;
+        for (const auto targets : {LockTargets::keyboardOnly(), LockTargets::both(), LockTargets::pointerOnly()}) {
+            const auto compute = [&](Phase phase, bool notice) {
+                return GlassLayout::compute(w, h, phase, targets, AppPage::main, false, false, 0, notice);
+            };
+            const auto preparing = compute(Phase::preparing, false);
+            const float expectedDiameter = targets.keyboard ? test.keyboardDiameter : test.pointerDiameter;
+            expect(preparing.dialOuterRadius * 2 == expectedDiameter, "HUD orb must use the available stage up to its cap");
+            expect(!preparing.titleRect.overlaps(preparing.closeButtonRect), "HUD title intrudes into the close slot");
+
+            for (const auto phase : {Phase::preparing, Phase::locked}) {
+                for (const bool notice : {false, true, false}) {
+                    const auto layout = compute(phase, notice);
+                    for (const auto member : {&GlassLayout::headerRect, &GlassLayout::iconBadgeRect,
+                                              &GlassLayout::titleRect, &GlassLayout::dialAreaRect,
+                                              &GlassLayout::countdownTextRect, &GlassLayout::dialSubtitleRect,
+                                              &GlassLayout::holdSectionRect, &GlassLayout::holdLabelRect,
+                                              &GlassLayout::holdBarRect, &GlassLayout::statusStripRect}) {
+                        expect(sameRect(preparing.*member, layout.*member), "Notice or phase moved a HUD anchor");
+                    }
+                    expect(sameRect(layout.statusStripRect, layout.holdLabelRect), "UIA bounds must follow HUD guidance");
+                    const bool showsNotice = phase == Phase::locked && targets.keyboard && notice;
+                    const bool showsAction = phase == Phase::preparing || allowsPointerUnlock(targets);
+                    expect(layout.bluetoothNoticeTitleRect.empty() == !showsNotice
+                           && layout.bluetoothNoticeHintRect.empty() == !showsNotice,
+                           "Only a locked keyboard session can expose a Bluetooth notice");
+                    expect(layout.primaryActionRect.empty() == !showsAction
+                           && layout.closeButtonRect.empty() == !showsAction
+                           && layout.lockedFooterRect.empty() == showsAction,
+                           "HUD action, footer, or close visibility changed");
+                    const auto& bottom = showsAction ? layout.primaryActionRect : layout.lockedFooterRect;
+                    expect(bottom.top == preparing.primaryActionRect.top
+                           && bottom.bottom == preparing.primaryActionRect.bottom
+                           && bottom.centerX() == preparing.primaryActionRect.centerX(),
+                           "Action and safety footer must share the same bottom band");
+                    const auto hit = [&](const DipRect& slot) {
+                        return layout.hitTest(slot.centerX(), slot.centerY(), phase, targets,
+                                              AppPage::main, false, false, false);
+                    };
+                    expect(hit(preparing.primaryActionRect) == (showsAction ? HitTarget::primaryAction : HitTarget::none)
+                           && hit(preparing.closeButtonRect) == (showsAction ? HitTarget::closeButton : HitTarget::none),
+                           "HUD phase changed a hit target or exposed a hidden control");
+                    if (showsAction) {
+                        expect(sameRect(layout.primaryActionRect, preparing.primaryActionRect)
+                               && sameRect(layout.closeButtonRect, preparing.closeButtonRect),
+                               "Visible HUD controls moved");
+                    }
+                    const DipRect regions[] = {
+                        layout.headerRect, layout.dialAreaRect,
+                        layout.bluetoothNoticeTitleRect, layout.bluetoothNoticeHintRect,
+                        layout.holdLabelRect, layout.holdBarRect, bottom
+                    };
+                    expect(!layout.holdLabelRect.empty() && !layout.holdBarRect.empty() && !bottom.empty(),
+                           "HUD guidance or bottom band is missing");
+                    for (std::size_t i = 0; i < std::size(regions); ++i) {
+                        expect(regions[i].inside(w, h), "HUD region escaped the viewport");
+                        for (std::size_t j = i + 1; j < std::size(regions); ++j) {
+                            expect(!regions[i].overlaps(regions[j]), "HUD regions overlap");
+                        }
+                    }
+                }
+            }
+        }
+
+        const auto settings = [&](Phase phase, bool link, float offset) {
+            return GlassLayout::compute(w, h, phase, LockTargets::both(), AppPage::settings, link, false, offset);
+        };
+        const auto initial = settings(Phase::ready, false, 0);
+        if (w == 360 && h == 300) {
+            expect(initial.autoStartCardRect.height() == 68 && initial.settingsMaxScroll == 56,
+                   "360x300 settings must retain the launch card's link-capable budget");
+        }
+        for (const float requested : {-1000.0f, 0.0f, initial.settingsMaxScroll * 0.5f,
+                                      initial.settingsMaxScroll, 1000.0f}) {
+            const auto before = settings(Phase::ready, false, requested);
+            const auto withLink = settings(Phase::ready, true, before.settingsScrollOffset);
+            expect(before.settingsScrollOffset == std::clamp(requested, 0.0f, initial.settingsMaxScroll),
+                   "Settings clamp changed");
+            expect(!withLink.startupSettingsRect.empty()
+                   && !withLink.autoStartSwitchRect.overlaps(withLink.startupSettingsRect)
+                   && !withLink.autoStartTextRect.overlaps(withLink.startupSettingsRect),
+                   "Startup link overlaps the launch row");
+            for (const auto phase : {Phase::ready, Phase::draining}) {
+                for (const bool link : {false, true, false}) {
+                    const auto layout = settings(phase, link, withLink.settingsScrollOffset);
+                    expect(layout.settingsMaxScroll == initial.settingsMaxScroll
+                           && layout.settingsScrollOffset == before.settingsScrollOffset,
+                           "Startup link changed the scroll range or restored offset");
+                    for (const auto member : {&GlassLayout::settingsViewportRect, &GlassLayout::lockCardRect,
+                                              &GlassLayout::shortcutCardRect, &GlassLayout::autoStartCardRect,
+                                              &GlassLayout::autoStartTextRect, &GlassLayout::autoStartSwitchRect}) {
+                        const auto& original = before.*member;
+                        const auto& current = layout.*member;
+                        expect(sameRect(original, current), "Startup link moved a settings anchor");
+                        for (const int dpi : {96, 120, 144, 192}) {
+                            const RECT originalPx = dipToPxRect(original, dpi);
+                            const RECT currentPx = dipToPxRect(current, dpi);
+                            expect(EqualRect(&originalPx, &currentPx), "Startup link moved a settings pixel anchor");
+                        }
+                    }
+                    expect(layout.startupSettingsRect.empty() == !link, "Hidden startup link published a rectangle");
+                    const auto hit = [&](const DipRect& slot, bool showStartupLink) {
+                        return layout.hitTest(slot.centerX(), slot.centerY(), phase, LockTargets::both(),
+                                              AppPage::settings, showStartupLink, false, true);
+                    };
+                    const auto visible = [&](const DipRect& slot) {
+                        return layout.settingsViewportRect.contains(slot.centerX(), slot.centerY());
+                    };
+                    const auto& linkSlot = withLink.startupSettingsRect;
+                    const auto& switchSlot = withLink.autoStartSwitchRect;
+                    expect(hit(linkSlot, link) == (phase == Phase::ready && link && visible(linkSlot)
+                                                      ? HitTarget::startupSettings : HitTarget::none),
+                           "Settings hit-test activated a hidden, offscreen, or disabled startup link");
+                    if (!link) {
+                        expect(hit(linkSlot, true) == HitTarget::none,
+                               "A stale availability flag activated the hidden startup link");
+                    }
+                    expect(hit(switchSlot, link) == (phase == Phase::ready && visible(switchSlot)
+                                                        ? HitTarget::autoStartSwitch : HitTarget::none),
+                           "Settings hit-test changed startup switch availability");
+                }
+            }
+        }
+
+        const auto noLog = GlassLayout::compute(w, h, Phase::ready, LockTargets::both(), AppPage::main, false, false);
+        const auto withLog = GlassLayout::compute(w, h, Phase::ready, LockTargets::both(), AppPage::main, false, true);
+        expect(sameRect(noLog.viewLogRect, withLog.viewLogRect)
+               && sameRect(noLog.footerShortcutRect, withLog.footerShortcutRect),
+               "Optional log moved the footer controls");
+        for (const bool hasLog : {false, true}) {
+            expect(noLog.hitTest(noLog.viewLogRect.centerX(), noLog.viewLogRect.centerY(), Phase::ready,
+                                 LockTargets::both(), AppPage::main, false, hasLog, true)
+                       == (hasLog ? HitTarget::viewLog : HitTarget::none),
+                   "Log hit target must follow log availability");
+        }
+    }
+}
+
+enum class LabelLayout { fitted, fixedCentered, fixedLeadingGdi };
+
+void checkGdiTextInk(HDC dc, const wchar_t* family, std::wstring_view sample, const DipRect& rect,
+                     int weight, float startDip, int dpi, const GlassLayout* orb,
+                     LabelLayout layout, const auto& require) {
+    const RECT target = dipToPxRect(rect, dpi);
+    const int w = target.right - target.left;
+    const int h = target.bottom - target.top;
+    constexpr int padding = 12;
+    const int bitmapW = w + padding * 2;
+    const int bitmapH = h + padding * 2;
+    BITMAPINFO bitmapInfo{};
+    bitmapInfo.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bitmapInfo.bmiHeader.biWidth = bitmapW;
+    bitmapInfo.bmiHeader.biHeight = -bitmapH;
+    bitmapInfo.bmiHeader.biPlanes = 1;
+    bitmapInfo.bmiHeader.biBitCount = 32;
+    bitmapInfo.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HBITMAP bitmap = CreateDIBSection(dc, &bitmapInfo, DIB_RGB_COLORS, &bits, nullptr, 0);
+    require(bitmap != nullptr && bits != nullptr, sample, "GDI could not allocate the ink test bitmap");
+    const auto oldBitmap = SelectObject(dc, bitmap);
+    auto* pixels = static_cast<DWORD*>(bits);
+    std::fill_n(pixels, bitmapW * bitmapH, 0);
+
+    int fontPx = 0;
+    SIZE measured{};
+    HFONT font = nullptr;
+    if (layout == LabelLayout::fitted) {
+        const int fitW = std::max(1, w - 2 * kGdiTextInkPadPx);
+        font = fitSingleLineFontGdi(dc, dpi, family, weight, sample, fitW, h, startDip, fontPx, measured);
+    } else {
+        fontPx = dipToPx(startDip, dpi);
+        font = CreateFontW(-fontPx, 0, 0, 0, weight, FALSE, FALSE, FALSE,
+                           DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                           DEFAULT_PITCH | FF_SWISS, family);
+    }
+    int drawHeight = 0;
+    if (font) {
+        const auto oldFont = SelectObject(dc, font);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, RGB(255, 255, 255));
+        const int length = static_cast<int>(sample.size());
+        if (layout != LabelLayout::fitted) {
+            RECT measuredRect{0, 0, w, h};
+            DrawTextW(dc, sample.data(), length, &measuredRect, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+            measured = {measuredRect.right - measuredRect.left, measuredRect.bottom - measuredRect.top};
+        }
+        const UINT alignment = layout == LabelLayout::fixedLeadingGdi ? DT_LEFT : DT_CENTER;
+        RECT drawRect{padding, padding, padding + w, padding + h};
+        drawHeight = DrawTextW(dc, sample.data(), length, &drawRect,
+                               alignment | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_NOCLIP);
+        SelectObject(dc, oldFont);
+        DeleteObject(font);
+    }
+    GdiFlush();
+    DipRect ink{static_cast<float>(bitmapW), static_cast<float>(bitmapH), 0, 0};
+    for (int y = 0; y < bitmapH; ++y) {
+        for (int x = 0; x < bitmapW; ++x) {
+            if ((pixels[y * bitmapW + x] & 0x00FFFFFFu) == 0) continue;
+            ink.left = std::min(ink.left, static_cast<float>(x));
+            ink.top = std::min(ink.top, static_cast<float>(y));
+            ink.right = std::max(ink.right, static_cast<float>(x + 1));
+            ink.bottom = std::max(ink.bottom, static_cast<float>(y + 1));
+        }
+    }
+    SelectObject(dc, oldBitmap);
+    DeleteObject(bitmap);
+    const auto context = " at " + std::to_string(dpi) + " DPI";
+    const auto box = " font " + std::to_string(fontPx) + " px, measured " + std::to_string(measured.cx)
+        + "x" + std::to_string(measured.cy) + " in " + std::to_string(w) + "x" + std::to_string(h)
+        + ", ink (" + std::to_string(static_cast<int>(ink.left) - padding)
+        + "," + std::to_string(static_cast<int>(ink.top) - padding)
+        + ")-(" + std::to_string(static_cast<int>(ink.right) - padding)
+        + "," + std::to_string(static_cast<int>(ink.bottom) - padding) + ")";
+    require(fontPx >= kMinGdiFontPx && measured.cx <= w && measured.cy <= h
+            && drawHeight > 0 && !ink.empty() && ink.left >= padding && ink.top >= padding
+            && ink.right <= padding + w && ink.bottom <= padding + h,
+            sample, ("GDI text failed to fit its box" + context + box).c_str());
+    if (orb) {
+        const RECT dial = dipToPxRect(orb->dialAreaRect, dpi);
+        const float centerX = static_cast<float>((dial.left + dial.right) / 2 - target.left + padding);
+        const float centerY = static_cast<float>((dial.top + dial.bottom) / 2 - target.top + padding);
+        const float radius = orb->dialInnerClearRadius * static_cast<float>(dpi) / 96.0f;
+        require(circleContainsRectCorners(centerX, centerY, radius, ink.left, ink.top, ink.right, ink.bottom),
+                sample, ("GDI text ink escaped the ring" + context + box).c_str());
+    }
+}
+
 void testProductionTextFitAndHighContrast() {
     IDWriteFactory* rawFactory = nullptr;
     expect(SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
@@ -4749,210 +5000,182 @@ void testProductionTextFitAndHighContrast() {
         const DWRITE_FONT_FEATURE tabFeat{DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, 1};
         expect(SUCCEEDED(rawTypo->AddFontFeature(tabFeat)), "AddFontFeature(tabular) failed");
 
-        constexpr const wchar_t* kFamily = L"Segoe UI";
-        constexpr int kTestDpi = 96;
-
-        // 1. 150x150 micro WITH Bluetooth notice + End Cleaning (keyboard-only)
-        constexpr float kMicroW = 150.0f;
-        constexpr float kMicroH = 150.0f;
-        const auto microBt = GlassLayout::compute(kMicroW, kMicroH, Phase::locked, LockTargets::keyboardOnly(),
-                                                  AppPage::main, false, false, 0.0f, true);
-        expect(microBt.micro, "150x150 must classify as micro");
-        expect(std::fabs(microBt.dialOuterRadius * 2.0f - kMicroNoticeSphereDiamDip) < 0.01f,
-               "150x150 micro with Bluetooth notice must use 28 DIP sphere");
-        expect(microBt.dialSubtitleRect.empty(), "Micro mode must omit orb subtitle");
-        expect(microBt.holdLabelRect.height() >= 15.0f,
-               "150x150 micro with Bluetooth notice must reserve >= 15 DIP for holdLabelRect");
-
-        const DipRect microRegions[] = {
-            microBt.headerRect,
-            microBt.dialAreaRect,
-            microBt.bluetoothNoticeTitleRect,
-            microBt.bluetoothNoticeHintRect,
-            microBt.holdLabelRect,
-            microBt.holdBarRect,
-            microBt.primaryActionRect
-        };
-        for (std::size_t i = 0; i < std::size(microRegions); ++i) {
-            expect(!microRegions[i].empty() && microRegions[i].inside(kMicroW, kMicroH),
-                   "150x150 micro Bluetooth layout region empty or out of bounds");
-            for (std::size_t j = i + 1; j < std::size(microRegions); ++j) {
-                expect(!microRegions[i].overlaps(microRegions[j]),
-                       "150x150 micro Bluetooth layout regions must not overlap");
+        constexpr const wchar_t* kGdiFamily = L"Segoe UI";
+        detail::ScopedCom<IDWriteFontCollection> fonts;
+        expect(SUCCEEDED(rawFactory->GetSystemFontCollection(fonts.put())) && fonts.get(),
+               "Could not get DirectWrite system fonts");
+        const auto preferredFamily = [&](const wchar_t* variant) {
+            for (const auto* family : {variant, L"Segoe UI Variable", kGdiFamily}) {
+                UINT32 index = 0;
+                BOOL exists = FALSE;
+                if (SUCCEEDED(fonts->FindFamilyName(family, &index, &exists)) && exists) return family;
             }
-        }
-
-        // Countdown fit inside 28 DIP micro orb
-        {
-            IDWriteTextFormat* fmt = nullptr;
-            CountdownFitMetrics fit{};
-            const bool ok = fitCountdownFormatDWrite(
-                rawFactory, rawTypo, kFamily,
-                microBt.countdownTextRect.width(), microBt.countdownTextRect.height(),
-                microBt.dialTargetFontSize, microBt.dialCenterX, microBt.dialCenterY,
-                microBt.countdownTextRect, microBt.dialInnerClearRadius, &fmt, fit);
-            if (fmt) fmt->Release();
-            expect(ok && fit.fontSizeDip >= kMinCountdownFontDip && fit.fitsBox && fit.fitsCircle,
-                   "150x150 micro 28 DIP orb countdown L\"10:00\" failed to fit strictly inside ring");
-            expect(circleContainsRectCorners(microBt.dialCenterX, microBt.dialCenterY,
-                                             microBt.dialInnerClearRadius,
-                                             fit.inkRectDip.left, fit.inkRectDip.top,
-                                             fit.inkRectDip.right, fit.inkRectDip.bottom),
-                   "150x150 micro countdown ink corners escaped dialInnerClearRadius");
-
-            const RECT cdPx = dipToPxRect(microBt.countdownTextRect, kTestDpi);
-            const int cdMaxW = static_cast<int>(cdPx.right - cdPx.left);
-            const int cdMaxH = static_cast<int>(cdPx.bottom - cdPx.top);
-            int gdiCdPx = 0;
-            SIZE gdiCdMeas{};
-            HFONT gdiCdFont = fitSingleLineFontGdi(memDc, kTestDpi, kFamily, FW_SEMIBOLD,
-                                                   L"10:00", cdMaxW, cdMaxH, microBt.dialTargetFontSize,
-                                                   gdiCdPx, gdiCdMeas);
-            if (gdiCdFont) DeleteObject(gdiCdFont);
-            expect(gdiCdFont != nullptr && gdiCdPx >= kMinGdiFontPx
-                   && gdiCdMeas.cx <= cdMaxW && gdiCdMeas.cy <= cdMaxH,
-                   ("150x150 micro 28 DIP orb GDI countdown L\"10:00\" clipped: fontPx=" + std::to_string(gdiCdPx)
-                    + " meas=" + std::to_string(gdiCdMeas.cx) + "x" + std::to_string(gdiCdMeas.cy)
-                    + " max=" + std::to_string(cdMaxW) + "x" + std::to_string(cdMaxH)).c_str());
-        }
-
-        // Production DirectWrite + GDI single-line fitting checks on 150x150 micro Bluetooth + hold labels
-        struct FitSample {
-            std::wstring text;
-            DipRect rect;
-            float startFontDip;
-            DWRITE_FONT_WEIGHT dwWeight;
-            int gdiWeight;
-            const char* label;
+            return kGdiFamily;
         };
-        const FitSample microSamples[] = {
-            {L"IQUNIX Q101 BT1 disconnected", microBt.bluetoothNoticeTitleRect, 10.5f,
-             DWRITE_FONT_WEIGHT_SEMI_BOLD, FW_SEMIBOLD, "IQUNIX title"},
-            {L"Tap Fn + 1 to reconnect", microBt.bluetoothNoticeHintRect, 10.0f,
-             DWRITE_FONT_WEIGHT_MEDIUM, FW_NORMAL, "IQUNIX reconnect hint"},
-            {L"Other Keyboard BT3 disconnected", microBt.bluetoothNoticeTitleRect, 10.5f,
-             DWRITE_FONT_WEIGHT_SEMI_BOLD, FW_SEMIBOLD, "Other KB title"},
-            {L"Switch the keyboard back to this PC", microBt.bluetoothNoticeHintRect, 10.0f,
-             DWRITE_FONT_WEIGHT_MEDIUM, FW_NORMAL, "Other KB reconnect hint"},
-            {microHoldLabelText(L"Ctrl+Alt+Shift+Space", false), microBt.holdLabelRect, 10.5f,
-             DWRITE_FONT_WEIGHT_SEMI_BOLD, FW_SEMIBOLD, "Micro hold label"}
-        };
-        for (const auto& s : microSamples) {
-            IDWriteTextFormat* dwFmt = nullptr;
-            IDWriteTextLayout* dwLayout = nullptr;
-            SingleLineFitMetrics dwMetrics{};
-            const bool dwOk = fitSingleLineFormatDWrite(
-                rawFactory, kFamily, s.dwWeight, s.text,
-                s.rect.width(), s.rect.height(), s.startFontDip,
-                &dwFmt, &dwLayout, dwMetrics, true);
-            if (dwLayout) dwLayout->Release();
-            if (dwFmt) dwFmt->Release();
-            expect(dwOk && dwMetrics.fitsBox
-                   && dwMetrics.measuredWidthDip <= s.rect.width()
-                   && dwMetrics.measuredHeightDip <= s.rect.height(),
-                   (std::string("DirectWrite single-line fit clipped on 150x150 micro layout [") + s.label
-                    + "]: font=" + std::to_string(dwMetrics.fontSizeDip)
-                    + " meas=" + std::to_string(dwMetrics.measuredWidthDip) + "x" + std::to_string(dwMetrics.measuredHeightDip)
-                    + " max=" + std::to_string(s.rect.width()) + "x" + std::to_string(s.rect.height())).c_str());
+        const auto* uiFamily = preferredFamily(L"Segoe UI Variable Text");
+        const auto* displayFamily = preferredFamily(L"Segoe UI Variable Display");
 
-            const RECT rPx = dipToPxRect(s.rect, kTestDpi);
-            const int maxW = static_cast<int>(rPx.right - rPx.left);
-            const int maxH = static_cast<int>(rPx.bottom - rPx.top);
-            int gdiPx = 0;
-            SIZE measPx{};
-            HFONT gdiFont = fitSingleLineFontGdi(memDc, kTestDpi, kFamily, s.gdiWeight,
-                                                 s.text, maxW, maxH, s.startFontDip, gdiPx, measPx);
-            if (gdiFont) DeleteObject(gdiFont);
-            expect(gdiFont != nullptr && gdiPx >= kMinGdiFontPx
-                   && measPx.cx <= maxW && measPx.cy <= maxH,
-                   (std::string("GDI single-line fit clipped on 150x150 micro layout [") + s.label
-                    + "]: fontPx=" + std::to_string(gdiPx)
-                    + " meas=" + std::to_string(measPx.cx) + "x" + std::to_string(measPx.cy)
-                    + " max=" + std::to_string(maxW) + "x" + std::to_string(maxH)).c_str());
-        }
-
-        // 2. Nominal (680x588) and compact (520x430, 520x336) locked & preparing orb + hold-bar checks
         const DipSize orbSizes[] = {
-            {680.0f, 588.0f},
-            {520.0f, 430.0f},
-            {520.0f, 336.0f}
+            {150, 150}, {200, 160}, {240, 220}, {360, 300}, {520, 336}, {520, 430}, {520, 460}, {680, 588}
         };
-        const struct {
-            Phase phase;
-            LockTargets targets;
-        } orbModes[] = {
-            {Phase::locked, LockTargets::both()},
-            {Phase::locked, LockTargets::keyboardOnly()},
-            {Phase::locked, LockTargets::pointerOnly()},
-            {Phase::preparing, LockTargets::both()}
-        };
-        for (const auto& sz : orbSizes) {
-            for (const auto& mode : orbModes) {
-                const auto L = GlassLayout::compute(sz.width, sz.height, mode.phase, mode.targets,
-                                                    AppPage::main, false, false);
-                expect(!L.micro && !L.countdownTextRect.empty() && !L.dialSubtitleRect.empty(),
-                       "Non-micro orb must provide both countdownTextRect and dialSubtitleRect");
-                expect(!L.countdownTextRect.overlaps(L.dialSubtitleRect),
-                       "Countdown text rect must not overlap subtitle rect");
-                expect(L.countdownTextRect.centerY() < L.dialCenterY
-                       && L.dialSubtitleRect.centerY() > L.dialCenterY,
-                       "Non-micro countdown must sit above center and subtitle below center");
+        const std::wstring shortcut = L"Ctrl+Alt+Shift+Space";
+        for (const auto& [w, h] : orbSizes) {
+            for (const auto targets : {LockTargets::keyboardOnly(), LockTargets::both(), LockTargets::pointerOnly()}) {
+                for (const auto phase : {Phase::preparing, Phase::locked}) {
+                    const auto L = GlassLayout::compute(w, h, phase, targets, AppPage::main, false, false, 0, true);
+                    const bool inSession = phase == Phase::locked;
+                    const bool hasSubtitle = !L.dialSubtitleRect.empty();
+                    const bool expectSubtitle = w >= 360;
+                    expect(hasSubtitle == expectSubtitle, "Expected an orb subtitle only where its text fits");
+                    expect(!L.countdownTextRect.empty() && !L.countdownTextRect.overlaps(L.dialSubtitleRect),
+                           "Orb text regions overlap or lack a countdown");
+                    if (hasSubtitle) {
+                        expect(L.countdownTextRect.centerY() < L.dialCenterY
+                               && L.dialSubtitleRect.centerY() > L.dialCenterY,
+                               "Orb must place countdown above center and subtitle below center");
+                    } else {
+                        expect(L.countdownTextRect.centerY() == L.dialCenterY,
+                               "Orb without subtitle must center its countdown");
+                        const auto ring = computeOrbRingMetrics(L.dialOuterRadius, L.micro);
+                        expect(ring.strokeWidth < kOrbStrokeMinDip
+                               && std::abs(L.dialOuterRadius - ring.ringRadius - ring.strokeWidth * 0.5f
+                                           - (L.micro ? kOrbMicroRingOuterMarginDip : kOrbRingOuterMarginDip)) < 0.01f,
+                               "Small orb must thin its ring and keep the renderer's outer margin");
+                    }
+                    if (inSession) {
+                        const float barWidth = L.micro ? L.holdLabelRect.width()
+                            : std::min(kHoldBarMaxWidthDip, L.holdLabelRect.width());
+                        expect(L.holdBarRect.width() == barWidth
+                               && L.holdBarRect.centerX() == L.holdLabelRect.centerX(),
+                               "Hold bar must stay centered within its width cap");
+                        expect(!L.holdLabelRect.overlaps(L.holdBarRect), "Hold label overlaps the track");
+                        if (L.micro) expect(L.holdLabelRect.height() >= 15, "Micro guidance band is too short");
+                    }
 
-                // Fit L"10:00" inside shifted countdownTextRect and verify all 4 ink corners inside dialInnerClearRadius
-                {
-                    IDWriteTextFormat* cdFmt = nullptr;
-                    CountdownFitMetrics cdFit{};
-                    const bool ok = fitCountdownFormatDWrite(
-                        rawFactory, rawTypo, kFamily,
-                        L.countdownTextRect.width(), L.countdownTextRect.height(),
-                        L.dialTargetFontSize, L.dialCenterX, L.dialCenterY,
-                        L.countdownTextRect, L.dialInnerClearRadius, &cdFmt, cdFit);
-                    if (cdFmt) cdFmt->Release();
-                    expect(ok && cdFit.fitsBox && cdFit.fitsCircle
-                           && circleContainsRectCorners(L.dialCenterX, L.dialCenterY, L.dialInnerClearRadius,
-                                                        cdFit.inkRectDip.left, cdFit.inkRectDip.top,
-                                                        cdFit.inkRectDip.right, cdFit.inkRectDip.bottom),
-                           "Non-micro shifted countdown L\"10:00\" failed strict inner-circle fit");
-                }
+                    const auto require = [&](bool result, std::wstring_view sample, const char* failure) {
+                        if (result) return;
+                        std::string sampleUtf8(sample.size() * 4, '\0');
+                        const int length = WideCharToMultiByte(CP_UTF8, 0, sample.data(),
+                            static_cast<int>(sample.size()), sampleUtf8.data(), static_cast<int>(sampleUtf8.size()),
+                            nullptr, nullptr);
+                        sampleUtf8.resize(length);
+                        throw std::runtime_error(std::to_string(static_cast<int>(w)) + "x"
+                            + std::to_string(static_cast<int>(h)) + " " + failure + ": " + sampleUtf8);
+                    };
+                    const auto checkGdi = [&](std::wstring_view sample, const DipRect& rect, int weight,
+                                              float startDip, bool insideOrb,
+                                              LabelLayout layout = LabelLayout::fitted) {
+                        for (const int dpi : {96, 120, 144, 192}) {
+                            checkGdiTextInk(memDc, kGdiFamily, sample, rect, weight, startDip, dpi,
+                                            insideOrb ? &L : nullptr, layout, require);
+                        }
+                    };
+                    const auto checkLabel = [&](std::wstring_view sample, const DipRect& rect,
+                                                DWRITE_FONT_WEIGHT dwWeight, int gdiWeight,
+                                                float dwDip, float gdiDip, bool insideOrb = false,
+                                                LabelLayout layout = LabelLayout::fitted) {
+                        for (const auto* family : {uiFamily, kGdiFamily}) {
+                            detail::ScopedCom<IDWriteTextLayout> textLayout;
+                            SingleLineFitMetrics fit{};
+                            DWRITE_OVERHANG_METRICS ink{};
+                            require(fitSingleLineFormatDWrite(rawFactory, family, dwWeight, sample,
+                                                               rect.width(), rect.height(), dwDip,
+                                                               nullptr, textLayout.put(), fit, false)
+                                    && textLayout.get() && SUCCEEDED(textLayout->GetOverhangMetrics(&ink))
+                                    && fit.fitsBox && !fit.trimmed && fit.fontSizeDip >= kMinLabelFontDip
+                                    && ink.left <= 0.01f && ink.right <= 0.01f
+                                    && ink.top <= 0.01f && ink.bottom <= 0.01f,
+                                    sample, "DirectWrite label ink escaped its box");
+                            require(layout == LabelLayout::fitted
+                                        || std::abs(fit.fontSizeDip - dwDip) < kTextFitSizeDeltaEpsilon,
+                                    sample, "Fixed DirectWrite label needed a smaller font");
+                            if (insideOrb) {
+                                require(circleContainsRectCorners(L.dialCenterX, L.dialCenterY, L.dialInnerClearRadius,
+                                                                  rect.left - ink.left, rect.top - ink.top,
+                                                                  rect.right + ink.right, rect.bottom + ink.bottom),
+                                        sample, "DirectWrite subtitle ink escaped the ring");
+                            }
+                        }
+                        checkGdi(sample, rect, gdiWeight, gdiDip, insideOrb, layout);
+                    };
 
-                // Fit subtitle inside dialSubtitleRect and verify all 4 ink corners inside dialInnerClearRadius
-                {
-                    const std::wstring_view subText = orbSubtitleForState(mode.phase, mode.targets);
-                    IDWriteTextFormat* subFmt = nullptr;
-                    IDWriteTextLayout* subLayout = nullptr;
-                    SingleLineFitMetrics subMetrics{};
-                    const bool ok = fitSingleLineFormatDWrite(
-                        rawFactory, kFamily, DWRITE_FONT_WEIGHT_MEDIUM, subText,
-                        L.dialSubtitleRect.width(), L.dialSubtitleRect.height(),
-                        L.compact ? 12.5f : 15.0f, &subFmt, &subLayout, subMetrics, true);
-                    DWRITE_OVERHANG_METRICS ov{};
-                    const bool gotOv = ok && subLayout && SUCCEEDED(subLayout->GetOverhangMetrics(&ov));
-                    if (subLayout) subLayout->Release();
-                    if (subFmt) subFmt->Release();
-                    expect(ok && gotOv && subMetrics.fitsBox, "Orb subtitle failed to fit dialSubtitleRect");
-                    const float inkL = L.dialSubtitleRect.left - ov.left;
-                    const float inkR = L.dialSubtitleRect.left + L.dialSubtitleRect.width() + ov.right;
-                    const float inkT = L.dialSubtitleRect.top - ov.top;
-                    const float inkB = L.dialSubtitleRect.top + L.dialSubtitleRect.height() + ov.bottom;
-                    expect(circleContainsRectCorners(L.dialCenterX, L.dialCenterY, L.dialInnerClearRadius,
-                                                     inkL, inkT, inkR, inkB),
-                           "Orb subtitle ink corners escaped dialInnerClearRadius");
-                }
-
-                if (mode.phase == Phase::locked) {
-                    expect(L.holdBarRect.width() <= kHoldBarMaxWidthDip + 0.01f,
-                           "Hold bar width exceeded kHoldBarMaxWidthDip");
-                    expect(std::fabs(L.holdBarRect.centerX() - L.holdLabelRect.centerX()) < 0.01f,
-                           "Hold bar must be horizontally centered under holdLabelRect");
-                    expect(L.holdLabelRect.width() > L.holdBarRect.width(),
-                           "holdLabelRect must span full contentW independently of slim holdBarRect");
-                    expect(!L.holdLabelRect.overlaps(L.holdBarRect),
-                           "holdLabelRect must not overlap holdBarRect");
+                    const std::wstring_view orbText = inSession ? L"10:00" : kOrbPreparingText;
+                    const float orbFont = inSession ? L.dialTargetFontSize
+                        : (L.micro ? kOrbPreparingMicroFontDip
+                           : (L.compact ? kOrbPreparingCompactFontDip : kOrbPreparingNominalFontDip));
+                    for (const auto* family : {displayFamily, kGdiFamily}) {
+                        CountdownFitMetrics fit{};
+                        const auto& rect = L.countdownTextRect;
+                        require(fitCountdownFormatDWrite(rawFactory, inSession ? rawTypo : nullptr, family,
+                                                         rect.width(), rect.height(), orbFont, L.dialCenterX,
+                                                         L.dialCenterY, rect, L.dialInnerClearRadius,
+                                                         nullptr, fit, orbText)
+                                && fit.fontSizeDip >= kMinCountdownFontDip && fit.fitsBox && fit.fitsCircle
+                                && circleContainsRectCorners(L.dialCenterX, L.dialCenterY, L.dialInnerClearRadius,
+                                                             fit.inkRectDip.left, fit.inkRectDip.top,
+                                                             fit.inkRectDip.right, fit.inkRectDip.bottom),
+                                orbText, "DirectWrite orb text escaped the ring");
+                    }
+                    checkGdi(orbText, L.countdownTextRect, FW_SEMIBOLD, orbFont, true);
+                    if (hasSubtitle) {
+                        checkLabel(orbSubtitleForState(phase, targets), L.dialSubtitleRect,
+                                   DWRITE_FONT_WEIGHT_MEDIUM, FW_MEDIUM,
+                                   L.compact ? kOrbSubtitleCompactFontDip : kOrbSubtitleNominalFontDip,
+                                   L.compact ? kOrbSubtitleGdiCompactFontDip : kOrbSubtitleGdiNominalFontDip,
+                                   true);
+                    }
+                    if (inSession && targets.keyboard) {
+                        for (const auto* text : {L"IQUNIX Q101 BT1 disconnected", L"Other Keyboard BT3 disconnected"}) {
+                            const float font = L.micro ? kNoticeTitleMicroFontDip : kNoticeTitleNominalFontDip;
+                            checkLabel(text, L.bluetoothNoticeTitleRect, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                                       FW_SEMIBOLD, font, font);
+                        }
+                        for (const auto* text : {L"Tap Fn + 1 to reconnect", L"Switch the keyboard back to this PC"}) {
+                            const float font = L.micro ? kNoticeHintMicroFontDip : kNoticeHintNominalFontDip;
+                            checkLabel(text, L.bluetoothNoticeHintRect, DWRITE_FONT_WEIGHT_MEDIUM,
+                                       FW_NORMAL, font, font);
+                        }
+                    }
+                    const float guideFont = L.micro
+                        ? (inSession ? kHoldLabelMicroFontDip : kNoticeHintMicroFontDip) : kHoldLabelNominalFontDip;
+                    if (inSession) {
+                        for (const bool holding : {false, true}) {
+                            const auto guide = L.micro ? microHoldLabelText(shortcut, holding)
+                                : (holding ? L"Keep holding " + shortcut + L"..."
+                                           : L"Hold " + shortcut + L" for 2s to unlock");
+                            checkLabel(guide, L.holdLabelRect, DWRITE_FONT_WEIGHT_SEMI_BOLD, FW_SEMIBOLD,
+                                       guideFont, guideFont);
+                        }
+                    } else {
+                        const auto guide = L"Release " + shortcut
+                            + (targets.pointer ? L" and any mouse buttons." : L" to start cleaning.");
+                        checkLabel(guide, L.holdLabelRect, DWRITE_FONT_WEIGHT_SEMI_BOLD, FW_SEMIBOLD,
+                                   guideFont, guideFont);
+                    }
+                    if (L.micro) {
+                        checkLabel(inSession ? kMicroLockedTitle : kPreparingTitle, L.titleRect,
+                                   DWRITE_FONT_WEIGHT_SEMI_BOLD, FW_SEMIBOLD,
+                                   kCaptionFontDip, kGdiMicroTitleFontDip, false, LabelLayout::fixedLeadingGdi);
+                    }
+                    if (!L.primaryActionRect.empty()) {
+                        checkLabel(inSession ? L"End Cleaning" : L"Cancel", L.primaryActionRect,
+                                   DWRITE_FONT_WEIGHT_SEMI_BOLD, FW_SEMIBOLD,
+                                   usesCaptionForPrimaryAction(L.primaryActionRect) ? kCaptionFontDip : kPrimaryActionFontDip,
+                                   L.micro ? kGdiMicroActionFontDip : kPrimaryActionFontDip,
+                                   false, LabelLayout::fixedCentered);
+                    } else {
+                        const auto footer = L.micro ? microHoldLabelText(shortcut, true)
+                            : (targets.keyboard ? L"Keyboard, trackpad & mouse paused"
+                               : L"Trackpad & mouse paused · Keyboard stays active");
+                        const float footerFont = L.micro ? kLockedFooterMicroFontDip : kLockedFooterNominalFontDip;
+                        checkLabel(footer, L.lockedFooterRect, DWRITE_FONT_WEIGHT_SEMI_BOLD, FW_NORMAL,
+                                   footerFont, footerFont);
+                    }
                 }
             }
         }
 
-        // 3. High Contrast palette exact Win32 system color surface/foreground pairing verification
+        // High Contrast palette exact Win32 system color surface/foreground pairing verification
         const auto colorEq = [](ColorRgba a, ColorRgba b) {
             return std::fabs(a.r - b.r) < 1e-5f && std::fabs(a.g - b.g) < 1e-5f
                 && std::fabs(a.b - b.b) < 1e-5f && std::fabs(a.a - b.a) < 1e-5f
@@ -5128,6 +5351,7 @@ int main() {
         testAutoStart();
         testPendingBackdropPollBudget();
         testLayoutAndContrast();
+        testStableWindowsLayouts();
         testRenderedShaderCtaContrast();
         testRenderedShaderOrbAndFrostedBlur();
         testRenderedShaderFrostedTranslucencyAndParity();
