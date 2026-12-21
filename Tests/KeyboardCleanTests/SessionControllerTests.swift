@@ -1,31 +1,282 @@
 import AppKit
 import Carbon.HIToolbox
 import CoreGraphics
+import ServiceManagement
 import SwiftUI
 import XCTest
 @testable import KeyboardClean
 
 @MainActor
 final class SessionControllerTests: XCTestCase {
-    func testTrackpadSettingsFitPanelWithNativeDragAndPermissionWarnings() {
+    func testTrackpadSettingsFitPanelWithConcurrentDiagnostics() throws {
         let harness = SessionHarness(targets: .both)
         defer { harness.cleanup() }
         let controller = harness.controller
         controller.setMiddleClick(true)
         controller.setTapDrag(true)
-        let size = CleaningView.size
-        let availableHeight = size.height - 18 - 32 - 16 - 18
-        for issue in [nil, InputAccess.TapDragIssue.systemDragging, .tapToClickOff, .access] {
-            harness.tapDragIssue = issue
+        controller.openSettings()
+        controller.showingTrackpadSettings = true
+        let host = LayoutHost(CleaningView(controller: controller), size: CleaningView.size)
+        let initial = try host.capture()
+        let anchors = ["trackpad.content", "trackpad.tapWindow", "trackpad.dragTest", "trackpad.footer"]
+        let content = try initial.frame("trackpad.content")
+        XCTAssertGreaterThan(content.height, 0)
+        XCTAssertLessThanOrEqual(content.height, 396)
+        XCTAssertLessThanOrEqual(content.maxY, 462)
+        XCTAssertEqual(initial.count("trackpad.permissionLink"), 0)
+
+        for (issue, middleUnavailable) in [
+            (InputAccess.TapDragIssue.systemDragging, false), (.systemDragging, true),
+            (.tapToClickOff, true), (.access, true)
+        ] {
+            harness.tapDragIssue = issue == .access ? nil : issue
             harness.hasAccess = issue != .access
+            harness.trackpad.available = !middleUnavailable
             controller.refreshTrackpad()
-            let content = TrackpadSettingsView(controller: controller)
-                .frame(width: size.width - 44)
-                .fixedSize(horizontal: false, vertical: true)
-            let height = NSHostingView(rootView: content).fittingSize.height
-            XCTAssertGreaterThan(height, 0)
-            XCTAssertLessThanOrEqual(height, availableHeight, "Trackpad settings overflow for \(String(describing: issue))")
+            XCTAssertEqual(controller.tapDragIssue, issue)
+            XCTAssertEqual(controller.middleClickUnavailable, middleUnavailable)
+            let changed = try host.capture()
+            try changed.assertStable(anchors, from: initial)
+            XCTAssertEqual(changed.count("trackpad.permissionLink"), middleUnavailable ? 1 : 0)
+            XCTAssertEqual(changed.count("trackpad.draggingLink"), issue == .systemDragging ? 1 : 0)
+            XCTAssertEqual(changed.count("trackpad.tapToClickLink"), issue == .tapToClickOff ? 1 : 0)
         }
+
+        controller.setMiddleClick(false)
+        let dragOnly = try host.capture()
+        try dragOnly.assertStable(anchors, from: initial)
+        XCTAssertEqual(dragOnly.count("trackpad.permissionLink"), 1)
+        controller.setTapDrag(false)
+        let disabled = try host.capture()
+        try disabled.assertStable(anchors, from: initial)
+        XCTAssertFalse(try disabled.sample("trackpad.tapWindow").isEnabled)
+        XCTAssertEqual(disabled.count("trackpad.permissionLink"), 0)
+    }
+
+    func testReadyAndGeneralSettingsKeepAdjacentControlsInPlace() throws {
+        let harness = SessionHarness(targets: .both)
+        defer { harness.cleanup() }
+        harness.store.saveShortcut(CleaningShortcut(key: CGKeyCode(kVK_Space), flags: CleaningShortcut.allowedModifierMask))
+        let controller = harness.controller
+        let host = LayoutHost(CleaningView(controller: controller), size: CleaningView.size)
+        let ready = try host.capture()
+        XCTAssertEqual(try ready.sample("ready.start").value, "Start Cleaning")
+        controller.setLockKeyboard(false)
+        let pointer = try host.capture()
+        try pointer.assertStable(["ready.summary", "ready.start", "ready.status", "ready.footer"], from: ready)
+        XCTAssertEqual(try pointer.sample("ready.start").value, "Lock Pointer Only")
+        XCTAssertEqual(try pointer.sample("ready.status").value,
+                       "Shortcut locks the keyboard too. Use Lock Pointer Only to keep typing.")
+
+        controller.openSettings()
+        let settings = try host.capture()
+        let anchors = ["settings.recordingWell", "settings.change", "settings.reset",
+                       "settings.content", "settings.loginCard", "settings.loginCaption"]
+        XCTAssertTrue(try settings.sample("settings.reset").isEnabled)
+        XCTAssertEqual(try settings.sample("settings.change").value, "Change")
+        XCTAssertEqual(settings.count("settings.loginLink"), 0)
+        controller.beginShortcutRecording()
+        let recording = try host.capture()
+        try recording.assertStable(anchors, from: settings)
+        XCTAssertFalse(try recording.sample("settings.reset").isEnabled)
+        XCTAssertEqual(try recording.sample("settings.change").value, "Cancel")
+        controller.updateRecordingModifiers(.maskCommand)
+        try host.capture().assertStable(anchors, from: settings)
+        controller.cancelShortcutRecording(feedback: "That shortcut is already in use by another app.", isError: true)
+        XCTAssertTrue(controller.shortcutFeedbackIsError)
+        let cancelled = try host.capture()
+        try cancelled.assertStable(anchors, from: settings)
+        XCTAssertTrue(try cancelled.sample("settings.reset").isEnabled)
+        controller.resetShortcutToDefault()
+        let reset = try host.capture()
+        try reset.assertStable(anchors, from: settings)
+        XCTAssertFalse(try reset.sample("settings.reset").isEnabled)
+
+        func checkLoginCaption(_ layout: LayoutSnapshot) throws {
+            try layout.assertStable(anchors, from: settings)
+            let caption = try layout.frame("settings.loginCaption")
+            let text = try layout.sample("settings.loginText")
+            XCTAssertEqual(caption.height, 28, accuracy: 0.5)
+            XCTAssertLessThanOrEqual(text.frame.maxY, caption.maxY + 0.5)
+            let card = try layout.frame("settings.loginCard")
+            let content = try layout.frame("settings.content")
+            XCTAssertTrue(content.contains(card))
+            XCTAssertLessThanOrEqual(content.height, 396)
+            XCTAssertLessThanOrEqual(card.maxY, 462)
+            if let feedback = controller.loginFeedback {
+                XCTAssertEqual(text.value, feedback)
+            }
+        }
+
+        harness.loginStatus = .requiresApproval
+        controller.setLaunchAtLogin(true)
+        XCTAssertTrue(controller.isLaunchAtLoginEnabled)
+        let approval = try host.capture()
+        try checkLoginCaption(approval)
+        let link = try approval.frame("settings.loginLink")
+        XCTAssertTrue(try approval.frame("settings.loginCard").contains(link))
+
+        harness.loginWriteFails = true
+        controller.setLaunchAtLogin(false)
+        XCTAssertEqual(controller.loginFeedback,
+                       "The login setting couldn’t be changed. Move KeyboardClean to Applications and try again.")
+        let error = try host.capture()
+        try checkLoginCaption(error)
+        try error.assertStable(["settings.loginLink"], from: approval)
+        XCTAssertGreaterThan(try error.frame("settings.loginText").height,
+                             try settings.frame("settings.loginText").height)
+
+        harness.loginStatus = .notRegistered
+        controller.refreshLoginStatus()
+        let errorWithoutApproval = try host.capture()
+        try checkLoginCaption(errorWithoutApproval)
+        XCTAssertFalse(controller.isLaunchAtLoginEnabled)
+        XCTAssertEqual(errorWithoutApproval.count("settings.loginLink"), 0)
+        harness.loginWriteFails = false
+        controller.setLaunchAtLogin(false)
+        XCTAssertNil(controller.loginFeedback)
+        try checkLoginCaption(host.capture())
+    }
+
+    func testPermissionRetriesKeepCardAndActionsAnchoredUntilReady() throws {
+        let harness = SessionHarness(targets: .both)
+        defer { harness.cleanup() }
+        let controller = harness.controller
+        let host = LayoutHost(CleaningView(controller: controller), size: CleaningView.size)
+        let ready = try host.capture()
+        let anchors = ["permission.card", "permission.open", "permission.finder", "permission.retry"]
+        var initialAccess: LayoutSnapshot?
+        for notice in [SessionController.Notice.accessRequired, .tapUnavailable] {
+            harness.hasAccess = notice != .accessRequired
+            harness.tapInstallable = false
+            controller.showNotice(notice)
+            let initial = try host.capture()
+            if let initialAccess { try initial.assertStable(anchors, from: initialAccess) }
+            initialAccess = initial
+            XCTAssertEqual(initial.count("permission.timestamp"), 0)
+            XCTAssertEqual(initial.count("ready.start"), 0)
+
+            controller.checkPermissionAgain()
+            XCTAssertEqual(controller.notice, notice)
+            XCTAssertNotNil(controller.permissionCheck)
+            let denied = try host.capture()
+            try denied.assertStable(anchors, from: initial)
+            XCTAssertTrue(try denied.frame("permission.card").contains(denied.frame("permission.timestamp")))
+        }
+        harness.secureInput = true
+        controller.checkPermissionAgain()
+        XCTAssertEqual(controller.notice, .secureInput)
+        let secureInput = try host.capture()
+        try secureInput.assertStable(["ready.summary", "ready.start", "ready.status", "ready.footer"], from: ready)
+        harness.secureInput = false
+        harness.tapInstallable = true
+        controller.checkPermissionAgain()
+        XCTAssertEqual(controller.display, .ready)
+        XCTAssertNil(controller.notice)
+        let verified = try host.capture()
+        XCTAssertEqual(try verified.sample("ready.status").value, "Permission verified. Ready to clean.")
+        try verified.assertStable(["ready.summary", "ready.start", "ready.status", "ready.footer"], from: ready)
+        for anchor in anchors + ["permission.timestamp"] { XCTAssertEqual(verified.count(anchor), 0) }
+    }
+
+    func testSessionHUDKeepsActionAnchoredAndCountdownCentered() throws {
+        let harness = SessionHarness(targets: .pointerOnly)
+        defer { harness.cleanup() }
+        harness.store.saveShortcut(CleaningShortcut(key: CGKeyCode(kVK_Space), flags: CleaningShortcut.allowedModifierMask))
+        let controller = harness.controller
+        let host = LayoutHost(CleaningView(controller: controller), size: CleaningView.size)
+        let anchors = ["session.orb", "session.guide", "session.actionSlot", "session.footer"]
+        let ready = try host.capture()
+
+        func checkGuide(_ name: String, in layout: LayoutSnapshot) throws {
+            let slot = try layout.frame("session.guide")
+            let guide = try layout.frame(name)
+            XCTAssertTrue(slot.contains(guide), "\(name): \(guide) within \(slot)")
+            XCTAssertEqual(slot.midY, guide.midY, accuracy: 0.5, name)
+        }
+
+        harness.keysReleased = false
+        controller.startCleaning()
+        XCTAssertEqual(controller.display, .preparing)
+        let pointerPreparing = try host.capture()
+        XCTAssertEqual(pointerPreparing.count("session.pointerWarning"), 1)
+        XCTAssertEqual(pointerPreparing.count("session.touchBarWarning"), 0)
+        XCTAssertEqual(pointerPreparing.count("session.footerText"), 0)
+        try checkGuide("session.releaseGuide", in: pointerPreparing)
+        XCTAssertEqual(pointerPreparing.count("session.countdown"), 0)
+        XCTAssertEqual(try pointerPreparing.sample("session.action").value, "Cancel")
+        harness.keysReleased = true
+        controller.tick()
+        let pointerLocked = try host.capture()
+        try pointerLocked.assertStable(anchors + ["session.pointerWarning"], from: pointerPreparing)
+        XCTAssertEqual(pointerLocked.count("session.action"), 0)
+        try checkGuide("session.holdGuide", in: pointerLocked)
+        XCTAssertLessThanOrEqual(try pointerLocked.frame("session.footerText").maxY, 462)
+        harness.time += 60
+        controller.tick()
+        XCTAssertEqual(controller.display, .ready)
+
+        controller.setLockKeyboard(true)
+        controller.setLockPointer(false)
+        harness.hasTouchBar = true
+        harness.keysReleased = false
+        controller.startCleaning()
+        let keyboardPreparing = try host.capture()
+        try keyboardPreparing.assertStable(anchors + ["session.action"], from: pointerPreparing)
+        XCTAssertEqual(keyboardPreparing.count("session.pointerWarning"), 0)
+        XCTAssertEqual(keyboardPreparing.count("session.touchBarWarning"), 0)
+        harness.keysReleased = true
+        controller.tick()
+        let tenMinutes = try host.capture()
+        try tenMinutes.assertStable(anchors + ["session.action"], from: keyboardPreparing)
+        XCTAssertEqual(try tenMinutes.sample("session.action").value, "End Cleaning")
+        XCTAssertEqual(try tenMinutes.sample("session.digits").value, "10:00")
+        harness.time += 1
+        let shortcut = controller.shortcut
+        XCTAssertTrue(harness.blocker.send(.down(shortcut.key, flags: shortcut.flags, repeated: false)))
+        controller.tick()
+        let nineMinutes = try host.capture()
+        XCTAssertEqual(try nineMinutes.sample("session.digits").value, "9:59")
+        try nineMinutes.assertStable(anchors + ["session.action", "session.countdown", "session.footerText"], from: tenMinutes)
+        XCTAssertEqual(try nineMinutes.frame("session.digits").midX, try tenMinutes.frame("session.digits").midX, accuracy: 0.5)
+        XCTAssertEqual(try nineMinutes.frame("session.digits").midY, try tenMinutes.frame("session.digits").midY, accuracy: 0.5)
+        harness.time += 0.5
+        controller.tick()
+        let holding = try host.capture()
+        try checkGuide("session.holdingGuide", in: holding)
+        XCTAssertEqual(holding.count("session.holdGuide"), 0)
+        try holding.assertStable(anchors + ["session.action", "session.countdown", "session.footerText"], from: nineMinutes)
+
+        harness.touchBarCanDismiss = false
+        controller.endFromWindow()
+        XCTAssertNotNil(controller.touchBarNotice)
+        let draining = try host.capture()
+        try draining.assertStable(["ready.summary", "ready.start", "ready.status", "ready.footer"], from: ready)
+        XCTAssertEqual(try draining.sample("ready.status").value, controller.touchBarNotice)
+        XCTAssertFalse(try draining.sample("ready.start").isEnabled)
+        XCTAssertTrue(harness.blocker.send(.up(shortcut.key)))
+        XCTAssertTrue(harness.blocker.send(.modifiers([])))
+        controller.tick()
+        XCTAssertTrue(controller.canStart)
+        controller.setLockPointer(true)
+        controller.setLockKeyboard(false)
+        harness.keysReleased = false
+        controller.startCleaning()
+        XCTAssertEqual(controller.display, .preparing)
+        let warningPreparing = try host.capture()
+        try warningPreparing.assertStable(
+            anchors + ["session.pointerWarning", "session.action", "session.releaseGuide"], from: pointerPreparing
+        )
+        XCTAssertEqual(try warningPreparing.sample("session.touchBarWarning").value, controller.touchBarNotice)
+        harness.keysReleased = true
+        controller.tick()
+        let warningLocked = try host.capture()
+        try warningLocked.assertStable(
+            anchors + ["session.pointerWarning", "session.holdGuide", "session.footerText"], from: pointerLocked
+        )
+        try warningLocked.assertStable(["session.touchBarWarning"], from: warningPreparing)
+        XCTAssertEqual(warningLocked.count("session.action"), 0)
+        harness.touchBarCanDismiss = true
     }
 
     func testActivationDuringRecorderFocusCannotRestartTrackpadMonitoring() {
@@ -729,6 +980,9 @@ private final class SessionHarness {
     var hasAccess = true
     var tapDragIssue: InputAccess.TapDragIssue?
     var secureInput = false
+    var tapInstallable = true
+    var loginStatus: SMAppService.Status = .notRegistered
+    var loginWriteFails = false
     var keysReleased = true
     var pressedPrimaryButtons: Set<CGMouseButton> = []
     var pressedMouseButtonsMask: UInt = 0
@@ -737,6 +991,7 @@ private final class SessionHarness {
     var appActive = true
     var hasTouchBar = false
     var touchBarCanPresent = true
+    var touchBarCanDismiss = true
     var onTouchBarPresent: (() -> Void)?
     var pointerAssociations: [Bool] = []
     var touchBarPresentations = 0
@@ -765,7 +1020,12 @@ private final class SessionHarness {
                 self.pointerAssociations.append(associated)
                 return true
             },
-            activateApp: {}
+            activateApp: {},
+            readLoginStatus: { [unowned self] in self.loginStatus },
+            writeLoginRegistration: { [unowned self] _ in
+                if self.loginWriteFails { throw CocoaError(.fileWriteNoPermission) }
+            },
+            canInstallTap: { [unowned self] _ in self.tapInstallable }
         )
         let touchBarLock = TouchBarLock(
             hasDisplay: { [unowned self] in self.hasTouchBar },
@@ -776,7 +1036,7 @@ private final class SessionHarness {
             },
             dismiss: { [unowned self] _ in
                 self.touchBarDismissals += 1
-                return true
+                return self.touchBarCanDismiss
             }
         )
         let controller = SessionController(settingsStore: store, touchBarLock: touchBarLock,
@@ -870,5 +1130,73 @@ private final class TestHotKey: HotKeyRegistering {
     }
     func unregister() {
         isRegistered = false
+    }
+}
+
+private struct LayoutSnapshot {
+    let frames: LayoutProbe.Value
+
+    func sample(_ name: String, file: StaticString = #filePath, line: UInt = #line) throws -> LayoutProbe.Sample {
+        let matches = frames[name] ?? []
+        XCTAssertEqual(matches.count, 1, "Expected one active \(name): \(matches)", file: file, line: line)
+        return try XCTUnwrap(matches.first, file: file, line: line)
+    }
+
+    func frame(_ name: String, file: StaticString = #filePath, line: UInt = #line) throws -> CGRect {
+        try sample(name, file: file, line: line).frame
+    }
+
+    func count(_ name: String) -> Int { frames[name]?.count ?? 0 }
+
+    func assertStable(_ names: [String], from baseline: Self,
+                      file: StaticString = #filePath, line: UInt = #line) throws {
+        for name in names {
+            let before = try baseline.frame(name, file: file, line: line)
+            let after = try frame(name, file: file, line: line)
+            for (lhs, rhs) in [(before.minX, after.minX), (before.minY, after.minY),
+                               (before.width, after.width), (before.height, after.height)] {
+                XCTAssertEqual(lhs, rhs, accuracy: 0.5, "\(name): \(before) → \(after)", file: file, line: line)
+            }
+        }
+    }
+}
+
+@MainActor
+private final class LayoutHost {
+    private final class State: ObservableObject {
+        var frames: LayoutProbe.Value = [:]
+    }
+
+    private struct Root<Content: View>: View {
+        var content: Content
+        var size: CGSize
+        @ObservedObject var state: State
+
+        var body: some View {
+            content
+                .frame(width: size.width, height: size.height)
+                .coordinateSpace(name: LayoutProbe.coordinateSpace)
+                .environment(\.reportsLayout, true)
+                .transaction { $0.disablesAnimations = true }
+                .onPreferenceChange(LayoutProbe.self) { state.frames = $0 }
+        }
+    }
+
+    private let state = State()
+    private let host: NSHostingView<AnyView>
+
+    init(_ view: some View, size: CGSize) {
+        _ = NSApplication.shared
+        host = NSHostingView(rootView: AnyView(Root(content: view, size: size, state: state)))
+        host.frame.size = size
+    }
+
+    func capture() throws -> LayoutSnapshot {
+        host.layoutSubtreeIfNeeded()
+        // A minimal display pass flushes preferences without inspecting rendered pixels.
+        let rect = CGRect(x: 0, y: 0, width: 1, height: 1)
+        let backing = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: rect))
+        host.cacheDisplay(in: rect, to: backing)
+        return LayoutSnapshot(frames: state.frames)
     }
 }

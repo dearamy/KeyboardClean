@@ -5,6 +5,9 @@ import SwiftUI
 struct CleaningView: View {
     static let size = CGSize(width: 520, height: 480)
     static let cornerRadius: CGFloat = 28
+    // Two wrapped lines can be taller than SwiftUI's reserved single-line layout.
+    private static let loginCaptionHeight: CGFloat = 28
+    private static let readyFooterHeight: CGFloat = 28
 
     @MainActor private static let bundledAppIcon: NSImage? = Bundle.main
         .url(forResource: "AppIcon", withExtension: "icns")
@@ -44,10 +47,8 @@ struct CleaningView: View {
             if isShowingSettings { return "settings" }
             if controller.notice?.showsPermissionControls == true { return "permission" }
             return "ready"
-        case .preparing:
-            return "preparing"
-        case .locked:
-            return "locked"
+        case .preparing, .locked:
+            return "session"
         }
     }
 
@@ -71,16 +72,8 @@ struct CleaningView: View {
                     } else {
                         readyMainContent
                     }
-                case .preparing:
-                    preparingContent
-                case let .locked(targets, shortcut, seconds, deadline, holdProgress):
-                    lockedContent(
-                        targets: targets,
-                        shortcut: shortcut,
-                        seconds: seconds,
-                        deadline: deadline,
-                        holdProgress: holdProgress
-                    )
+                case .preparing, .locked:
+                    sessionContent
                 }
             }
             .padding(.top, 16)
@@ -144,52 +137,25 @@ struct CleaningView: View {
 
     @ViewBuilder
     private var headerTrailingControls: some View {
+#if compiler(>=6.2)
+        if #available(macOS 26.0, *) {
+            GlassEffectContainer(spacing: 8) {
+                headerButtons
+            }
+        } else {
+            headerButtons
+        }
+#else
+        headerButtons
+#endif
+    }
+
+    private var headerButtons: some View {
         let showSettings = controller.display == .ready
             && !isShowingSettings
             && controller.notice?.showsPermissionControls != true
 
-#if compiler(>=6.2)
-        if #available(macOS 26.0, *) {
-            GlassEffectContainer(spacing: 8) {
-                HStack(spacing: 8) {
-                    if showSettings {
-                        GlassCircleIconButton(
-                            systemName: "gearshape",
-                            accessibilityLabel: "Settings",
-                            disabled: !controller.canStart,
-                            action: controller.openSettings
-                        )
-                    }
-                    if showsCloseButton {
-                        GlassCircleIconButton(
-                            systemName: "xmark",
-                            accessibilityLabel: "Close to Menu Bar",
-                            action: controller.endFromWindow
-                        )
-                    }
-                }
-            }
-        } else {
-            HStack(spacing: 8) {
-                if showSettings {
-                    GlassCircleIconButton(
-                        systemName: "gearshape",
-                        accessibilityLabel: "Settings",
-                        disabled: !controller.canStart,
-                        action: controller.openSettings
-                    )
-                }
-                if showsCloseButton {
-                    GlassCircleIconButton(
-                        systemName: "xmark",
-                        accessibilityLabel: "Close to Menu Bar",
-                        action: controller.endFromWindow
-                    )
-                }
-            }
-        }
-#else
-        HStack(spacing: 8) {
+        return HStack(spacing: 8) {
             if showSettings {
                 GlassCircleIconButton(
                     systemName: "gearshape",
@@ -204,9 +170,13 @@ struct CleaningView: View {
                     accessibilityLabel: "Close to Menu Bar",
                     action: controller.endFromWindow
                 )
+            } else {
+                Color.clear
+                    .frame(width: GlassCircleIconButton.diameter, height: GlassCircleIconButton.diameter)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
             }
         }
-#endif
     }
 
     @ViewBuilder
@@ -285,7 +255,7 @@ struct CleaningView: View {
                         Text(controller.targets.help)
                             .font(.system(size: 13, weight: .regular))
                             .foregroundStyle(controller.targets.includesKeyboard ? Color.secondary : Color.orange)
-                            .lineLimit(2)
+                            .lineLimit(2, reservesSpace: true)
                             .fixedSize(horizontal: false, vertical: true)
                     }
 
@@ -315,21 +285,25 @@ struct CleaningView: View {
                 }
             }
             .accessibilityLabel("Lock Contents: \(controller.targets.title)")
+            .layoutProbe("ready.summary")
 
             HStack(alignment: .center, spacing: 16) {
                 GlassPillButton(
                     title: controller.targets.includesKeyboard ? "Start Cleaning" : "Lock Pointer Only",
                     prominent: true,
                     disabled: !controller.canStart,
+                    sizingTitle: "Lock Pointer Only",
+                    layoutAnchor: "ready.start",
                     action: controller.startCleaning
                 )
 
                 Text(statusLine)
                     .font(.system(size: 12.5, weight: .regular))
                     .foregroundStyle(isWarn ? Color.orange : Color.secondary)
-                    .lineLimit(3)
+                    .lineLimit(3, reservesSpace: true)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    .layoutProbe("ready.status", value: statusLine)
             }
             .padding(.top, 20)
 
@@ -353,6 +327,8 @@ struct CleaningView: View {
                     .lineLimit(1)
                 }
             }
+            .frame(height: Self.readyFooterHeight)
+            .layoutProbe("ready.footer")
         }
     }
 
@@ -378,30 +354,44 @@ struct CleaningView: View {
                     Text(msg)
                         .font(.system(size: 13, weight: .regular))
                         .foregroundStyle(.secondary)
+                        .lineLimit(2, reservesSpace: true)
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
-                if let check = controller.permissionCheck {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(check.summary)
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundStyle(.primary)
-                        Text("Checked at \(check.checkedAt.formatted(.dateTime.hour().minute().second()))")
-                            .font(.system(size: 11.5, weight: .regular))
-                            .foregroundStyle(.secondary)
+                let check = controller.permissionCheck
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(check?.summary ?? " ")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(2, reservesSpace: true)
+                    ZStack(alignment: .leading) {
+                        if let check {
+                            Text("Checked at \(check.checkedAt.formatted(.dateTime.hour().minute().second()))")
+                                .layoutProbe("permission.timestamp")
+                        } else {
+                            Text(" ").accessibilityHidden(true)
+                        }
                     }
-                    .padding(.top, 2)
+                    .font(.system(size: 11.5, weight: .regular))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1, reservesSpace: true)
                 }
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.top, 2)
+                .accessibilityHidden(check == nil)
             }
             .padding(20)
             .frame(maxWidth: .infinity, alignment: .leading)
             .modifier(TranslucentCardModifier(cornerRadius: 20, hovered: false))
+            .layoutProbe("permission.card")
 
             GlassPillButton(
                 title: isTap ? "Open Input Monitoring" : "Open Privacy & Security",
                 prominent: true,
+                sizingTitle: "Open Privacy & Security",
                 action: isTap ? InputAccess.openInputMonitoringSettings : InputAccess.openAccessibilitySettings
             )
+            .layoutProbe("permission.open")
             .padding(.top, 20)
 
             Spacer(minLength: 16)
@@ -413,6 +403,7 @@ struct CleaningView: View {
                     compact: true,
                     action: InputAccess.revealApp
                 )
+                .layoutProbe("permission.finder")
                 Spacer(minLength: 8)
                 GlassPillButton(
                     title: "Check Again",
@@ -420,6 +411,7 @@ struct CleaningView: View {
                     compact: true,
                     action: controller.checkPermissionAgain
                 )
+                .layoutProbe("permission.retry")
             }
         }
     }
@@ -567,11 +559,13 @@ struct CleaningView: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(controller.shortcut.spokenLabel)
+                    .layoutProbe("settings.recordingWell")
 
                     GlassPillButton(
                         title: controller.isRecordingShortcut ? "Cancel" : "Change",
                         prominent: false,
-                        compact: true
+                        compact: true,
+                        sizingTitle: "Change"
                     ) {
                         if controller.isRecordingShortcut {
                             controller.cancelShortcutRecording()
@@ -579,12 +573,14 @@ struct CleaningView: View {
                             controller.beginShortcutRecording()
                         }
                     }
+                    .layoutProbe("settings.change", value: controller.isRecordingShortcut ? "Cancel" : "Change")
 
                     GlassPillButton(
                         title: "Reset",
                         prominent: false,
                         compact: true,
                         disabled: !canReset,
+                        layoutAnchor: "settings.reset",
                         action: controller.resetShortcutToDefault
                     )
                 }
@@ -610,8 +606,13 @@ struct CleaningView: View {
                         Text(loginSub)
                             .font(.system(size: 11.5, weight: .regular))
                             .foregroundStyle(loginWarn ? Color.orange : Color.secondary)
-                            .lineLimit(1)
+                            .lineLimit(2)
                             .truncationMode(.tail)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .layoutProbe("settings.loginText", value: loginSub)
+                            .frame(height: Self.loginCaptionHeight, alignment: .top)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .layoutProbe("settings.loginCaption")
                     }
                     Spacer(minLength: 8)
                     Toggle("Launch at Login", isOn: autoStartBinding)
@@ -627,113 +628,101 @@ struct CleaningView: View {
                         compact: true,
                         action: controller.openLoginItemsSettings
                     )
+                    .layoutProbe("settings.loginLink")
+                } else {
+                    Color.clear.frame(width: 0, height: GlassPillButton.compactHeight)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
                 }
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 13)
             .frame(maxWidth: .infinity, alignment: .leading)
             .modifier(TranslucentCardModifier(cornerRadius: 16, hovered: false))
+            .layoutProbe("settings.loginCard")
         }
+        .layoutProbe("settings.content")
     }
 
-    // MARK: - Preparing View
+    // MARK: - Preparing and Locked HUD
 
-    private var preparingContent: some View {
-        VStack(spacing: 0) {
-            if !controller.activeTargets.includesKeyboard {
-                pointerOnlyWarning
-                    .padding(.bottom, 8)
-            }
-            Spacer(minLength: 8)
+    private var sessionContent: some View {
+        let targets = controller.activeTargets
+        let mode: FluidCountdownOrb.Mode
+        let shortcut: CleaningShortcut
+        let holdProgress: Double
+        let preparing: Bool
+        let orbLabel: String
 
-            FluidCountdownOrb(
-                mode: .preparing,
-                reduceMotion: reduceMotion,
-                reduceTransparency: reduceTransparency
-            )
-
-            Text(controller.activeTargets.includesPointer
-                 ? "Release \(controller.shortcut.label) and any held pointer buttons to start cleaning."
-                 : "Release \(controller.shortcut.label) to start cleaning.")
-                .font(.system(size: 12.5, weight: .medium))
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .padding(.top, 20)
-
-            Spacer(minLength: 14)
-
-            GlassPillButton(
-                title: "Cancel",
-                prominent: false,
-                action: controller.endFromWindow
-            )
+        if case let .locked(_, activeShortcut, seconds, deadline, progress) = controller.display {
+            preparing = false
+            shortcut = activeShortcut
+            holdProgress = progress
+            orbLabel = "\(seconds) seconds remaining"
+            let subtitle = targets.includesKeyboard
+                ? (targets.includesPointer ? "Keyboard & Pointer" : "Keyboard Locked")
+                : "Pointer Only"
+            mode = .locked(seconds: seconds, deadline: deadline, duration: targets.duration, subtitle: subtitle)
+        } else {
+            preparing = true
+            shortcut = controller.shortcut
+            holdProgress = 0
+            orbLabel = "Release Keys. Preparing lock…"
+            mode = .preparing
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
 
-    // MARK: - Locked Countdown View
-
-    private func lockedContent(
-        targets: LockTargets,
-        shortcut: CleaningShortcut,
-        seconds: Int,
-        deadline: TimeInterval,
-        holdProgress: Double
-    ) -> some View {
-        let isHolding = holdProgress > 0.005
-        let subtitle: String = {
-            switch (targets.includesKeyboard, targets.includesPointer) {
-            case (true, true): return "Keyboard & Pointer"
-            case (true, false): return "Keyboard Locked"
-            case (false, true): return "Pointer Only"
-            case (false, false): return "Locked"
-            }
-        }()
-
-        return VStack(spacing: 0) {
-            if !targets.includesKeyboard {
-                pointerOnlyWarning
-                    .padding(.bottom, 8)
-            }
-            if let tbWarning = controller.touchBarNotice {
-                HStack(spacing: 5) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.system(size: 11, weight: .semibold))
-                    Text(tbWarning)
-                        .font(.system(size: 11.5, weight: .medium))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
+        return VStack(spacing: 4) {
+            VStack(spacing: 4) {
+                ZStack {
+                    if !targets.includesKeyboard {
+                        pointerOnlyWarning.layoutProbe("session.pointerWarning")
+                    }
                 }
-                .foregroundStyle(Color.orange)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 4)
-                .background(Capsule().fill(Color.orange.opacity(isDark ? 0.16 : 0.12)))
-                .padding(.bottom, 8)
+                .frame(height: 20)
+
+                ZStack {
+                    if let warning = controller.touchBarNotice {
+                        HStack(spacing: 5) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 11, weight: .semibold))
+                            Text(warning)
+                                .font(.system(size: 11.5, weight: .medium))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(Color.orange)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(Capsule().fill(Color.orange.opacity(isDark ? 0.16 : 0.12)))
+                        .layoutProbe("session.touchBarWarning", value: warning)
+                    }
+                }
+                .frame(height: 22)
             }
 
-            Spacer(minLength: 4)
-
             FluidCountdownOrb(
-                mode: .locked(
-                    seconds: seconds,
-                    deadline: deadline,
-                    duration: targets.duration,
-                    subtitle: subtitle
-                ),
+                mode: mode,
                 reduceMotion: reduceMotion,
                 reduceTransparency: reduceTransparency
             )
-            .accessibilityLabel("\(seconds) seconds remaining")
+            .accessibilityLabel(orbLabel)
+            .layoutProbe("session.orb")
 
-            Spacer(minLength: 14)
-
-            // Hold-to-unlock prompt + smooth progress track
-            VStack(spacing: 8) {
-                Group {
-                    if isHolding {
+            VStack(spacing: 3) {
+                ZStack {
+                    if preparing {
+                        Text(targets.includesPointer
+                             ? "Release \(shortcut.label) and any held pointer buttons to start cleaning."
+                             : "Release \(shortcut.label) to start cleaning.")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.center)
+                            .layoutProbe("session.releaseGuide")
+                    } else if holdProgress > 0.005 {
                         Text("Keep holding \(shortcut.label)…")
                             .font(.system(size: 12.5, weight: .semibold))
                             .foregroundStyle(.primary)
+                            .layoutProbe("session.holdingGuide")
                     } else {
                         HStack(spacing: 8) {
                             Text("Hold 2s to unlock")
@@ -742,31 +731,50 @@ struct CleaningView: View {
                             GlassKeycapRow(parts: shortcutParts(for: shortcut), glowing: false)
                                 .accessibilityLabel(shortcut.spokenLabel)
                         }
+                        .layoutProbe("session.holdGuide")
                     }
                 }
-                .frame(height: 22)
+                .frame(maxWidth: .infinity)
+                .frame(height: 32)
+                .layoutProbe("session.guide")
 
-                HoldProgressBar(progress: holdProgress, isDark: isDark, reduceMotion: reduceMotion)
-                    .frame(width: 220, height: 5)
+                ZStack {
+                    if !preparing {
+                        HoldProgressBar(progress: holdProgress, isDark: isDark, reduceMotion: reduceMotion)
+                    }
+                }
+                .frame(width: 220, height: 5)
             }
 
-            if targets.allowsPointerUnlock {
-                GlassPillButton(
-                    title: "End Cleaning",
-                    prominent: false,
-                    action: controller.endFromWindow
-                )
-                .padding(.top, 16)
+            ZStack {
+                if preparing || targets.allowsPointerUnlock {
+                    GlassPillButton(
+                        title: preparing ? "Cancel" : "End Cleaning",
+                        prominent: false,
+                        sizingTitle: "End Cleaning",
+                        action: controller.endFromWindow
+                    )
+                    .layoutProbe("session.action", value: preparing ? "Cancel" : "End Cleaning")
+                }
             }
+            .frame(maxWidth: .infinity)
+            .frame(height: GlassPillButton.standardHeight)
+            .layoutProbe("session.actionSlot")
 
-            Text(targets.includesKeyboard
-                 ? "Touch ID, power, and direct-hardware voice shortcuts may still respond."
-                 : "Trackpad & mouse paused · Keyboard stays active")
-                .font(.system(size: 11.5, weight: .regular))
-                .foregroundStyle(targets.includesKeyboard ? Color.secondary : Color.orange)
-                .multilineTextAlignment(.center)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.top, 12)
+            ZStack {
+                if !preparing {
+                    Text(targets.includesKeyboard
+                         ? "Touch ID, power, and direct-hardware voice shortcuts may still respond."
+                         : "Trackpad & mouse paused · Keyboard stays active")
+                        .font(.system(size: 11.5, weight: .regular))
+                        .foregroundStyle(targets.includesKeyboard ? Color.secondary : Color.orange)
+                        .multilineTextAlignment(.center)
+                        .layoutProbe("session.footerText")
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: 20)
+            .layoutProbe("session.footer")
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -939,21 +947,26 @@ private struct FluidCountdownOrb: View {
         }
     }
 
-    @ViewBuilder
     private func countdownLabel(digitsText: String, seconds: Int) -> some View {
+        let font = Font.system(size: 56, weight: .light, design: .rounded).monospacedDigit()
         let base = Text(digitsText)
-            .font(.system(size: 56, weight: .light, design: .rounded).monospacedDigit())
+            .font(font)
             .foregroundStyle(.primary)
             .lineLimit(1)
             .minimumScaleFactor(0.75)
 
-        if #available(macOS 14.0, *) {
-            base
-                .contentTransition(.numericText(countsDown: true))
-                .animation(reduceMotion ? nil : .smooth(duration: 0.28), value: seconds)
-        } else {
-            base
+        return ZStack {
+            Text("10:00").font(font).hidden().accessibilityHidden(true)
+            if #available(macOS 14.0, *) {
+                base
+                    .layoutProbe("session.digits", value: digitsText)
+                    .contentTransition(.numericText(countsDown: true))
+                    .animation(reduceMotion ? nil : .smooth(duration: 0.28), value: seconds)
+            } else {
+                base.layoutProbe("session.digits", value: digitsText)
+            }
         }
+        .layoutProbe("session.countdown")
     }
 
     @ViewBuilder
@@ -1103,6 +1116,8 @@ struct TranslucentCardModifier: ViewModifier {
 }
 
 private struct GlassCircleIconButton: View {
+    static let diameter: CGFloat = 30
+
     let systemName: String
     let accessibilityLabel: String
     var disabled: Bool = false
@@ -1117,7 +1132,7 @@ private struct GlassCircleIconButton: View {
             Image(systemName: systemName)
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(disabled ? AnyShapeStyle(.tertiary) : AnyShapeStyle(.primary))
-                .frame(width: 30, height: 30)
+                .frame(width: Self.diameter, height: Self.diameter)
                 .contentShape(Circle())
                 .modifier(InteractiveGlassCircleModifier(hovered: hovered && !disabled))
         }
@@ -1164,10 +1179,15 @@ private struct InteractiveGlassCircleModifier: ViewModifier {
 }
 
 private struct GlassPillButton: View {
+    static let compactHeight: CGFloat = 30
+    static let standardHeight: CGFloat = 42
+
     let title: String
     let prominent: Bool
     var compact: Bool = false
     var disabled: Bool = false
+    var sizingTitle: String? = nil
+    var layoutAnchor: String? = nil
     let action: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
@@ -1176,21 +1196,33 @@ private struct GlassPillButton: View {
 
     var body: some View {
         Button(action: action) {
-            Text(title)
-                .font(.system(size: compact ? 12.5 : 14, weight: .semibold, design: .rounded))
+            ZStack {
+                if let sizingTitle {
+                    pillText(sizingTitle).hidden().accessibilityHidden(true)
+                }
+                pillText(title)
+            }
                 .foregroundStyle(labelStyle)
                 .padding(.horizontal, compact ? 13 : 22)
-                .frame(height: compact ? 30 : 42)
+                .frame(height: compact ? Self.compactHeight : Self.standardHeight)
                 .contentShape(Capsule())
                 .modifier(InteractiveGlassPillModifier(
                     prominent: prominent,
                     hovered: hovered && !disabled,
                     disabled: disabled
                 ))
+                .layoutProbe(layoutAnchor, value: title)
         }
         .buttonStyle(.plain)
         .disabled(disabled)
         .onHover { hovered = $0 }
+    }
+
+    private func pillText(_ title: String) -> some View {
+        Text(title)
+            .font(.system(size: compact ? 12.5 : 14, weight: .semibold, design: .rounded))
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
     }
 
     private var labelStyle: AnyShapeStyle {

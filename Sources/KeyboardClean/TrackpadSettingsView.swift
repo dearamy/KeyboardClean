@@ -5,35 +5,46 @@ struct TrackpadSettingsView: View {
     @State private var editingWindow: Double?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            VStack(alignment: .leading, spacing: 12) {
-                Toggle("Three-Finger Middle Click", isOn: Binding(
-                    get: { controller.threeFingerMiddleClick }, set: controller.setMiddleClick
-                ))
-                if controller.middleClickUnavailable { permissionLink }
+        VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 9) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Toggle("Three-Finger Middle Click", isOn: Binding(
+                        get: { controller.threeFingerMiddleClick }, set: controller.setMiddleClick
+                    ))
+                    diagnosticSlot {
+                        if controller.middleClickUnavailable { permissionLink }
+                    }
+                }
                 Divider()
-                Toggle("Double-Tap Drag", isOn: Binding(
-                    get: { controller.tapDragEnabled }, set: controller.setTapDrag
-                ))
-                Text("Tap once, then touch again and slide with one finger. Lift to drop immediately.")
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                if let issue = controller.tapDragIssue {
-                    switch issue {
-                    case .systemDragging:
-                        Button("Paused. Turn off “Use trackpad for dragging” in Trackpad Options.") {
-                            InputAccess.openTrackpadSettings(dragging: true)
+                VStack(alignment: .leading, spacing: 4) {
+                    Toggle("Double-Tap Drag", isOn: Binding(
+                        get: { controller.tapDragEnabled }, set: controller.setTapDrag
+                    ))
+                    Text("Tap once, then touch again and slide with one finger. Lift to drop immediately.")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    diagnosticSlot {
+                        if let issue = controller.tapDragIssue {
+                            switch issue {
+                            case .systemDragging:
+                                Button("Paused. Turn off “Use trackpad for dragging” in Trackpad Options.") {
+                                    InputAccess.openTrackpadSettings(dragging: true)
+                                }
+                                .layoutProbe("trackpad.draggingLink")
+                            case .tapToClickOff:
+                                Button("Paused. Turn on “Tap to click” in Trackpad settings.") {
+                                    InputAccess.openTrackpadSettings(dragging: false)
+                                }
+                                .layoutProbe("trackpad.tapToClickLink")
+                            case .access:
+                                if !controller.middleClickUnavailable { permissionLink }
+                            }
                         }
-                    case .tapToClickOff:
-                        Button("Paused. Turn on “Tap to click” in Trackpad settings.") {
-                            InputAccess.openTrackpadSettings(dragging: false)
-                        }
-                    case .access:
-                        if !controller.middleClickUnavailable { permissionLink }
                     }
                 }
                 tapWindowControl
+                    .layoutProbe("trackpad.tapWindow")
                     .disabled(!controller.tapDragEnabled)
             }
             .buttonStyle(.link)
@@ -42,12 +53,21 @@ struct TrackpadSettingsView: View {
             .font(.system(size: 13.5, weight: .semibold, design: .rounded))
             .padding(16)
             .modifier(TranslucentCardModifier(cornerRadius: 16, hovered: false))
-            DragTestView()
+            DragTestView().layoutProbe("trackpad.dragTest")
             Text("Both gestures pause during cleaning and shortcut recording.")
                 .font(.system(size: 11.5))
                 .foregroundStyle(.secondary)
                 .padding(.horizontal, 6)
+                .layoutProbe("trackpad.footer")
         }
+        .layoutProbe("trackpad.content")
+    }
+
+    private func diagnosticSlot<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        ZStack(alignment: .leading, content: content)
+            .font(.system(size: 11.5, weight: .medium))
+            .frame(height: 18)
+            .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var tapWindowControl: some View {
@@ -64,7 +84,7 @@ struct TrackpadSettingsView: View {
                 }
             }
         )
-        return VStack(alignment: .leading, spacing: 12) {
+        return VStack(alignment: .leading, spacing: 7) {
             HStack(spacing: 12) {
                 Text("Second tap window")
                 Slider(value: value, in: Double(range.lowerBound)...Double(range.upperBound),
@@ -99,6 +119,7 @@ struct TrackpadSettingsView: View {
                 InputAccess.openAccessibilitySettings()
             }
         }
+        .layoutProbe("trackpad.permissionLink")
     }
 }
 
@@ -112,8 +133,11 @@ private struct DragTestView: View {
             HStack {
                 Text("Try dragging here")
                 Spacer()
-                Text(dragging ? "Dragging…" : didDrop ? "Released" : "Slide the handle")
-                    .foregroundStyle(dragging || didDrop ? Color.accentColor : Color.secondary)
+                ZStack(alignment: .trailing) {
+                    Text("Slide the handle").hidden().accessibilityHidden(true)
+                    Text(dragging ? "Dragging…" : didDrop ? "Released" : "Slide the handle")
+                        .foregroundStyle(dragging || didDrop ? Color.accentColor : Color.secondary)
+                }
             }
             .font(.system(size: 13, weight: .medium))
             GeometryReader { geometry in

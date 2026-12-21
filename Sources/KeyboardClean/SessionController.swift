@@ -77,6 +77,15 @@ final class SessionController: ObservableObject {
                 NSApp.activate(ignoringOtherApps: true)
             }
         }
+        var readLoginStatus: () -> SMAppService.Status = { SMAppService.mainApp.status }
+        var writeLoginRegistration: (Bool) throws -> Void = { enabled in
+            if enabled {
+                try SMAppService.mainApp.register()
+            } else {
+                try SMAppService.mainApp.unregister()
+            }
+        }
+        var canInstallTap: (LockTargets) -> Bool = { InputBlocker.canInstallTap(for: $0) }
     }
 
     enum Suspension { case sleep, displaySleep, screenLock, userSwitch }
@@ -109,7 +118,7 @@ final class SessionController: ObservableObject {
     @Published private(set) var shortcutFeedback: String?
     @Published private(set) var shortcutFeedbackIsError = false
     @Published private(set) var lockGuardNotice = false
-    @Published private(set) var loginStatus: SMAppService.Status = SMAppService.mainApp.status
+    @Published private(set) var loginStatus: SMAppService.Status
     @Published private(set) var loginFeedback: String?
 
     var showWindow: (() -> Void)?
@@ -186,7 +195,9 @@ final class SessionController: ObservableObject {
         self.blocker = blocker
         self.trackpad = trackpad
         self.hotKey = hotKey
-        self.environment = environment ?? Environment()
+        let environment = environment ?? Environment()
+        self.environment = environment
+        loginStatus = environment.readLoginStatus()
         let loaded = settingsStore.load()
         targets = loaded.targets
         shortcut = loaded.shortcut
@@ -439,7 +450,7 @@ final class SessionController: ObservableObject {
     }
 
     func refreshLoginStatus() {
-        loginStatus = SMAppService.mainApp.status
+        loginStatus = environment.readLoginStatus()
     }
 
     var isLaunchAtLoginEnabled: Bool {
@@ -451,18 +462,12 @@ final class SessionController: ObservableObject {
     }
 
     func setLaunchAtLogin(_ enabled: Bool) {
-        let service = SMAppService.mainApp
         loginFeedback = nil
         do {
-            if enabled {
-                try service.register()
-                refreshLoginStatus()
-                if loginStatus == .requiresApproval {
-                    loginFeedback = "Allow KeyboardClean in System Settings › General › Login Items."
-                }
-            } else {
-                try service.unregister()
-                refreshLoginStatus()
+            try environment.writeLoginRegistration(enabled)
+            refreshLoginStatus()
+            if enabled, loginStatus == .requiresApproval {
+                loginFeedback = "Allow KeyboardClean in System Settings › General › Login Items."
             }
         } catch {
             refreshLoginStatus()
@@ -580,10 +585,10 @@ final class SessionController: ObservableObject {
         if !environment.canControlInput() {
             notice = .accessRequired
             permissionCheck = PermissionCheck(summary: "macOS still hasn’t authorized this copy.")
-        } else if InputAccess.secureInputIsOn {
+        } else if environment.secureInputIsOn() {
             notice = .secureInput
             permissionCheck = PermissionCheck(summary: "Permission granted. Secure Keyboard Entry is active.")
-        } else if InputBlocker.canInstallTap(for: targets) {
+        } else if environment.canInstallTap(targets) {
             notice = nil
             permissionCheck = PermissionCheck(summary: "Permission verified. Ready to clean.")
         } else {

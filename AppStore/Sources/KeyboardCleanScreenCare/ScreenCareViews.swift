@@ -7,6 +7,10 @@ import SwiftUI
 struct ScreenCareControlView: View {
     static let size = CGSize(width: 540, height: 540)
     static let cornerRadius: CGFloat = 28
+    private static let displayPickerLabelWidth: CGFloat = 198
+    // Leave room in the borderless menu for its native indicator.
+    private static let displayPickerMenuWidth: CGFloat = 226
+    private static let settingsCaptionHeight: CGFloat = 28
 
     static let supportURL = URL(string: "https://dearamy.github.io/KeyboardClean/screen-care-support.html")!
     static let privacyURL = URL(string: "https://dearamy.github.io/KeyboardClean/privacy.html")!
@@ -156,6 +160,7 @@ struct ScreenCareControlView: View {
                     Spacer(minLength: 8)
                     displayTargetPicker
                 }
+                .layoutProbe("home.displayRow")
 
                 Divider()
                     .opacity(isDark ? 0.24 : 0.32)
@@ -192,9 +197,11 @@ struct ScreenCareControlView: View {
                                     )
                             }
                             .buttonStyle(.plain)
+                            .layoutProbe("home.timer.\(preset.rawValue)", value: selected ? "selected" : nil)
                         }
                     }
                 }
+                .layoutProbe("home.timerRow")
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 14)
@@ -205,15 +212,17 @@ struct ScreenCareControlView: View {
             HStack(alignment: .center, spacing: 14) {
                 ScreenCarePillButton(
                     title: zh ? "开始屏幕清洁" : "Start Screen Cleaning",
-                    prominent: true
+                    prominent: true,
+                    sizingTitle: "Start Screen Cleaning"
                 ) {
                     controller.startCleaning()
                 }
+                .layoutProbe("home.start")
 
                 Text(primaryActionHintText)
                 .font(.system(size: 12, weight: .regular))
                 .foregroundStyle(.secondary)
-                .lineLimit(3)
+                .lineLimit(3, reservesSpace: true)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -335,15 +344,28 @@ struct ScreenCareControlView: View {
                 }
             }
         } label: {
+            Text(" ")
+                .font(.system(size: 12, weight: .medium))
+                .frame(width: Self.displayPickerLabelWidth)
+                .contentShape(Rectangle())
+        }
+        .menuStyle(.borderlessButton)
+        .frame(width: Self.displayPickerMenuWidth, alignment: .trailing)
+        .overlay(alignment: .leading) {
+            // Keep the label's single-line layout in SwiftUI while Menu owns the indicator and interaction.
             Text(currentDisplayLabel)
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(.primary)
                 .lineLimit(1)
+                .truncationMode(.tail)
+                .layoutProbe("home.displayText", value: currentDisplayLabel)
+                .frame(width: Self.displayPickerLabelWidth, alignment: .trailing)
+                .layoutProbe("home.displayLabel")
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
         }
-        .menuStyle(.borderlessButton)
-        .fixedSize()
         .padding(.horizontal, 10)
-        .padding(.vertical, 5)
+        .frame(height: 25)
         .background(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .fill(Color.primary.opacity(isDark ? 0.09 : 0.06))
@@ -352,6 +374,10 @@ struct ScreenCareControlView: View {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .strokeBorder(Color.primary.opacity(isDark ? 0.14 : 0.10), lineWidth: 0.75)
         )
+        .accessibilityLabel(zh ? "目标显示器" : "Displays")
+        .accessibilityValue(currentDisplayLabel)
+        .help(currentDisplayLabel)
+        .layoutProbe("home.displayPicker", value: currentDisplayLabel)
     }
 
     private var currentDisplayLabel: String {
@@ -395,14 +421,12 @@ struct ScreenCareControlView: View {
                         Text(zh ? "前台本地防误触" : "Foreground Key Guard")
                             .font(.system(size: 13, weight: .medium))
                             .foregroundStyle(.primary)
-                        Text(
+                        settingsCaption(
                             zh
                                 ? "清洁界面位于前台时忽略普通按键，避免误触提示音（不拦截系统快捷键与其他应用）"
-                                : "Quietly ignores typing sent to this app while cleaning (does not block system shortcuts or other apps)"
+                                : "Quietly ignores typing sent to this app while cleaning (does not block system shortcuts or other apps)",
+                            anchor: "settings.keyGuardCaption"
                         )
-                        .font(.system(size: 11.5, weight: .regular))
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
                     }
                     Spacer(minLength: 8)
                     Toggle("Foreground Key Guard", isOn: keyGuardBinding)
@@ -416,14 +440,12 @@ struct ScreenCareControlView: View {
                         Text(zh ? "切换应用时自动结束" : "End When Switching Apps")
                             .font(.system(size: 13, weight: .medium))
                             .foregroundStyle(.primary)
-                        Text(
+                        settingsCaption(
                             zh
                                 ? "当切换到其他窗口、锁屏或系统休眠时立即退出清洁遮罩"
-                                : "Immediately closes the cleaning overlay when another app becomes active or macOS sleeps"
+                                : "Immediately closes the cleaning overlay when another app becomes active or macOS sleeps",
+                            anchor: "settings.appSwitchCaption"
                         )
-                        .font(.system(size: 11.5, weight: .regular))
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
                     }
                     Spacer(minLength: 8)
                     Toggle("End When Switching Apps", isOn: switchExitBinding)
@@ -436,6 +458,7 @@ struct ScreenCareControlView: View {
             .padding(.vertical, 13)
             .frame(maxWidth: .infinity, alignment: .leading)
             .modifier(ScreenCareCardModifier(cornerRadius: 16))
+            .layoutProbe("settings.behaviorCard")
 
             // Card 2: Language & Startup
             VStack(alignment: .leading, spacing: 10) {
@@ -450,9 +473,14 @@ struct ScreenCareControlView: View {
                             Button {
                                 controller.setLanguage(lang)
                             } label: {
-                                Text(languageTitle(lang))
-                                    .font(.system(size: 11.5, weight: selected ? .semibold : .medium, design: .rounded))
-                                    .foregroundStyle(selected ? Color.white : Color.primary)
+                                ZStack {
+                                    if lang == .system {
+                                        Text("跟随系统").hidden().accessibilityHidden(true)
+                                    }
+                                    Text(languageTitle(lang))
+                                        .foregroundStyle(selected ? Color.white : Color.primary)
+                                }
+                                    .font(.system(size: 11.5, weight: .medium, design: .rounded))
                                     .padding(.horizontal, 10)
                                     .frame(height: 24)
                                     .background(
@@ -464,6 +492,7 @@ struct ScreenCareControlView: View {
                                     )
                             }
                             .buttonStyle(.plain)
+                            .layoutProbe("settings.language.\(lang.rawValue)", value: languageTitle(lang))
                         }
                     }
                 }
@@ -476,19 +505,14 @@ struct ScreenCareControlView: View {
                         Text(zh ? "登录时启动" : "Launch at Login")
                             .font(.system(size: 13, weight: .medium))
                             .foregroundStyle(.primary)
-                        Text(
+                        settingsCaption(
                             controller.loginFeedback
                                 ?? (controller.needsLoginItemsApproval
                                     ? (zh ? "等待在“系统设置 › 登录项”中批准" : "Waiting for approval in System Settings › Login Items")
-                                    : (zh ? "开机后在菜单栏随时可用" : "Keep Screen Care ready in the menu bar after sign-in"))
+                                    : (zh ? "开机后在菜单栏随时可用" : "Keep Screen Care ready in the menu bar after sign-in")),
+                            anchor: "settings.loginCaption",
+                            warning: controller.loginFeedback != nil || controller.needsLoginItemsApproval
                         )
-                        .font(.system(size: 11.5, weight: .regular))
-                        .foregroundStyle(
-                            (controller.loginFeedback != nil || controller.needsLoginItemsApproval)
-                                ? Color.orange
-                                : Color.secondary
-                        )
-                        .lineLimit(1)
                     }
                     Spacer(minLength: 8)
                     Toggle("Launch at Login", isOn: loginBinding)
@@ -505,12 +529,18 @@ struct ScreenCareControlView: View {
                     ) {
                         controller.openLoginItemsSettings()
                     }
+                    .layoutProbe("settings.loginLink")
+                } else {
+                    Color.clear.frame(width: 0, height: ScreenCarePillButton.compactHeight)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
                 }
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 13)
             .frame(maxWidth: .infinity, alignment: .leading)
             .modifier(ScreenCareCardModifier(cornerRadius: 16))
+            .layoutProbe("settings.startupCard")
 
             // Card 3: Care Tip & Support / Privacy
             VStack(alignment: .leading, spacing: 8) {
@@ -526,6 +556,7 @@ struct ScreenCareControlView: View {
                 .font(.system(size: 11.5, weight: .regular))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+                .layoutProbe("settings.tipsText")
 
                 HStack(spacing: 8) {
                     ScreenCarePillButton(
@@ -535,6 +566,7 @@ struct ScreenCareControlView: View {
                     ) {
                         NSWorkspace.shared.open(Self.supportURL)
                     }
+                    .layoutProbe("settings.support")
                     ScreenCarePillButton(
                         title: zh ? "隐私政策" : "Privacy Policy",
                         prominent: false,
@@ -542,16 +574,29 @@ struct ScreenCareControlView: View {
                     ) {
                         NSWorkspace.shared.open(Self.privacyURL)
                     }
+                    .layoutProbe("settings.privacy")
                     Spacer(minLength: 0)
                 }
+                .layoutProbe("settings.links")
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 13)
             .frame(maxWidth: .infinity, alignment: .leading)
             .modifier(ScreenCareCardModifier(cornerRadius: 16))
-
-            Spacer(minLength: 0)
+            .layoutProbe("settings.tipsCard")
         }
+    }
+
+    private func settingsCaption(_ text: String, anchor: String, warning: Bool = false) -> some View {
+        Text(text)
+            .font(.system(size: 11.5, weight: .regular))
+            .foregroundStyle(warning ? Color.orange : Color.secondary)
+            .lineLimit(2)
+            .fixedSize(horizontal: false, vertical: true)
+            .layoutProbe("\(anchor).text", value: text)
+            .frame(height: Self.settingsCaptionHeight, alignment: .top)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .layoutProbe(anchor)
     }
 
     private func languageTitle(_ lang: AppLanguage) -> String {
@@ -578,6 +623,11 @@ struct ScreenCareOverlayView: View {
     @ObservedObject var controller: ScreenCareController
     let showsHUD: Bool
 
+    private static let hudBottomInset: CGFloat = 42
+    private static let hudHorizontalInset: CGFloat = 16
+    private static let hudTimerTextWidth: CGFloat = 120
+    private static let hudSubtitleHeight: CGFloat = 14
+
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var zh: Bool { controller.isChinese }
 
@@ -600,9 +650,9 @@ struct ScreenCareOverlayView: View {
                     VStack {
                         Spacer()
                         floatingHUD(session: session)
-                            .padding(.bottom, 42)
+                            .padding(.bottom, Self.hudBottomInset)
                     }
-                    .transition(.opacity.combined(with: .scale(scale: 0.96)))
+                    .transition(.identity)
                 } else {
                     VStack {
                         Spacer()
@@ -613,12 +663,12 @@ struct ScreenCareOverlayView: View {
                         )
                         .font(.system(size: 12, weight: .medium, design: .rounded))
                         .foregroundStyle(surface.usesLightForeground ? Color.white.opacity(0.32) : Color.black.opacity(0.34))
+                        .layoutProbe("hud.showHint")
                         .padding(.bottom, 26)
                     }
                 }
             }
         }
-        .animation(reduceMotion ? nil : .smooth(duration: 0.2), value: session?.controlsVisible ?? true)
     }
 
     @ViewBuilder
@@ -637,103 +687,128 @@ struct ScreenCareOverlayView: View {
 
     private func floatingHUDContent(session: ScreenCareSession) -> some View {
         let darkHUD = session.surface.usesLightForeground
-        let now = ProcessInfo.processInfo.systemUptime
-        let seconds = session.remainingSeconds(at: now) ?? session.elapsedSeconds(at: now)
-        let fraction = session.remainingFraction(at: now)
 
-        return HStack(spacing: 14) {
-                // Continuous mini countdown orb
-                HStack(spacing: 10) {
-                    ZStack {
-                        Circle()
-                            .stroke(Color.primary.opacity(0.14), lineWidth: 3)
-                        if let fraction {
-                            Circle()
-                                .trim(from: 0, to: fraction)
-                                .stroke(
-                                    LinearGradient(
-                                        colors: [Color.cyan, Color.blue],
-                                        startPoint: .topLeading,
-                                        endPoint: .bottomTrailing
-                                    ),
-                                    style: StrokeStyle(lineWidth: 3, lineCap: .round)
-                                )
-                                .rotationEffect(.degrees(-90))
-                        } else {
-                            Image(systemName: "sparkles")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(Color.accentColor)
-                        }
-                    }
-                    .frame(width: 28, height: 28)
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 14) {
+                hudTimer(session: session)
+                Divider().frame(height: 28)
+                hudSwatches(session: session)
+                Divider().frame(height: 28)
+                hudActions(spacing: 14)
+            }
+            .modifier(ScreenCareHUDChrome(dark: darkHUD, compact: false))
+            .layoutProbe("hud.panel", value: "wide")
+            .fixedSize(horizontal: true, vertical: false)
 
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(ScreenCareSession.formatClock(seconds: seconds))
-                            .font(.system(size: 18, weight: .medium, design: .rounded).monospacedDigit())
-                            .foregroundStyle(.primary)
-                            .contentTransition(.numericText(countsDown: session.deadline != nil))
-
-                        Text(hudSubtitle(session: session))
-                            .font(.system(size: 10.5, weight: .medium))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
-                }
-
-                Divider()
-                    .frame(height: 28)
-
-                // Live surface swatches (Primary + RGB pixel check)
-                HStack(spacing: 7) {
-                    ForEach(InspectionSurface.allCases) { surface in
-                        let selected = session.surface == surface
-                        Button {
-                            controller.selectSurface(surface)
-                        } label: {
-                            SurfaceDotSwatch(surface: surface, selected: selected)
-                        }
-                        .buttonStyle(.plain)
-                        .help(surface.title(isChinese: zh))
-                        .accessibilityLabel(surface.title(isChinese: zh))
-                    }
-                }
-
-                Divider()
-                    .frame(height: 28)
-
-                // Hide controls button
-                ScreenCareCircleButton(
-                    systemName: "eye.slash",
-                    accessibilityLabel: zh ? "隐藏控制栏" : "Hide Controls"
-                ) {
-                    controller.setControlsVisible(false)
-                }
-                .help(zh ? "隐藏控制栏以便整屏擦拭" : "Hide controls while wiping")
-
-                // Immediate Exit button
-                ScreenCarePillButton(
-                    title: zh ? "结束清洁 (Esc)" : "End Cleaning (Esc)",
-                    prominent: true,
-                    compact: true
-                ) {
-                    controller.endCleaning(completed: false)
+            VStack(spacing: 8) {
+                hudSwatches(session: session)
+                HStack(spacing: 12) {
+                    hudTimer(session: session)
+                    hudActions(spacing: 12)
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 11)
-            .background(
-                Capsule(style: .circular)
-                    .fill(darkHUD ? AnyShapeStyle(.ultraThinMaterial) : AnyShapeStyle(.regularMaterial))
-            )
-            .overlay(
-                Capsule(style: .circular)
-                    .strokeBorder(
-                        Color.white.opacity(darkHUD ? 0.24 : 0.45),
-                        lineWidth: 0.9
-                    )
-            )
-            .shadow(color: Color.black.opacity(darkHUD ? 0.45 : 0.18), radius: 22, y: 10)
-            .environment(\.colorScheme, darkHUD ? .dark : .light)
+            .modifier(ScreenCareHUDChrome(dark: darkHUD, compact: true))
+            .layoutProbe("hud.panel", value: "compact")
+            .fixedSize(horizontal: true, vertical: false)
+        }
+        .padding(.horizontal, Self.hudHorizontalInset)
+        .environment(\.colorScheme, darkHUD ? .dark : .light)
+    }
+
+    private func hudTimer(session: ScreenCareSession) -> some View {
+        let now = controller.sessionTime
+        let seconds = session.remainingSeconds(at: now) ?? session.elapsedSeconds(at: now)
+        let clock = ScreenCareSession.formatClock(seconds: seconds)
+        let subtitle = hudSubtitle(session: session)
+
+        return HStack(spacing: 10) {
+            ZStack {
+                Circle()
+                    .stroke(Color.primary.opacity(0.14), lineWidth: 3)
+                if let fraction = session.remainingFraction(at: now) {
+                    Circle()
+                        .trim(from: 0, to: fraction)
+                        .stroke(
+                            LinearGradient(
+                                colors: [Color.cyan, Color.blue],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            ),
+                            style: StrokeStyle(lineWidth: 3, lineCap: .round)
+                        )
+                        .rotationEffect(.degrees(-90))
+                } else {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Color.accentColor)
+                }
+            }
+            .frame(width: 28, height: 28)
+            .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text(clock)
+                    .font(.system(size: 18, weight: .medium, design: .rounded).monospacedDigit())
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .contentTransition(.numericText(countsDown: session.deadline != nil))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityLabel(clock)
+                    .layoutProbe("hud.clock", value: clock)
+
+                Text(subtitle)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .frame(height: Self.hudSubtitleHeight)
+                    .accessibilityLabel(subtitle)
+                    .layoutProbe("hud.subtitle", value: subtitle)
+            }
+            .frame(width: Self.hudTimerTextWidth)
+        }
+    }
+
+    private func hudSwatches(session: ScreenCareSession) -> some View {
+        HStack(spacing: 7) {
+            ForEach(InspectionSurface.allCases) { surface in
+                let title = surface.title(isChinese: zh)
+                let selected = session.surface == surface
+                Button {
+                    controller.selectSurface(surface)
+                } label: {
+                    SurfaceDotSwatch(surface: surface, selected: selected)
+                }
+                .buttonStyle(.plain)
+                .help(title)
+                .accessibilityLabel(title)
+                .accessibilityAddTraits(selected ? .isSelected : [])
+                .layoutProbe("hud.swatch.\(surface.rawValue)", value: selected ? "selected" : nil)
+            }
+        }
+    }
+
+    private func hudActions(spacing: CGFloat) -> some View {
+        HStack(spacing: spacing) {
+            ScreenCareCircleButton(
+                systemName: "eye.slash",
+                accessibilityLabel: zh ? "隐藏控制栏" : "Hide Controls"
+            ) {
+                controller.setControlsVisible(false)
+            }
+            .help(zh ? "隐藏控制栏以便整屏擦拭" : "Hide controls while wiping")
+            .layoutProbe("hud.hide")
+
+            ScreenCarePillButton(
+                title: zh ? "结束清洁 (Esc)" : "End Cleaning (Esc)",
+                prominent: true,
+                compact: true,
+                sizingTitle: "End Cleaning (Esc)"
+            ) {
+                controller.endCleaning(completed: false)
+            }
+            .layoutProbe("hud.exit")
+        }
     }
 
     private func hudSubtitle(session: ScreenCareSession) -> String {
@@ -743,6 +818,32 @@ struct ScreenCareOverlayView: View {
                 : "\(session.absorbedKeyCount) \(session.absorbedKeyCount == 1 ? "key" : "keys") ignored"
         }
         return session.surface.title(isChinese: zh)
+    }
+}
+
+private struct ScreenCareHUDChrome: ViewModifier {
+    let dark: Bool
+    let compact: Bool
+
+    func body(content: Content) -> some View {
+        content.padding(.horizontal, 16)
+            .padding(.vertical, 11)
+            .background { chrome }
+            .shadow(color: Color.black.opacity(dark ? 0.45 : 0.18), radius: 22, y: 10)
+    }
+
+    @ViewBuilder
+    private var chrome: some View {
+        if compact {
+            chrome(in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+        } else {
+            chrome(in: Capsule(style: .circular))
+        }
+    }
+
+    private func chrome(in shape: some InsettableShape) -> some View {
+        shape.fill(dark ? AnyShapeStyle(.ultraThinMaterial) : AnyShapeStyle(.regularMaterial))
+            .overlay(shape.strokeBorder(Color.white.opacity(dark ? 0.24 : 0.45), lineWidth: 0.9))
     }
 }
 
@@ -967,9 +1068,12 @@ private struct ScreenCareGlassCircleModifier: ViewModifier {
 }
 
 private struct ScreenCarePillButton: View {
+    static let compactHeight: CGFloat = 32
+
     let title: String
     let prominent: Bool
     var compact: Bool = false
+    var sizingTitle: String? = nil
     let action: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
@@ -978,16 +1082,27 @@ private struct ScreenCarePillButton: View {
 
     var body: some View {
         Button(action: action) {
-            Text(title)
-                .font(.system(size: compact ? 12.5 : 14, weight: .semibold, design: .rounded))
+            ZStack {
+                if let sizingTitle {
+                    pillText(sizingTitle).hidden().accessibilityHidden(true)
+                }
+                pillText(title)
+            }
                 .foregroundStyle(prominent ? AnyShapeStyle(Color.white) : AnyShapeStyle(.primary))
                 .padding(.horizontal, compact ? 14 : 20)
-                .frame(height: compact ? 32 : 42)
+                .frame(height: compact ? Self.compactHeight : 42)
                 .contentShape(Capsule())
                 .modifier(ScreenCareGlassPillModifier(prominent: prominent, hovered: hovered))
         }
         .buttonStyle(.plain)
         .onHover { hovered = $0 }
+    }
+
+    private func pillText(_ title: String) -> some View {
+        Text(title)
+            .font(.system(size: compact ? 12.5 : 14, weight: .semibold, design: .rounded))
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
     }
 }
 

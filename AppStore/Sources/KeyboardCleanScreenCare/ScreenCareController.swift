@@ -18,7 +18,7 @@ final class ScreenCareController: ObservableObject {
 
     @Published private(set) var activeSession: ScreenCareSession?
     @Published var isShowingSettings = false
-    @Published private(set) var loginStatus: SMAppService.Status = SMAppService.mainApp.status
+    @Published private(set) var loginStatus: SMAppService.Status
     @Published private(set) var loginFeedback: String?
 
     typealias ExpirationTimerCancel = () -> Void
@@ -33,6 +33,8 @@ final class ScreenCareController: ObservableObject {
     private let clock: () -> TimeInterval
     private let isAppActive: @MainActor () -> Bool
     private let scheduleExpirationTimer: ExpirationTimerScheduler
+    private let readLoginStatus: () -> SMAppService.Status
+    private let writeLoginRegistration: (Bool) throws -> Void
     private var activeTargetDisplayIDs: Set<UInt32> = []
     private var activeTargetSnapshot: [DisplayDescriptor] = []
     private var overlayPresented = false
@@ -42,6 +44,8 @@ final class ScreenCareController: ObservableObject {
     private var expirationTimerCancel: ExpirationTimerCancel?
     private var localKeyMonitor: Any?
     private var keepDisplayAwake: NSObjectProtocol?
+
+    var sessionTime: TimeInterval { clock() }
 
     var isCleaning: Bool { activeSession != nil }
     var hasActiveExpirationTimer: Bool { expirationTimerCancel != nil }
@@ -64,12 +68,23 @@ final class ScreenCareController: ObservableObject {
         settingsStore: ScreenCareSettingsStore = ScreenCareSettingsStore(),
         clock: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
         isAppActive: @escaping @MainActor () -> Bool = { NSApp.isActive },
-        scheduleExpirationTimer: @escaping ExpirationTimerScheduler = ScreenCareController.defaultExpirationTimerScheduler
+        scheduleExpirationTimer: @escaping ExpirationTimerScheduler = ScreenCareController.defaultExpirationTimerScheduler,
+        readLoginStatus: @escaping () -> SMAppService.Status = { SMAppService.mainApp.status },
+        writeLoginRegistration: @escaping (Bool) throws -> Void = { enabled in
+            if enabled {
+                try SMAppService.mainApp.register()
+            } else {
+                try SMAppService.mainApp.unregister()
+            }
+        }
     ) {
         self.settingsStore = settingsStore
         self.clock = clock
         self.isAppActive = isAppActive
         self.scheduleExpirationTimer = scheduleExpirationTimer
+        self.readLoginStatus = readLoginStatus
+        self.writeLoginRegistration = writeLoginRegistration
+        self.loginStatus = readLoginStatus()
 
         let loaded = settingsStore.load()
         self.selectedSurface = loaded.defaultSurface
@@ -165,7 +180,7 @@ final class ScreenCareController: ObservableObject {
     }
 
     func refreshLoginStatus(clearFeedback: Bool = true) {
-        loginStatus = SMAppService.mainApp.status
+        loginStatus = readLoginStatus()
         if clearFeedback, loginStatus != .requiresApproval {
             loginFeedback = nil
         }
@@ -175,11 +190,7 @@ final class ScreenCareController: ObservableObject {
         loginFeedback = nil
         var didFail = false
         do {
-            if enabled {
-                try SMAppService.mainApp.register()
-            } else {
-                try SMAppService.mainApp.unregister()
-            }
+            try writeLoginRegistration(enabled)
         } catch {
             didFail = true
             loginFeedback = isChinese
