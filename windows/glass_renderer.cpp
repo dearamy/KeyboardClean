@@ -1097,21 +1097,26 @@ void GlassRenderer::resetWinRtCompTree() {
     surfaceVisualHidden_ = false;
 }
 
+bool GlassRenderer::shouldAbortPresentation() {
+    if (!hwnd_ || quitObserved_) return true;
+
+    // A pending send can interrupt a posted-only peek. Allow sent callbacks under
+    // the caller's reentrancy guard and leave queued messages for the owning loop.
+    // PostQuitMessage is synthesized only after earlier posted messages are gone.
+    MSG quitMsg{};
+    if (PeekMessageW(&quitMsg, nullptr, WM_QUIT, WM_QUIT,
+                     PM_NOREMOVE | PM_QS_POSTMESSAGE | PM_QS_SENDMESSAGE) != FALSE) {
+        quitObserved_ = true;
+    }
+    return !hwnd_ || quitObserved_;
+}
+
 bool GlassRenderer::commitWinRtComposition() {
-    if (simulateCommitFailureForTest_) return false;
     if (!hwnd_ || quitObserved_ || committingComposition_ || !compositor_) return false;
-    const auto observePendingQuit = [&]() -> bool {
-        MSG quitMsg{};
-        if (PeekMessageW(&quitMsg, nullptr, WM_QUIT, WM_QUIT, PM_NOREMOVE | PM_QS_POSTMESSAGE) != FALSE) {
-            quitObserved_ = true;
-            return true;
-        }
-        return false;
-    };
-    if (observePendingQuit()) {
+    ScopedBoolFlag commitGuard(committingComposition_);
+    if (shouldAbortPresentation() || simulateCommitFailureForTest_) {
         return false;
     }
-    ScopedBoolFlag commitGuard(committingComposition_);
 
     ComPtr<WUC::ICompositor5> comp5;
     if (FAILED(compositor_->QueryInterface(IID_PPV_ARGS(comp5.put()))) || !comp5) {
@@ -1136,7 +1141,7 @@ bool GlassRenderer::commitWinRtComposition() {
     const DWORD selfTid = GetCurrentThreadId();
     const ULONGLONG deadline = GetTickCount64() + kWinRtCommitTimeoutMs;
     for (;;) {
-        if (observePendingQuit()) {
+        if (shouldAbortPresentation()) {
             return false;
         }
         if (WaitForSingleObject(handler->event(), 0) == WAIT_OBJECT_0) {
@@ -1162,7 +1167,7 @@ bool GlassRenderer::commitWinRtComposition() {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
                 dispatched = true;
-                if (!hwnd_ || quitObserved_ || observePendingQuit()) {
+                if (shouldAbortPresentation()) {
                     return false;
                 }
                 if (WaitForSingleObject(handler->event(), 0) == WAIT_OBJECT_0
@@ -1170,7 +1175,7 @@ bool GlassRenderer::commitWinRtComposition() {
                     break;
                 }
             }
-            if (!hwnd_ || quitObserved_ || observePendingQuit()) {
+            if (shouldAbortPresentation()) {
                 return false;
             }
             if (WaitForSingleObject(handler->event(), 0) == WAIT_OBJECT_0
@@ -1179,7 +1184,7 @@ bool GlassRenderer::commitWinRtComposition() {
             }
         }
 
-        if (!hwnd_ || quitObserved_ || observePendingQuit()) {
+        if (shouldAbortPresentation()) {
             return false;
         }
         if (WaitForSingleObject(handler->event(), 0) == WAIT_OBJECT_0) {
@@ -1198,7 +1203,7 @@ bool GlassRenderer::commitWinRtComposition() {
         }
     }
 
-    if (!hwnd_ || quitObserved_ || observePendingQuit()) {
+    if (shouldAbortPresentation()) {
         return false;
     }
     if (WaitForSingleObject(handler->event(), 0) != WAIT_OBJECT_0) {
@@ -1213,7 +1218,8 @@ bool GlassRenderer::commitWinRtComposition() {
     if (simulateFlushFailureForTest_) {
         return false;
     }
-    return SUCCEEDED(DwmFlush());
+    const HRESULT flushResult = DwmFlush();
+    return !shouldAbortPresentation() && SUCCEEDED(flushResult);
 }
 
 void GlassRenderer::dropMonitorBackdrop() {
@@ -1973,10 +1979,12 @@ void GlassRenderer::invalidateWindowBackdrop() {
 bool GlassRenderer::clearPresentedFrame() {
     if (!hwnd_ || quitObserved_ || clearingPresentedFrame_ || committingComposition_) return false;
     ScopedBoolFlag clearGuard(clearingPresentedFrame_);
+    if (shouldAbortPresentation()) return false;
 
     setBackdropCaptureActive(false);
     invalidateBackdropCapture(true);
     invalidateWindowBackdrop();
+    if (shouldAbortPresentation()) return false;
 
     bool retired = true;
     if (!useGdiFallback_) {
@@ -1987,6 +1995,7 @@ bool GlassRenderer::clearPresentedFrame() {
             if (FAILED(swapChain_->Present(0, 0))) {
                 retired = false;
             }
+            if (shouldAbortPresentation()) return false;
 
             if (retired && useWinRtComp_) {
                 const auto hideVisual = [](IUnknown* unk) -> bool {
@@ -2022,25 +2031,20 @@ bool GlassRenderer::clearPresentedFrame() {
             }
         }
 
-        if (!hwnd_ || quitObserved_) {
+        if (shouldAbortPresentation()) {
             return false;
         }
 
-        if (!retired && !forceGdiAfterLoss_) {
-            if (createGpuPipeline()) {
-                if (useWinRtComp_) {
-                    retired = commitWinRtComposition();
-                } else if (dcompDevice_) {
-                    BOOL valid = FALSE;
-                    retired = SUCCEEDED(dcompDevice_->CheckDeviceState(&valid)) && valid
-                        && SUCCEEDED(dcompDevice_->Commit())
-                        && SUCCEEDED(dcompDevice_->WaitForCommitCompletion());
-                }
+        if (!retired && !forceGdiAfterLoss_ && createGpuPipeline()) {
+            if (shouldAbortPresentation()) return false;
+            if (useWinRtComp_) {
+                retired = commitWinRtComposition();
+            } else if (dcompDevice_) {
+                BOOL valid = FALSE;
+                retired = SUCCEEDED(dcompDevice_->CheckDeviceState(&valid)) && valid
+                    && SUCCEEDED(dcompDevice_->Commit())
+                    && SUCCEEDED(dcompDevice_->WaitForCommitCompletion());
             }
-        }
-
-        if (!hwnd_ || quitObserved_) {
-            return false;
         }
     } else {
         if (!hwnd_) {
@@ -2058,6 +2062,7 @@ bool GlassRenderer::clearPresentedFrame() {
                     gdiAddedLayeredStyle_ = true;
                 }
             }
+            if (shouldAbortPresentation()) return false;
             if (!layeredReady || SetLayeredWindowAttributes(hwnd_, 0, kGdiHiddenAlpha, LWA_ALPHA) == FALSE) {
                 retired = false;
             } else {
@@ -2069,7 +2074,7 @@ bool GlassRenderer::clearPresentedFrame() {
         }
     }
 
-    if (!retired) {
+    if (shouldAbortPresentation() || !retired) {
         return false;
     }
     committedBackdropGeom_ = {};

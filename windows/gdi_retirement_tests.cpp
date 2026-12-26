@@ -197,6 +197,7 @@ constexpr BYTE kHiddenAlpha = 0;
 constexpr BYTE kOpaqueAlpha = 255;
 constexpr std::uint32_t kExpectedClearCount = 1;
 constexpr int kTestQuitExitCode = 73;
+constexpr UINT kGdiQuitTestPostedMessage = WM_APP + 1;
 constexpr int kMaxPumpMessages = 64;
 constexpr UINT kShowWindowFlags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
 constexpr UINT kHideWindowFlags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_HIDEWINDOW;
@@ -907,6 +908,25 @@ void testGdiFallbackRetirementLifecycle() {
                "Fresh GDI frame pixel at sample coordinate must match dark slabWashMid");
     }
 
+    // A queued thread message stays observable even with other posted work ahead of it.
+    expect(PostMessageW(hwnd, kGdiQuitTestPostedMessage, 0, 0) != FALSE,
+           "GDI quit test could not post a window message");
+    expect(PostThreadMessageW(GetCurrentThreadId(), WM_QUIT, kTestQuitExitCode, 0) != FALSE,
+           "GDI quit test could not queue WM_QUIT");
+    MSG quitMsg{};
+    expect(!renderer.clearPresentedFrame(), "GDI clear must abort when WM_QUIT is observable");
+    expect(renderer.hasPresentedFrame() && renderer.presentedFrameClearCount() == kExpectedClearCount,
+           "Aborted GDI clear must preserve the frame and clear count");
+    expectLayeredAlpha(hwnd, kOpaqueAlpha, "Aborted GDI clear must keep LWA_ALPHA == 255");
+    expect(!renderer.render(darkVm, layout), "GDI render must stop after observing WM_QUIT");
+    expect(PeekMessageW(&quitMsg, hwnd, kGdiQuitTestPostedMessage, kGdiQuitTestPostedMessage,
+                        PM_REMOVE) != FALSE
+               && quitMsg.hwnd == hwnd && quitMsg.message == kGdiQuitTestPostedMessage,
+           "Aborted GDI clear must leave the posted window message queued");
+    expect(PeekMessageW(&quitMsg, nullptr, WM_QUIT, WM_QUIT, PM_REMOVE) != FALSE
+               && quitMsg.message == WM_QUIT && static_cast<int>(quitMsg.wParam) == kTestQuitExitCode,
+           "Aborted GDI clear must preserve WM_QUIT and its exit code");
+
     // Shutdown must strip the WS_EX_LAYERED style added for GDI retirement.
     renderer.shutdown();
     expect((GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_LAYERED) == 0,
@@ -921,7 +941,7 @@ void testGdiFallbackRetirementLifecycle() {
            "clearPresentedFrame after shutdown must return false safely");
 }
 
-void testWinRtCommitPreservesWmQuit() {
+void testWinRtClearPreservesWmQuit() {
     std::exception_ptr threadError;
     std::thread worker([&]() {
         try {
@@ -929,8 +949,10 @@ void testWinRtCommitPreservesWmQuit() {
 
             HINSTANCE instance = GetModuleHandleW(nullptr);
             ScopedWindowClass registeredWindowClass(instance, testWindowProc, kWinRtTestWindowClassName);
+            // Keep asynchronous taskbar button notifications out of this thread's quit test.
+            constexpr DWORD kWinRtQuitTestExStyle = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
             ScopedHwnd window(CreateWindowExW(
-                0,
+                kWinRtQuitTestExStyle,
                 kWinRtTestWindowClassName,
                 kWinRtTestWindowTitle,
                 WS_POPUP,
@@ -970,17 +992,23 @@ void testWinRtCommitPreservesWmQuit() {
             expect(renderer.render(lightVm, layout), "Initial WinRT render failed");
             expect(renderer.hasPresentedFrame(), "hasPresentedFrame must be true after WinRT render");
 
+            // Drain startup and render messages before requesting a synthesized WM_QUIT.
+            pumpMessages();
             PostQuitMessage(kTestQuitExitCode);
+            MSG quitMsg{};
+            expect(PeekMessageW(&quitMsg, nullptr, WM_QUIT, WM_QUIT, PM_NOREMOVE) != FALSE
+                       && quitMsg.message == WM_QUIT && static_cast<int>(quitMsg.wParam) == kTestQuitExitCode,
+                   "WinRT quit test requires an observable WM_QUIT before clearing");
             const bool cleared = renderer.clearPresentedFrame();
             expect(!cleared, "clearPresentedFrame must return false when WM_QUIT is pending");
             expect(renderer.hasPresentedFrame(),
-                   "hasPresentedFrame must remain true when WinRT commit aborts due to pending WM_QUIT");
+                   "hasPresentedFrame must remain true when WinRT clear aborts due to pending WM_QUIT");
             expect(renderer.presentedFrameClearCount() == 0,
-                   "presentedFrameClearCount must remain 0 when WinRT commit aborts due to pending WM_QUIT");
+                   "presentedFrameClearCount must remain 0 when WinRT clear aborts due to pending WM_QUIT");
             expect(!renderer.render(lightVm, layout),
                    "render must fail closed once WM_QUIT has been observed");
 
-            MSG quitMsg{};
+            quitMsg = {};
             expect(PeekMessageW(&quitMsg, nullptr, WM_QUIT, WM_QUIT, PM_REMOVE) != FALSE,
                    "Pending WM_QUIT must be preserved in the thread message queue");
             expect(quitMsg.message == WM_QUIT,
@@ -989,7 +1017,7 @@ void testWinRtCommitPreservesWmQuit() {
                    "Preserved WM_QUIT wParam must match kTestQuitExitCode");
 
             renderer.shutdown();
-            std::cout << "WinRT commit WM_QUIT preservation test passed on active WinRT composition path.\n";
+            std::cout << "WinRT clear WM_QUIT preservation test passed on active WinRT composition path.\n";
         } catch (...) {
             threadError = std::current_exception();
         }
@@ -3845,7 +3873,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         testGdiFallbackRetirementLifecycle();
-        testWinRtCommitPreservesWmQuit();
+        testWinRtClearPreservesWmQuit();
         testWinRtFrostedHostBackdropLifecycle();
         testAppMessageLoopPutBrushRecovery();
         testProductionWinRtEffectGraphParityWithWarp();

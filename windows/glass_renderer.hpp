@@ -244,6 +244,7 @@ private:
     bool createWinRtBackdropTree(IDXGIDevice* dxgiDevice);
     void resetWinRtCompTree();
     void clearPendingHostBackdropEffect();
+    [[nodiscard]] bool shouldAbortPresentation();
     [[nodiscard]] bool commitWinRtComposition();
     bool createLegacyDCompTree(IDXGIDevice* dxgiDevice);
     [[nodiscard]] bool backdropGeometryChanged(const GlassLayout& layout) const noexcept;
