@@ -358,6 +358,8 @@ bool isDesktopShellWindow(HWND hwnd) {
         || name == L"NotifyIconOverflowWindow";
 }
 
+constexpr UINT kHudTopmostFlags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+
 void hideWindowNoActivate(HWND hwnd, bool dropTopMost) {
     if (!hwnd) return;
     const UINT flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_HIDEWINDOW
@@ -2589,7 +2591,8 @@ void App::show(WindowRevealMode revealMode, MonitorFollow follow, HMONITOR prefe
 
         const HWND zOrder = isHud ? HWND_TOPMOST : HWND_NOTOPMOST;
         SetWindowPos(window_, zOrder, 0, 0, 0, 0,
-                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                     isHud ? (kHudTopmostFlags | SWP_SHOWWINDOW)
+                           : (SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW));
 
         if (!stillOwnsAndValid()) {
             outcome = PreFinishOutcome::aborted;
@@ -2765,8 +2768,7 @@ void App::executeRevealAction(std::uint64_t gen, std::uint64_t armId) {
             BOOL promoted = FALSE;
             {
                 ScopedRenderSuppress suppress(suppressingRender_);
-                promoted = SetWindowPos(window_, HWND_TOPMOST, 0, 0, 0, 0,
-                                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                promoted = SetWindowPos(window_, HWND_TOPMOST, 0, 0, 0, 0, kHudTopmostFlags);
             }
             if (!stillOwnsValidBeforeDeadline()) return;
             if (promoted != FALSE) {
@@ -3583,8 +3585,7 @@ void App::repositionOrVerifyLockedHud(HMONITOR preferredMonitor) {
             clampWindowToMonitor(currentMon, nullptr, false);
         }
         if (stillSameLocked()) {
-            SetWindowPos(window_, HWND_TOPMOST, 0, 0, 0, 0,
-                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            SetWindowPos(window_, HWND_TOPMOST, 0, 0, 0, 0, kHudTopmostFlags);
             if (showsVeil(activeTargets_) && veil_ && IsWindowVisible(veil_)
                 && GetWindow(window_, GW_HWNDNEXT) != veil_) {
                 SetWindowPos(veil_, window_, 0, 0, 0, 0,
@@ -5083,8 +5084,7 @@ void App::applyWorkerSnapshot(SnapshotSyncMode mode) {
                             positionedSessionId_ = shownSid;
                         }
                         if (secondsChanged) {
-                            SetWindowPos(window_, HWND_TOPMOST, 0, 0, 0, 0,
-                                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                            SetWindowPos(window_, HWND_TOPMOST, 0, 0, 0, 0, kHudTopmostFlags);
                         }
                         if (showsVeil(activeTargets_) && !isVeilSettleActiveForCurrentSession()) {
                             syncVeil(true);

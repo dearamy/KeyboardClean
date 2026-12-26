@@ -34,6 +34,7 @@ using Clock = std::chrono::steady_clock;
 
 namespace {
 int keys = 0, clicks = 0, rolls = 0, leakedK = 0, conflictHotkeys = 0;
+constexpr wchar_t kInputProbeClass[] = L"KeyboardClean.DesktopTest";
 constexpr WORD probeKey = VK_F9;
 constexpr WORD cleanChord[]{VK_LCONTROL, VK_LMENU, VK_LSHIFT, 'K'};
 constexpr WORD customChord[]{VK_LCONTROL, VK_LSHIFT, 'L'};
@@ -92,6 +93,12 @@ LRESULT CALLBACK probeProc(HWND window, UINT message, WPARAM w, LPARAM l) {
     if (message == WM_LBUTTONDOWN) ++clicks;
     if (message == WM_MOUSEWHEEL) ++rolls;
     return DefWindowProcW(window, message, w, l);
+}
+
+HWND createInputProbe(DWORD exStyle) {
+    return CreateWindowExW(exStyle, kInputProbeClass, L"KeyboardClean input verification",
+                         WS_OVERLAPPEDWINDOW, 20, 50, 320, 210, nullptr, nullptr,
+                         GetModuleHandleW(nullptr), nullptr);
 }
 
 void pump() {
@@ -755,12 +762,39 @@ bool ready(HWND window) {
         && IsWindowEnabled(GetDlgItem(window, clean::startButton));
 }
 
-LRESULT queryState(HWND window, clean::TestStateQuery q) {
+LRESULT sendMessageChecked(HWND window, UINT msg, WPARAM w, LPARAM l, const char* err) {
+    constexpr auto kMessageTimeout = 2000ms;
+    if (msg == WM_COMMAND || msg == clean::trayMessage
+        || (msg == clean::queryTestStateMessage && w == clean::queryVeilVisible)) {
+        // These handlers can call IVirtualDesktopManager. Synchronous cross-thread sends
+        // can fail that COM call with RPC_E_CANTCALLOUT_ININPUTSYNCCALL.
+        // Callbacks run on the sending thread. Ignore late replies after a timeout.
+        static thread_local ULONG_PTR request = 0;
+        static thread_local std::optional<LRESULT> reply;
+        reply.reset();
+        require(SendMessageCallbackW(window, msg, w, l, [](HWND, UINT, ULONG_PTR id, LRESULT value) {
+            if (id == request) reply = value;
+        }, ++request) != FALSE, err);
+        require(until([] { return reply.has_value(); }, kMessageTimeout, kFastStatePollInterval), err);
+        return *reply;
+    }
     DWORD_PTR result = 0;
-    require(SendMessageTimeoutW(window, clean::queryTestStateMessage, q, 0,
-                                SMTO_ABORTIFHUNG, 2000, &result) != 0,
-            "KeyboardClean did not answer test state query");
+    require(SendMessageTimeoutW(window, msg, w, l, SMTO_ABORTIFHUNG,
+                                static_cast<UINT>(kMessageTimeout.count()), &result) != 0, err);
     return static_cast<LRESULT>(result);
+}
+
+LRESULT queryState(HWND window, clean::TestStateQuery q) {
+    return sendMessageChecked(window, clean::queryTestStateMessage, q, 0,
+                              "KeyboardClean did not answer test state query");
+}
+
+bool preparingHudPresented(HWND hud) {
+    // The hidden controls already have text while desktop placement may still
+    // temporarily demote the window. Exercise commands on the first visible frame.
+    return IsWindowVisible(hud) && hasText(hud, clean::statusText, L"Release ")
+        && queryState(hud, clean::queryPendingRevealActive) == 0
+        && queryState(hud, clean::queryHasPresentedFrame) == 1;
 }
 
 HWND waitForVeilSettled(IVirtualDesktopManager* vdm, HWND hud, const char* failureMessage) {
@@ -777,11 +811,6 @@ HWND waitForVeilSettled(IVirtualDesktopManager* vdm, HWND hud, const char* failu
         return false;
     }, kVeilSettleWaitTimeout), failureMessage);
     return settledVeil;
-}
-
-void sendMessageChecked(HWND window, UINT msg, WPARAM w, LPARAM l, const char* err) {
-    DWORD_PTR ignored = 0;
-    require(SendMessageTimeoutW(window, msg, w, l, SMTO_ABORTIFHUNG, 2000, &ignored) != 0, err);
 }
 
 void command(HWND window, int id) {
@@ -895,13 +924,20 @@ RECT clip() {
     return bounds;
 }
 
-void sendProbe(HWND probe) {
+void sendProbe(HWND probe, bool expectUnlocked = false) {
     require(GetForegroundWindow() == probe, "Test window lost focus. No typing was sent.");
     POINT click{85, 65};
     require(ClientToScreen(probe, &click) && SetCursorPos(click.x, click.y), "Could not target the mouse probe");
+    if (expectUnlocked) {
+        require(GetForegroundWindow() == probe && WindowFromPoint(position()) == probe,
+                "Another window covers the unlocked probe. No click was sent.");
+    }
+    MouseLeftUpGuard release;
+    release.active = true;
     mouse(MOUSEEVENTF_LEFTDOWN);
     pause(40ms);
     mouse(MOUSEEVENTF_LEFTUP);
+    release.active = false;
     pause(45ms);
     mouse(MOUSEEVENTF_WHEEL, 0, 0, WHEEL_DELTA);
     pause(100ms);
@@ -1021,9 +1057,8 @@ void testBackgroundAndSecondInstance(const wchar_t* exe, HWND probe) {
 
         shortcut(true);
         releaseGuard.active = true;
-        require(until([&] {
-            return IsWindowVisible(bgLock.window) && hasText(bgLock.window, clean::statusText, L"Release ");
-        }, 2s), "Lock shortcut from fresh background did not enter preparing HUD");
+        require(until([&] { return preparingHudPresented(bgLock.window); }, 2s),
+                "Lock shortcut from fresh background did not present the preparing HUD");
         require(queryState(bgLock.window, clean::queryRendererInitialized) == 1,
                 "Preparing HUD first show did not initialize renderer");
         require(isTopmost(bgLock.window) && GetForegroundWindow() == probe,
@@ -1084,10 +1119,8 @@ void testBackgroundAndSecondInstance(const wchar_t* exe, HWND probe) {
         ShortcutReleaseGuard releaseGuard;
         shortcut(true);
         releaseGuard.active = true;
-        require(until([&] {
-            return IsWindowVisible(bgStartupShow.window)
-                && hasText(bgStartupShow.window, clean::statusText, L"Release ");
-        }, 2s), "Lock shortcut from STARTF_USESHOWWINDOW background did not enter preparing HUD");
+        require(until([&] { return preparingHudPresented(bgStartupShow.window); }, 2s),
+                "Lock shortcut from STARTF_USESHOWWINDOW background did not present the preparing HUD");
         require(isTopmost(bgStartupShow.window) && GetForegroundWindow() == probe,
                 "Preparing HUD stole focus or dropped topmost under STARTF_USESHOWWINDOW");
 
@@ -2538,33 +2571,122 @@ void testAutoHideAndSessionEdgeCases(const wchar_t* exe, HWND probe) {
     std::cout << "PASS: auto-hide & session edge cases (Esc preparing, hidden renderFailed notice, held capture zero-Ready-paint, stale trayEnd, draining cancelSession/openSettings/trayOpen, nested & minimized show(true) HUD guards, worker-independent deadline during UI stall)" << std::endl;
 }
 
+constexpr auto kBackgroundSettlePause = 150ms;
+constexpr auto kUnlockHideTimeout = 3s;
+constexpr auto kLockEnterTimeout = 4s;
+
+auto createRevealDesktopManager() {
+    IVirtualDesktopManager* vdm = nullptr;
+    const HRESULT hr = CoCreateInstance(CLSID_VirtualDesktopManager, nullptr, CLSCTX_INPROC_SERVER,
+                                        IID_PPV_ARGS(&vdm));
+    auto release = [](IVirtualDesktopManager* manager) { manager->Release(); };
+    std::unique_ptr<IVirtualDesktopManager, decltype(release)> manager(vdm, release);
+    require(SUCCEEDED(hr) && manager,
+            "Could not create IVirtualDesktopManager for reveal/veil settle lifecycle test");
+    return manager;
+}
+
+void verifyProbeInputRestored(HWND probe, const RECT& original,
+                              const char* clipErr, const char* fgErr, const char* inputErr) {
+    const RECT afterClip = clip();
+    require(EqualRect(&original, &afterClip) != FALSE, clipErr);
+    require(GetForegroundWindow() == probe, fgErr);
+    const int keysBefore = keys;
+    const int clicksBefore = clicks;
+    sendProbe(probe, /*expectUnlocked=*/true);
+    require(keys > keysBefore && clicks > clicksBefore, inputErr);
+}
+
+void verifyFirstHotkeyLifecycle(HWND hud, HWND probe, IVirtualDesktopManager* vdm, const RECT& original) {
+    constexpr LONG kConfinedCursorExtentPx = 1;
+    constexpr auto kCountdownTickTimeout = 2s;
+
+    ShortcutReleaseGuard releaseGuard;
+    releaseGuard.active = true;
+    shortcut(true);
+    shortcut(false);
+    releaseGuard.active = false;
+    require(until([&] { return locked(hud) && IsWindowVisible(hud); }, kLockEnterTimeout),
+            "Hidden --background first shortcut did not enter visible locked HUD");
+    require(isTopmost(hud), "First locked HUD from hidden --background was not WS_EX_TOPMOST");
+    require(GetForegroundWindow() == probe,
+            "First locked HUD from hidden --background stole foreground focus from probe");
+    require(isHwndOnCurrentDesktopIndependent(vdm, hud) && !isHwndCloakedIndependent(hud),
+            "First locked HUD from hidden --background was cloaked or off-desktop");
+    waitForVeilSettled(
+        vdm, hud,
+        "First locked fullscreen veil did not settle visibly, topmost, directly below HUD, and uncloaked");
+    require(queryState(hud, clean::queryPendingRevealActive) == 0,
+            "Pending reveal timer remained active after entering locked");
+    require(queryState(hud, clean::queryHasPresentedFrame) == 1,
+            "First hidden shortcut lock did not present a frame");
+    const RECT confined = clip();
+    require((confined.right - confined.left) == kConfinedCursorExtentPx
+            && (confined.bottom - confined.top) == kConfinedCursorExtentPx,
+            "First hidden shortcut lock did not confine cursor");
+
+    RECT before{}, after{};
+    require(GetWindowRect(hud, &before), "Cannot read initial countdown bounds");
+    const auto initialTime = dlgText(hud, clean::timeText);
+    require(until([&] {
+        return locked(hud) && dlgText(hud, clean::timeText) != initialTime;
+    }, kCountdownTickTimeout), "First hotkey showed a countdown that did not tick");
+    require(GetWindowRect(hud, &after) && EqualRect(&before, &after),
+            "First countdown tick moved or resized the HUD");
+    require(isTopmost(hud) && GetForegroundWindow() == probe,
+            "First countdown tick lost topmost status or stole focus");
+
+    require(PostMessageW(hud, WM_CLOSE, 0, 0), "Could not close HUD after first hidden shortcut lock");
+    require(until([&] {
+        return ready(hud)
+            && !IsWindowVisible(hud)
+            && queryState(hud, clean::queryVeilVisible) == 0
+            && queryState(hud, clean::queryPendingCancelToken) == 0;
+    }, kUnlockHideTimeout), "WM_CLOSE after first hidden shortcut lock did not unlock and auto-hide to tray");
+    verifyProbeInputRestored(probe, original,
+        "First hidden shortcut unlock did not restore cursor bounds",
+        "First hidden shortcut unlock changed foreground away from probe",
+        "First hidden shortcut unlock did not restore keyboard and mouse input on probe");
+}
+
+void testFirstHotkeyFromBackground(const wchar_t* exe, HWND topmostProbe) {
+    constexpr wchar_t kFirstHotkeyArgs[] = L"--background --test-lock-duration-ms 5000";
+    ShowWindow(topmostProbe, SW_HIDE);
+    const HWND probe = createInputProbe(0);
+    require(probe != nullptr, "Could not create non-topmost foreground probe");
+    struct ProbeGuard {
+        HWND window;
+        ~ProbeGuard() { DestroyWindow(window); }
+    } probeGuard{probe};
+
+    const auto vdm = createRevealDesktopManager();
+    const RECT original = clip();
+    {
+        // Start the hidden child before showing the probe so it cannot inherit the probe's foreground rights.
+        PrimaryProcess app(exe, kFirstHotkeyArgs);
+        pause(kBackgroundSettlePause);
+        require(!IsWindowVisible(app.window), "First-hotkey background launch unexpectedly showed its window");
+        require(queryState(app.window, clean::queryRendererInitialized) == 0,
+                "First-hotkey background launch initialized the renderer before the shortcut");
+        setTargets(app.window, clean::LockTargets::both());
+        focus(probe);
+        require(!isTopmost(probe) && !IsWindowVisible(topmostProbe),
+                "First-hotkey regression requires a normal foreground probe and a hidden topmost probe");
+        verifyFirstHotkeyLifecycle(app.window, probe, vdm.get(), original);
+    }
+    require(until([] { return FindWindowW(clean::windowClass, nullptr) == nullptr; }, kUnlockHideTimeout),
+            "First-hotkey test instance did not exit cleanly");
+    std::cout << "PASS: first hidden background hotkey with a non-topmost foreground probe" << std::endl;
+}
+
 void testRevealAndVeilSettleLifecycle(const wchar_t* exe, HWND probe) {
-    constexpr auto kBackgroundSettlePause = 150ms;
     constexpr auto kPreparingAppearTimeout = 2s;
-    constexpr auto kUnlockHideTimeout = 3s;
-    constexpr auto kLockEnterTimeout = 4s;
     constexpr auto kVeilTimeoutAbortWait = 5s;
     constexpr auto kFirstLockFailLogTimeout = 5s;
-    constexpr LONG kConfinedCursorExtentPx = 1;
 
     const RECT original = clip();
-    const auto verifyProbeInputRestored = [&](const char* clipErr, const char* fgErr, const char* inputErr) {
-        const RECT afterClip = clip();
-        require(EqualRect(&original, &afterClip) != FALSE, clipErr);
-        require(GetForegroundWindow() == probe, fgErr);
-        const int keysBefore = keys;
-        const int clicksBefore = clicks;
-        sendProbe(probe);
-        require(keys > keysBefore && clicks > clicksBefore, inputErr);
-    };
-    IVirtualDesktopManager* vdm = nullptr;
-    require(SUCCEEDED(CoCreateInstance(CLSID_VirtualDesktopManager, nullptr, CLSCTX_INPROC_SERVER,
-                                       IID_PPV_ARGS(&vdm))) && vdm,
-            "Could not create IVirtualDesktopManager for reveal/veil settle lifecycle test");
-    struct VdmReleaseGuard {
-        IVirtualDesktopManager* ptr = nullptr;
-        ~VdmReleaseGuard() { if (ptr) ptr->Release(); }
-    } vdmGuard{vdm};
+    const auto desktopManager = createRevealDesktopManager();
+    IVirtualDesktopManager* vdm = desktopManager.get();
 
     // 1. Forced veil settle expiry (--test-force-veil-settle-timeout):
     //    must first observe active veil settle, then abort to ready with renderFailed notice visible,
@@ -2628,47 +2750,7 @@ void testRevealAndVeilSettleLifecycle(const wchar_t* exe, HWND probe) {
         setTargets(app.window, clean::LockTargets::both());
         focus(probe);
 
-        shortcut(true);
-        shortcut(false);
-        require(until([&] { return locked(app.window) && IsWindowVisible(app.window); }, kLockEnterTimeout),
-                "Hidden --background first shortcut did not enter visible locked HUD");
-        require(isTopmost(app.window),
-                "First locked HUD from hidden --background was not WS_EX_TOPMOST");
-        require(GetForegroundWindow() == probe,
-                "First locked HUD from hidden --background stole foreground focus from probe");
-        require(isHwndOnCurrentDesktopIndependent(vdm, app.window) && !isHwndCloakedIndependent(app.window),
-                "First locked HUD from hidden --background was cloaked or off-desktop");
-        waitForVeilSettled(
-            vdm, app.window,
-            "First locked fullscreen veil did not settle visibly, topmost, directly below HUD, and uncloaked");
-        require(queryState(app.window, clean::queryPendingRevealActive) == 0,
-                "Pending reveal timer remained active after entering locked");
-        require(queryState(app.window, clean::queryHasPresentedFrame) == 1,
-                "First hidden shortcut lock did not present a frame");
-        const RECT confined1 = clip();
-        require((confined1.right - confined1.left) == kConfinedCursorExtentPx
-                && (confined1.bottom - confined1.top) == kConfinedCursorExtentPx,
-                "First hidden shortcut lock did not confine cursor");
-
-        PostMessageW(app.window, WM_CLOSE, 0, 0);
-        require(until([&] {
-            return ready(app.window)
-                && !IsWindowVisible(app.window)
-                && queryState(app.window, clean::queryVeilVisible) == 0
-                && queryState(app.window, clean::queryPendingCancelToken) == 0;
-        }, kUnlockHideTimeout), "WM_CLOSE after first hidden shortcut lock did not unlock and auto-hide to tray");
-        const RECT restored1 = clip();
-        require(EqualRect(&original, &restored1) != FALSE,
-                "First hidden shortcut unlock did not restore cursor bounds");
-        require(GetForegroundWindow() == probe,
-                "First hidden shortcut unlock changed foreground away from probe");
-        {
-            const int keysBefore1 = keys;
-            const int clicksBefore1 = clicks;
-            sendProbe(probe);
-            require(keys > keysBefore1 && clicks > clicksBefore1,
-                    "First hidden shortcut unlock did not restore keyboard and mouse input on probe");
-        }
+        verifyFirstHotkeyLifecycle(app.window, probe, vdm, original);
     }
     require(until([] { return FindWindowW(clean::windowClass, nullptr) == nullptr; }, kUnlockHideTimeout),
             "Hidden reveal lifecycle test instance did not exit cleanly");
@@ -2841,7 +2923,7 @@ void testRevealAndVeilSettleLifecycle(const wchar_t* exe, HWND probe) {
                 && queryState(app.window, clean::queryVeilVisible) == 0
                 && queryState(app.window, clean::queryPendingCancelToken) == 0;
         }, kUnlockHideTimeout), "WM_CLOSE after post-render cloak recovery lock did not unlock and auto-hide to tray");
-        verifyProbeInputRestored(
+        verifyProbeInputRestored(probe, original,
             "Post-render cloak recovery unlock did not restore cursor bounds",
             "Post-render cloak recovery unlock changed foreground away from probe",
             "Post-render cloak recovery unlock did not restore keyboard and mouse input on probe");
@@ -2910,7 +2992,7 @@ void testRevealAndVeilSettleLifecycle(const wchar_t* exe, HWND probe) {
                 && queryState(app.window, clean::queryPendingCancelToken) == 0;
         }, kUnlockHideTimeout),
                 "WM_CLOSE during resumed finish-reveal did not cancel cleanly to hidden ready state");
-        verifyProbeInputRestored(
+        verifyProbeInputRestored(probe, original,
             "WM_CLOSE during resumed finish-reveal left cursor bounds confined",
             "WM_CLOSE during resumed finish-reveal changed foreground away from probe",
             "WM_CLOSE during resumed finish-reveal did not keep keyboard and mouse unlocked on probe");
@@ -2989,7 +3071,7 @@ void testRevealAndVeilSettleLifecycle(const wchar_t* exe, HWND probe) {
                 "First-lock HUD placement loss log did not emit exactly one hud_placement_diagnostic row");
         require(logText.find(kOutcomeRetryRevealToken) == std::string::npos,
                 "First-lock HUD placement loss log unexpectedly recorded retry_reveal");
-        verifyProbeInputRestored(
+        verifyProbeInputRestored(probe, original,
             "First-lock HUD placement loss left cursor bounds confined",
             "First-lock HUD placement loss error notice unexpectedly stole foreground focus from probe",
             "First-lock HUD placement loss did not immediately restore keyboard and mouse input on probe");
@@ -3119,7 +3201,7 @@ void testRevealAndVeilSettleLifecycle(const wchar_t* exe, HWND probe) {
                 "Late-failure deadline expiry log unexpectedly recorded locked phase");
         require(logText.find(kPhaseChangedEventToken) == std::string::npos,
                 "Late-failure deadline expiry log unexpectedly recorded phase_changed");
-        verifyProbeInputRestored(
+        verifyProbeInputRestored(probe, original,
             "Late-failure deadline expiry left cursor bounds confined",
             "Late-failure deadline expiry error notice unexpectedly stole foreground focus from probe",
             "Late-failure deadline expiry did not immediately restore keyboard and mouse input on probe");
@@ -3164,7 +3246,7 @@ void testRevealAndVeilSettleLifecycle(const wchar_t* exe, HWND probe) {
                 "WM_CLOSE with injected close cancel-post failures did not record armed close retry token");
         require(queryState(app.window, clean::queryLastAckedCancelToken) >= armedCloseToken,
                 "Worker did not acknowledge the armed closeAll cancel retry token");
-        verifyProbeInputRestored(
+        verifyProbeInputRestored(probe, original,
             "WM_CLOSE with injected cancel-post failures left cursor bounds confined",
             "WM_CLOSE with injected cancel-post failures changed foreground away from probe",
             "WM_CLOSE with injected cancel-post failures did not restore keyboard and mouse input on probe");
@@ -3386,18 +3468,21 @@ void testMainFlows(const wchar_t* exe, HWND probe, bool recoveryOnly) {
     std::cout << "PASS: forced exit restores cursor bounds and input" << std::endl;
 }
 
-void runAll(const wchar_t* exe, HWND probe, bool recoveryOnly,
+void runAll(const wchar_t* exe, HWND probe, bool recoveryOnly, bool firstHotkeyOnly,
             bool allowVirtualDesktopShortcuts, bool disposableVirtualDesktopSession) {
     require(FindWindowW(clean::windowClass, nullptr) == nullptr,
             "Close any running KeyboardClean instance before testing");
     const auto runBefore = snapshotRealRunValue();
-    testBackgroundAndSecondInstance(exe, probe);
-    testRenderFailureAndDeviceLoss(exe);
-    testMultiMonitorAndVirtualDesktops(exe, probe, allowVirtualDesktopShortcuts, disposableVirtualDesktopSession);
-    testUiAutomationAndSettings(exe, probe);
-    testAutoHideAndSessionEdgeCases(exe, probe);
-    testRevealAndVeilSettleLifecycle(exe, probe);
-    testMainFlows(exe, probe, recoveryOnly);
+    testFirstHotkeyFromBackground(exe, probe);
+    if (!firstHotkeyOnly) {
+        testBackgroundAndSecondInstance(exe, probe);
+        testRenderFailureAndDeviceLoss(exe);
+        testMultiMonitorAndVirtualDesktops(exe, probe, allowVirtualDesktopShortcuts, disposableVirtualDesktopSession);
+        testUiAutomationAndSettings(exe, probe);
+        testAutoHideAndSessionEdgeCases(exe, probe);
+        testRevealAndVeilSettleLifecycle(exe, probe);
+        testMainFlows(exe, probe, recoveryOnly);
+    }
     const auto runAfter = snapshotRealRunValue();
     require(runBefore == runAfter, "Isolated --settings-key test modified real HKCU Run key");
 }
@@ -3406,12 +3491,15 @@ void runAll(const wchar_t* exe, HWND probe, bool recoveryOnly,
 int wmain(int argc, wchar_t** argv) {
     if (argc < 2) return 2;
     bool recoveryOnly = false;
+    bool firstHotkeyOnly = false;
     bool allowVirtualDesktopShortcuts = false;
     bool disposableVirtualDesktopSession = false;
     for (int i = 2; i < argc; ++i) {
         const std::wstring_view arg(argv[i]);
         if (arg == L"--recovery-only") {
             recoveryOnly = true;
+        } else if (arg == L"--first-hotkey-only") {
+            firstHotkeyOnly = true;
         } else if (arg == L"--allow-virtual-desktop-shortcuts") {
             allowVirtualDesktopShortcuts = true;
         } else if (arg == L"--disposable-virtual-desktop-session") {
@@ -3425,10 +3513,9 @@ int wmain(int argc, wchar_t** argv) {
 
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     const HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    auto instance = GetModuleHandleW(nullptr);
     WNDCLASSW type{};
-    type.hInstance = instance;
-    type.lpszClassName = L"KeyboardClean.DesktopTest";
+    type.hInstance = GetModuleHandleW(nullptr);
+    type.lpszClassName = kInputProbeClass;
     type.lpfnWndProc = probeProc;
     type.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     type.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
@@ -3437,8 +3524,7 @@ int wmain(int argc, wchar_t** argv) {
         RegDeleteTreeW(HKEY_CURRENT_USER, gSettingsKey.c_str());
         return 2;
     }
-    auto probe = CreateWindowExW(WS_EX_TOPMOST, type.lpszClassName, L"KeyboardClean input verification",
-        WS_OVERLAPPEDWINDOW, 20, 50, 320, 210, nullptr, nullptr, instance, nullptr);
+    const HWND probe = createInputProbe(WS_EX_TOPMOST);
     if (!probe) {
         if (SUCCEEDED(comHr)) CoUninitialize();
         RegDeleteTreeW(HKEY_CURRENT_USER, gSettingsKey.c_str());
@@ -3446,7 +3532,8 @@ int wmain(int argc, wchar_t** argv) {
     }
     int status = 0;
     try {
-        runAll(argv[1], probe, recoveryOnly, allowVirtualDesktopShortcuts, disposableVirtualDesktopSession);
+        runAll(argv[1], probe, recoveryOnly, firstHotkeyOnly,
+               allowVirtualDesktopShortcuts, disposableVirtualDesktopSession);
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << std::endl;
         status = 1;
