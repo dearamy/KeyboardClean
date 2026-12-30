@@ -120,7 +120,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         }
         let image = MenuBarIcon.makeImage(locked: targets != nil, accessibilityDescription: label)
         statusItem?.button?.image = image
-        statusItem?.button?.toolTip = label
+        // A stuck AppKit status-item tooltip can cover controls in other apps.
         statusItem?.button?.setAccessibilityLabel(label)
     }
 
